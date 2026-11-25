@@ -2,7 +2,12 @@ import crypto from "crypto";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import { env } from "../../config/env.js";
-import { BadRequestError, ConflictError, UnauthorizedError } from "../../common/errors/AppError.js";
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  UnauthorizedError,
+} from "../../common/errors/AppError.js";
 import { logger } from "../../common/utils/logger.js";
 import {
   UserModel,
@@ -188,6 +193,7 @@ async function persistRefreshSession(
     ];
     user.activeSessionId = sessionId;
     await user.save();
+    invalidateAuthUserCache(user._id.toString());
     return;
   }
 
@@ -265,7 +271,12 @@ function resolveReusableSessionId(
 export async function register(
   data: RegisterBody,
   userAgent?: string
-): Promise<{ user: IUser } & AuthTokens> {
+): Promise<{
+  user: IUser;
+  pendingApproval: boolean;
+  accessToken?: string;
+  refreshToken?: string;
+}> {
   const email = data.email.toLowerCase().trim();
 
   const existing = await UserModel.findOne({ email });
@@ -274,6 +285,8 @@ export async function register(
   }
 
   const passwordHash = await bcrypt.hash(data.password, BCRYPT_SALT_ROUNDS);
+  const requireApproval = env.REQUIRE_ACCOUNT_APPROVAL;
+  const pendingClassCode = data.classCode?.trim().toUpperCase() || undefined;
 
   const user = await UserModel.create({
     email,
@@ -282,11 +295,21 @@ export async function register(
     phone: data.phone,
     targetBand: data.targetBand,
     role: "student",
-    status: "active",
+    status: requireApproval ? "pending" : "active",
+    accountTier: "free",
+    ...(pendingClassCode ? { pendingClassCode } : {}),
   });
 
+  if (requireApproval) {
+    logger.info("auth.register_pending_approval", {
+      userId: user._id.toString(),
+      email,
+    });
+    return { user, pendingApproval: true };
+  }
+
   const tokens = await issueTokens(user, userAgent);
-  return { user, ...tokens };
+  return { user, pendingApproval: false, ...tokens };
 }
 
 export async function login(
@@ -296,14 +319,15 @@ export async function login(
 ): Promise<{ user: IUser; sessionReplaced: boolean } & AuthTokens> {
   const user = await UserModel.findOne({ email: data.email.toLowerCase().trim() });
 
-  if (!user || user.status === "suspended") {
+  if (!user) {
     // FIX-17: run a dummy compare so unknown emails take the same time as a
     // wrong password (no timing oracle).
     await bcrypt.compare(data.password, getDummyPasswordHash()).catch(() => {});
-    logger.warn("auth.login_failed", { email: data.email, reason: "unknown_or_suspended" });
+    logger.warn("auth.login_failed", { email: data.email, reason: "unknown_email" });
     throw new BadRequestError("INVALID_CREDENTIALS", "Sai email hoặc mật khẩu.");
   }
 
+  // Always verify password BEFORE revealing non-active account states (pending/rejected/suspended).
   const isPasswordValid = await bcrypt.compare(data.password, user.passwordHash);
   if (!isPasswordValid) {
     logger.warn("auth.login_failed", {
@@ -312,6 +336,35 @@ export async function login(
       reason: "invalid_password",
     });
     throw new BadRequestError("INVALID_CREDENTIALS", "Sai email hoặc mật khẩu.");
+  }
+
+  if (user.status === "pending") {
+    logger.warn("auth.login_blocked_pending", { userId: user._id.toString() });
+    throw new ForbiddenError(
+      "ACCOUNT_PENDING",
+      "Tài khoản của bạn đang chờ giáo viên hoặc quản trị viên duyệt."
+    );
+  }
+
+  if (user.status === "rejected") {
+    logger.warn("auth.login_blocked_rejected", { userId: user._id.toString() });
+    throw new ForbiddenError(
+      "ACCOUNT_REJECTED",
+      user.rejectedReason
+        ? `Tài khoản đã bị từ chối: ${user.rejectedReason}`
+        : "Tài khoản của bạn đã bị từ chối đăng ký."
+    );
+  }
+
+  if (user.status !== "active") {
+    logger.warn("auth.login_blocked_status", {
+      userId: user._id.toString(),
+      status: user.status,
+    });
+    throw new ForbiddenError(
+      "ACCOUNT_SUSPENDED",
+      "Tài khoản đã bị khoá hoặc ngừng hoạt động. Vui lòng liên hệ quản trị viên."
+    );
   }
 
   logger.info("auth.login_succeeded", { userId: user._id.toString(), role: user.role });
@@ -366,7 +419,7 @@ export async function refresh(
   }
 
   const user = await UserModel.findById(payload.sub);
-  if (!user || user.status === "suspended") {
+  if (!user || user.status !== "active") {
     logger.warn("auth.refresh_failed", { userId: payload.sub, reason: "user_unavailable" });
     throw new UnauthorizedError("REFRESH_TOKEN_INVALID", "Refresh Token không hợp lệ.");
   }

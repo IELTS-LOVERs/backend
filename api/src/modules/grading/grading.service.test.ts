@@ -186,10 +186,8 @@ describe("getPendingWritingSubmissions", () => {
     const examId1 = new mongoose.Types.ObjectId();
     const examId2 = new mongoose.Types.ObjectId();
     const attemptId1 = new mongoose.Types.ObjectId();
-    const attemptId2 = new mongoose.Types.ObjectId();
     const reviewedAttemptId = new mongoose.Types.ObjectId();
     const student1 = { _id: new mongoose.Types.ObjectId(), fullName: "Alice", email: "alice@test.com" };
-    const student2 = { _id: new mongoose.Types.ObjectId(), fullName: "Bob", email: "bob@test.com" };
 
     vi.spyOn(ExamModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValueOnce({
@@ -214,38 +212,29 @@ describe("getPendingWritingSubmissions", () => {
         submittedAt: new Date("2026-09-01"),
         suspicious: false,
       },
-      {
-        _id: reviewedAttemptId,
-        examId: examId1,
-        studentId: student1,
-        submittedAt: new Date("2026-09-02"),
-        suspicious: false,
-      },
-      {
-        _id: attemptId2,
-        examId: examId1,
-        studentId: student2,
-        submittedAt: new Date("2026-09-03"),
-        suspicious: true,
-      },
     ];
 
-    const mockSelect = {
-      populate: vi.fn().mockReturnThis(),
-      sort: vi.fn().mockReturnValue({
-        lean: vi.fn().mockResolvedValue(mockAttempts),
-      }),
+    const lean = vi.fn().mockResolvedValue(mockAttempts);
+    const chain = {
+      select: vi.fn(() => chain),
+      populate: vi.fn(() => chain),
+      sort: vi.fn(() => chain),
+      skip: vi.fn(() => chain),
+      limit: vi.fn(() => chain),
+      lean,
     };
 
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockReturnValue(mockSelect),
-    } as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce(chain as never);
 
-    vi.spyOn(WritingReviewModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValue([{ attemptId: reviewedAttemptId }]),
-      }),
-    } as never);
+    let countFilter: Record<string, unknown> | undefined;
+    vi.spyOn(AttemptModel, "countDocuments").mockImplementationOnce((filter) => {
+      countFilter = filter as Record<string, unknown>;
+      return Promise.resolve(2) as never;
+    });
+
+    vi.spyOn(WritingReviewModel, "distinct").mockResolvedValueOnce([
+      reviewedAttemptId,
+    ] as never);
 
     const result = await getPendingWritingSubmissions(teacherId, "teacher", {
       page: 1,
@@ -260,6 +249,9 @@ describe("getPendingWritingSubmissions", () => {
       examTitle: "Writing Test 1",
       hasSuspiciousActivity: false,
     });
+    expect(countFilter?._id).toEqual({ $nin: [reviewedAttemptId] });
+    expect(chain.skip).toHaveBeenCalledWith(0);
+    expect(chain.limit).toHaveBeenCalledWith(1);
   });
 
   it("lets admin view all pending writing submissions without teacher ownership check", async () => {
@@ -274,30 +266,27 @@ describe("getPendingWritingSubmissions", () => {
       }),
     } as never);
 
-    const mockSelect = {
-      populate: vi.fn().mockReturnThis(),
-      sort: vi.fn().mockReturnValue({
-        lean: vi.fn().mockResolvedValue([
-          {
-            _id: attemptId,
-            examId,
-            studentId: { fullName: "Charlie", email: "charlie@test.com" },
-            submittedAt: new Date("2026-09-05"),
-            suspicious: false,
-          },
-        ]),
-      }),
+    const chain = {
+      select: vi.fn(() => chain),
+      populate: vi.fn(() => chain),
+      sort: vi.fn(() => chain),
+      skip: vi.fn(() => chain),
+      limit: vi.fn(() => chain),
+      lean: vi.fn().mockResolvedValue([
+        {
+          _id: attemptId,
+          examId,
+          studentId: { fullName: "Charlie", email: "charlie@test.com" },
+          submittedAt: new Date("2026-09-05"),
+          suspicious: false,
+        },
+      ]),
     };
 
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockReturnValue(mockSelect),
-    } as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce(chain as never);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(1 as never);
 
-    vi.spyOn(WritingReviewModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValue([]),
-      }),
-    } as never);
+    vi.spyOn(WritingReviewModel, "distinct").mockResolvedValueOnce([] as never);
 
     const result = await getPendingWritingSubmissions("admin-id", "admin");
 

@@ -125,6 +125,8 @@ const EnvSchema = z.object({
 
   EXAM_GRACE_PERIOD_SECONDS: z.coerce.number().int().nonnegative().default(15),
   REQUIRE_ASSIGNMENT_FOR_ATTEMPT: booleanFromString("false"),
+  REQUIRE_ACCOUNT_APPROVAL: booleanFromString("true"),
+  ENABLE_PREMIUM_TIERS: booleanFromString("false"),
   ANTI_CHEAT_TAB_SWITCH_THRESHOLD: z.coerce.number().int().positive().default(5),
   ANTI_CHEAT_FULLSCREEN_EXIT_THRESHOLD: z.coerce.number().int().positive().default(2),
   ANTI_CHEAT_PASTE_THRESHOLD: z.coerce.number().int().positive().default(3),

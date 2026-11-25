@@ -6,7 +6,9 @@ import {
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
+import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { resolveBandScore } from "../../common/utils/band-conversion.js";
+import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { calculateOverallBand } from "../../common/utils/ielts-calculator.js";
 import { logger } from "../../common/utils/logger.js";
 import { AssignmentModel, type IAssignment } from "../assignments/assignment.model.js";
@@ -14,6 +16,11 @@ import { ClassModel } from "../classes/class.model.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
 import { assertTeacherOwnsAttempt } from "../grading/grading.service.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
+import {
+  buildCollectionPremiumMap,
+  isExamPremiumForPractice,
+} from "../practice/exam-tier.js";
+import { UserModel } from "../users/user.model.js";
 import "../questions/question.model.js";
 import { env } from "../../config/env.js";
 import {
@@ -23,7 +30,7 @@ import {
   type IAttemptScores,
 } from "./attempt.model.js";
 import type { ExamKind, IBandConversion } from "../exams/exam.model.js";
-import type { GetMyAttemptsQuery } from "./attempt.validation.js";
+import type { GetMyAttemptsQuery, ListSubmissionsQuery } from "./attempt.validation.js";
 
 export * from "./attempt.types.js";
 export * from "./attempt-candidate.builder.js";
@@ -33,12 +40,15 @@ import type {
   AttemptExamResult,
   AttemptRecoveryResult,
   AttemptResult,
+  AttemptReviewResult,
   AttemptRevisionResult,
   AutosaveResult,
   CandidateExam,
   RawExamObject,
   ResultQuestionDetail,
   StartAttemptResult,
+  SubmissionListItem,
+  SubmissionListResult,
   SubmitAttemptResult,
 } from "./attempt.types.js";
 
@@ -105,10 +115,10 @@ async function loadPopulatedExam(examId: Types.ObjectId | string): Promise<IExam
   const query = ExamModel.findById(examId);
   const exam =
     typeof (query as { populate?: unknown }).populate === "function"
-      ? await (query as { populate: (opts: unknown) => Promise<IExam | null> }).populate({
-          path: "sections.mediaIds",
-          model: "Media",
-        })
+      ? await (query as { populate: (opts: unknown) => Promise<IExam | null> }).populate([
+          { path: "sections.mediaIds", model: "Media" },
+          { path: "listeningAudioMediaId", model: "Media" },
+        ])
       : await (query as unknown as Promise<IExam | null>);
 
   if (!exam) {
@@ -121,7 +131,9 @@ async function loadPopulatedExam(examId: Types.ObjectId | string): Promise<IExam
 export async function startAttempt(
   studentId: string,
   examId: string,
-  assignmentId?: string
+  assignmentId?: string,
+  practiceMode?: "free" | "premium",
+  actor?: { role: string; accountTier?: "free" | "premium" }
 ): Promise<StartAttemptResult> {
   const exam = await ExamModel.findById(examId);
 
@@ -152,6 +164,46 @@ export async function startAttempt(
       "ASSIGNMENT_REQUIRED",
       "Cần bắt đầu bài thi từ bài tập được giao."
     );
+  }
+
+  let effectivePracticeMode: "free" | "premium" | undefined =
+    env.ENABLE_PREMIUM_TIERS ? practiceMode : undefined;
+
+  if (env.ENABLE_PREMIUM_TIERS && !assignmentId && isPractice) {
+    let examIsPremium = Boolean(exam.isPremium);
+    if (!examIsPremium && exam.curriculum?.collectionName) {
+      const colMap = await buildCollectionPremiumMap([exam.curriculum.collectionName]);
+      examIsPremium = isExamPremiumForPractice(exam, colMap);
+    }
+
+    if (examIsPremium || practiceMode === "premium") {
+      let resolvedRole = actor?.role;
+      let resolvedTier = actor?.accountTier;
+      if (!resolvedRole || !resolvedTier) {
+        const userQuery = UserModel.findById(studentId);
+        const userDoc =
+          typeof (userQuery as { select?: unknown }).select === "function"
+            ? await (
+                userQuery as {
+                  select: (f: string) => Promise<{ role?: string; accountTier?: "free" | "premium" } | null>;
+                }
+              ).select("role accountTier")
+            : await (userQuery as unknown as Promise<{ role?: string; accountTier?: "free" | "premium" } | null>);
+        resolvedRole = resolvedRole ?? userDoc?.role;
+        resolvedTier = resolvedTier ?? userDoc?.accountTier ?? "free";
+      }
+
+      if (resolvedRole === "student" && resolvedTier !== "premium") {
+        throw new ForbiddenError(
+          "PREMIUM_REQUIRED",
+          "Chế độ hoặc bộ đề này chỉ dành cho tài khoản Premium. Vui lòng liên hệ giáo viên để nâng cấp."
+        );
+      }
+    }
+
+    if (!effectivePracticeMode && actor?.role === "student") {
+      effectivePracticeMode = actor.accountTier === "premium" ? "premium" : "free";
+    }
   }
 
   let assignmentDoc: IAssignment | null = null;
@@ -275,6 +327,7 @@ export async function startAttempt(
       suspicious: false,
       questionOrder,
       examKind: (exam.kind ?? "mock") as ExamKind,
+      ...(effectivePracticeMode ? { practiceMode: effectivePracticeMode } : {}),
       scoringMode: examScoringMode,
       bandConversionSnapshot,
       skills,
@@ -651,15 +704,15 @@ export function canAccessAttemptResult(
   return attemptStudentId === user.id;
 }
 
-export async function getAttemptResult(
-  attemptId: string,
+async function assertCanViewSubmittedAttempt(
+  attempt: IAttempt | null,
   currentUser: { id: string; role: string }
-): Promise<AttemptResult> {
-  const attempt = await AttemptModel.findById(attemptId).populate([
-    { path: "studentId", select: "name fullName email" },
-    { path: "assignmentId", select: "teacherId showScoreAfterSubmit maxAttempts status deadline" },
-  ]);
-
+): Promise<{
+  attempt: IAttempt;
+  examIdRef: Types.ObjectId;
+  assignment: { showScoreAfterSubmit?: boolean; maxAttempts?: number | null; status?: string; deadline?: Date | null; _id?: Types.ObjectId } | null;
+  showScore: boolean;
+}> {
   if (!attempt) {
     throw new NotFoundError("Bài làm không tồn tại.");
   }
@@ -668,13 +721,11 @@ export async function getAttemptResult(
     (attempt.studentId as unknown as { _id?: Types.ObjectId | string })?._id?.toString() ??
     attempt.studentId?.toString();
 
-  if (currentUser.role === "student") {
-    if (studentOwnerId !== currentUser.id) {
-      throw new ForbiddenError(
-        "ATTEMPT_NOT_OWNED",
-        "Học sinh không có quyền truy cập bài làm này."
-      );
-    }
+  if (currentUser.role === "student" && studentOwnerId !== currentUser.id) {
+    throw new ForbiddenError(
+      "ATTEMPT_NOT_OWNED",
+      "Học sinh không có quyền truy cập bài làm này."
+    );
   }
 
   const examIdRef =
@@ -706,9 +757,30 @@ export async function getAttemptResult(
   }
 
   const assignment = attempt.assignmentId as unknown as {
+    _id?: Types.ObjectId;
     showScoreAfterSubmit?: boolean;
+    maxAttempts?: number | null;
+    status?: string;
+    deadline?: Date | null;
   } | null;
-  const showScore = !(currentUser.role === "student" && assignment?.showScoreAfterSubmit === false);
+  const showScore = !(
+    currentUser.role === "student" && assignment?.showScoreAfterSubmit === false
+  );
+
+  return { attempt, examIdRef, assignment, showScore };
+}
+
+export async function getAttemptResult(
+  attemptId: string,
+  currentUser: { id: string; role: string; accountTier?: "free" | "premium" }
+): Promise<AttemptResult> {
+  const loadedAttempt = await AttemptModel.findById(attemptId).populate([
+    { path: "studentId", select: "name fullName email" },
+    { path: "assignmentId", select: "teacherId showScoreAfterSubmit maxAttempts status deadline" },
+  ]);
+
+  const { attempt, examIdRef, showScore } =
+    await assertCanViewSubmittedAttempt(loadedAttempt, currentUser);
 
   const hasSnapshot = Boolean(attempt.resultDetails && attempt.resultDetails.length > 0);
   let examQuery = ExamModel.findById(examIdRef);
@@ -859,10 +931,6 @@ export async function getAttemptResult(
     visibleScores.overallBand = undefined;
   }
 
-  const postSubmissionResources = showScore
-    ? (populatedExam.postSubmissionResources ?? null)
-    : null;
-
   const assignmentDoc = attempt.assignmentId as unknown as {
     _id?: Types.ObjectId;
     teacherId?: Types.ObjectId;
@@ -871,6 +939,20 @@ export async function getAttemptResult(
     status?: string;
     deadline?: Date | null;
   } | null;
+
+  const resourcesLocked = Boolean(
+    env.ENABLE_PREMIUM_TIERS &&
+      showScore &&
+      currentUser.role === "student" &&
+      examKind === "practice" &&
+      !assignmentDoc &&
+      attempt.practiceMode === "free"
+  );
+
+  const postSubmissionResources =
+    showScore && !resourcesLocked
+      ? (populatedExam.postSubmissionResources ?? null)
+      : null;
 
   let attemptsUsed = 0;
   let canRetake = false;
@@ -955,6 +1037,8 @@ export async function getAttemptResult(
     postSubmissionResources,
     examKind,
     scoreMode: rawMode ? "raw" : "band",
+    practiceMode: attempt.practiceMode,
+    resourcesLocked,
     questionCount,
     totalPoints,
     rawScore,
@@ -1105,5 +1189,279 @@ export async function getMyAttempts(
       limit,
       totalPages: Math.ceil(total / limit) || 1,
     },
+  };
+}
+
+export async function getAttemptReview(
+  attemptId: string,
+  currentUser: { id: string; role: string; accountTier?: "free" | "premium" }
+): Promise<AttemptReviewResult> {
+  const loadedAttempt = await AttemptModel.findById(attemptId).populate([
+    { path: "assignmentId", select: "teacherId showScoreAfterSubmit" },
+  ]);
+
+  const { attempt, examIdRef, showScore } = await assertCanViewSubmittedAttempt(
+    loadedAttempt,
+    currentUser
+  );
+
+  const populatedExam = await loadPopulatedExam(examIdRef);
+  const examKind = (populatedExam.kind ?? "mock") as ExamKind;
+  const resourcesLocked = Boolean(
+    env.ENABLE_PREMIUM_TIERS &&
+      showScore &&
+      currentUser.role === "student" &&
+      examKind === "practice" &&
+      !attempt.assignmentId &&
+      attempt.practiceMode === "free"
+  );
+  const mediaUrlMap = await presignMediaMap(
+    populatedExam,
+    examMediaPresignTtl(populatedExam.durationMinutes)
+  );
+  const candidateExam = applyQuestionOrder(
+    buildCandidateExam(populatedExam, mediaUrlMap, {
+      includePostSubmitContent: showScore && !resourcesLocked,
+    }),
+    attempt.questionOrder ?? []
+  );
+
+  return {
+    attemptId: attempt._id.toString(),
+    status: attempt.status,
+    showScore,
+    practiceMode: attempt.practiceMode,
+    resourcesLocked,
+    exam: candidateExam,
+    answers: (attempt.answers ?? []).map((answer) => ({
+      questionId: answer.questionId.toString(),
+      value: answer.value,
+    })),
+  };
+}
+
+export async function listSubmissions(
+  currentUser: { id: string; role: string },
+  query: ListSubmissionsQuery
+): Promise<SubmissionListResult> {
+  const page = query.page ?? 1;
+  const limit = query.limit ?? 20;
+  const skip = (page - 1) * limit;
+
+  const andClauses: Record<string, unknown>[] = [
+    { status: { $in: ["submitted", "expired"] } },
+  ];
+
+  if (currentUser.role !== "admin") {
+    const [teacherClasses, teacherAssignments, teacherExams] = await Promise.all([
+      ClassModel.find({ teacherId: currentUser.id }).select("_id students").lean(),
+      AssignmentModel.find({ teacherId: currentUser.id }).select("_id").lean(),
+      ExamModel.find({ createdBy: currentUser.id }).select("_id").lean(),
+    ]);
+
+    const studentIds = new Set<string>();
+    for (const cls of teacherClasses) {
+      for (const s of cls.students ?? []) {
+        studentIds.add(String(s));
+      }
+    }
+    const assignmentIds = teacherAssignments.map((a) => a._id);
+    const examIds = teacherExams.map((e) => e._id);
+
+    const scopeOr: Record<string, unknown>[] = [];
+    if (studentIds.size > 0) {
+      scopeOr.push({
+        studentId: {
+          $in: [...studentIds].map((id) => new mongoose.Types.ObjectId(id)),
+        },
+      });
+    }
+    if (assignmentIds.length > 0) {
+      scopeOr.push({ assignmentId: { $in: assignmentIds } });
+    }
+    if (examIds.length > 0) {
+      scopeOr.push({ examId: { $in: examIds } });
+    }
+
+    if (scopeOr.length === 0) {
+      return { items: [], page, limit, total: 0, totalPages: 1 };
+    }
+    andClauses.push({ $or: scopeOr });
+  }
+
+  if (query.classId && mongoose.isValidObjectId(query.classId)) {
+    const cls = await ClassModel.findById(query.classId)
+      .select("teacherId students")
+      .lean();
+    if (!cls) {
+      throw new NotFoundError("Lớp học không tồn tại.");
+    }
+    if (currentUser.role === "teacher" && cls.teacherId.toString() !== currentUser.id) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Bạn không có quyền xem bài nộp của lớp học này."
+      );
+    }
+    const classStudentIds = (cls.students ?? []).map(
+      (id) => new mongoose.Types.ObjectId(String(id))
+    );
+    if (classStudentIds.length === 0) {
+      return { items: [], page, limit, total: 0, totalPages: 1 };
+    }
+    andClauses.push({ studentId: { $in: classStudentIds } });
+  }
+
+  if (query.studentId && mongoose.isValidObjectId(query.studentId)) {
+    andClauses.push({ studentId: new mongoose.Types.ObjectId(query.studentId) });
+  }
+  if (query.examId && mongoose.isValidObjectId(query.examId)) {
+    andClauses.push({ examId: new mongoose.Types.ObjectId(query.examId) });
+  }
+  if (query.examKind === "practice") {
+    andClauses.push({ examKind: "practice" });
+  } else if (query.examKind === "mock") {
+    andClauses.push({
+      $or: [{ examKind: "mock" }, { examKind: { $exists: false } }],
+    });
+  }
+  if (query.skill) {
+    andClauses.push({ skills: query.skill });
+  }
+  if (query.suspicious === "true") {
+    andClauses.push({ suspicious: true });
+  } else if (query.suspicious === "false") {
+    andClauses.push({ suspicious: { $ne: true } });
+  }
+
+  if (query.search && query.search.trim().length > 0) {
+    const regex = new RegExp(escapeRegExp(query.search.trim()), "i");
+    const [matchedUsers, matchedExams] = await Promise.all([
+      UserModel.find({ $or: [{ fullName: regex }, { email: regex }] })
+        .select("_id")
+        .lean(),
+      ExamModel.find({ title: regex }).select("_id").lean(),
+    ]);
+    const userIds = matchedUsers.map((u) => u._id);
+    const examIds = matchedExams.map((e) => e._id);
+    if (userIds.length === 0 && examIds.length === 0) {
+      return { items: [], page, limit, total: 0, totalPages: 1 };
+    }
+    andClauses.push({
+      $or: [
+        ...(userIds.length > 0 ? [{ studentId: { $in: userIds } }] : []),
+        ...(examIds.length > 0 ? [{ examId: { $in: examIds } }] : []),
+      ],
+    });
+  }
+
+  const filter = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
+
+  const [total, rawAttempts] = await Promise.all([
+    AttemptModel.countDocuments(filter),
+    AttemptModel.find(filter)
+      .select(
+        "_id studentId examId examKind scoringMode practiceMode skills startedAt submittedAt scores suspicious totalPoints questionCount correctCount wrongCount blankCount updatedAt"
+      )
+      .populate("studentId", "fullName email")
+      .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
+      .sort({ submittedAt: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+  ]);
+
+  const attemptIds = rawAttempts.map((a) => a._id);
+  const writingReviews =
+    attemptIds.length > 0
+      ? await WritingReviewModel.find({ attemptId: { $in: attemptIds } })
+          .select("attemptId")
+          .lean()
+      : [];
+  const gradedAttemptIds = new Set(writingReviews.map((r) => String(r.attemptId)));
+
+  const items: SubmissionListItem[] = rawAttempts.map((attempt) => {
+    const studentDoc = attempt.studentId as unknown as {
+      _id?: Types.ObjectId;
+      fullName?: string;
+      email?: string;
+    } | null;
+    const examDoc = attempt.examId as unknown as {
+      _id?: Types.ObjectId;
+      title?: string;
+      kind?: ExamKind;
+      scoringMode?: "band" | "raw";
+      sections?: Array<{ skill?: string; part?: number }>;
+      curriculum?: { part?: number };
+    } | null;
+
+    const examKind: ExamKind =
+      (attempt.examKind ?? examDoc?.kind ?? "mock") as ExamKind;
+    const scoringMode: "band" | "raw" =
+      examKind === "practice" ? "raw" : attempt.scoringMode ?? examDoc?.scoringMode ?? "band";
+    const skills =
+      attempt.skills && attempt.skills.length > 0
+        ? attempt.skills
+        : Array.from(
+            new Set((examDoc?.sections ?? []).map((s) => s.skill).filter(Boolean) as string[])
+          );
+    const partLabels = buildExamPartLabels(examDoc?.sections, examDoc?.curriculum?.part);
+    const startedAt = attempt.startedAt;
+    const submittedAt = attempt.submittedAt ?? null;
+    const durationSeconds =
+      startedAt && submittedAt
+        ? Math.max(
+            0,
+            Math.round(
+              (new Date(submittedAt).getTime() - new Date(startedAt).getTime()) / 1000
+            )
+          )
+        : null;
+
+    const rawScore =
+      (attempt.scores?.listeningRaw ?? 0) + (attempt.scores?.readingRaw ?? 0);
+    const totalPoints = attempt.totalPoints ?? 0;
+    const percentage =
+      totalPoints > 0 ? Math.round((rawScore / totalPoints) * 100) : undefined;
+
+    return {
+      attemptId: String(attempt._id),
+      studentId: studentDoc?._id ? String(studentDoc._id) : "",
+      studentName: studentDoc?.fullName ?? studentDoc?.email ?? "Tài khoản đã xoá",
+      studentEmail: studentDoc?.email ?? null,
+      examId: examDoc?._id ? String(examDoc._id) : "",
+      examTitle: examDoc?.title ?? "Đề thi đã xoá",
+      examKind,
+      scoringMode,
+      ...(attempt.practiceMode ? { practiceMode: attempt.practiceMode } : {}),
+      skills,
+      partLabels,
+      startedAt,
+      submittedAt,
+      durationSeconds,
+      overallBand:
+        scoringMode === "raw" ? null : (attempt.scores?.overallBand ?? null),
+      listeningBand:
+        scoringMode === "raw" ? null : (attempt.scores?.listeningBand ?? null),
+      readingBand:
+        scoringMode === "raw" ? null : (attempt.scores?.readingBand ?? null),
+      writingBand: attempt.scores?.writingBand ?? null,
+      rawScore,
+      totalPoints,
+      correctCount: attempt.correctCount,
+      wrongCount: attempt.wrongCount,
+      blankCount: attempt.blankCount,
+      questionCount: attempt.questionCount,
+      percentage,
+      suspicious: Boolean(attempt.suspicious),
+      writingGraded: gradedAttemptIds.has(String(attempt._id)),
+    };
+  });
+
+  return {
+    items,
+    page,
+    limit,
+    total,
+    totalPages: Math.ceil(total / limit) || 1,
   };
 }

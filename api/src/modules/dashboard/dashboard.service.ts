@@ -1,4 +1,5 @@
 import mongoose, { type Types } from "mongoose";
+import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { getMyAttempts, type MyAttemptItem } from "../attempts/attempt.service.js";
 import {
@@ -25,6 +26,15 @@ export interface TeacherRecentSubmission {
   submittedAt: Date | null;
   overallBand: number | null;
   suspicious: boolean;
+  examKind?: "practice" | "mock";
+  scoringMode?: "band" | "raw";
+  skills?: string[];
+  partLabels?: string[];
+  rawScore?: number;
+  totalPoints?: number;
+  correctCount?: number;
+  questionCount?: number;
+  percentage?: number;
 }
 
 export interface TeacherDashboardStats {
@@ -140,9 +150,11 @@ export async function getTeacherDashboard(
       .select("scores.overallBand")
       .lean(),
     AttemptModel.find(attemptFilter)
-      .select("_id studentId examId submittedAt scores.overallBand suspicious")
+      .select(
+        "_id studentId examId submittedAt scores suspicious examKind scoringMode skills totalPoints correctCount questionCount"
+      )
       .populate("studentId", "fullName email")
-      .populate("examId", "title")
+      .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
       .sort({ submittedAt: -1 })
       .limit(5)
       .lean(),
@@ -165,16 +177,76 @@ export async function getTeacherDashboard(
       const examDoc = attempt.examId as unknown as {
         _id: Types.ObjectId;
         title?: string;
+        kind?: "practice" | "mock";
+        scoringMode?: "band" | "raw";
+        sections?: Array<{ skill?: string; part?: number }>;
+        curriculum?: { part?: number };
       } | null;
 
+      const typedAttempt = attempt as unknown as {
+        _id: Types.ObjectId;
+        studentId?: unknown;
+        submittedAt?: Date;
+        scores?: { listeningRaw?: number; readingRaw?: number; overallBand?: number };
+        suspicious: boolean;
+        examKind?: "practice" | "mock";
+        scoringMode?: "band" | "raw";
+        skills?: string[];
+        totalPoints?: number;
+        correctCount?: number;
+        questionCount?: number;
+      };
+
+      const examKind = typedAttempt.examKind ?? examDoc?.kind;
+      const scoringMode =
+        examKind === "practice"
+          ? "raw"
+          : (typedAttempt.scoringMode ?? examDoc?.scoringMode);
+      const rawScore =
+        typedAttempt.scores?.listeningRaw !== undefined ||
+        typedAttempt.scores?.readingRaw !== undefined
+          ? (typedAttempt.scores?.listeningRaw ?? 0) +
+            (typedAttempt.scores?.readingRaw ?? 0)
+          : undefined;
+      const totalPoints = typedAttempt.totalPoints;
+      const percentage =
+        rawScore !== undefined && totalPoints && totalPoints > 0
+          ? Math.round((rawScore / totalPoints) * 100)
+          : undefined;
+      const partLabels = examDoc?.sections
+        ? buildExamPartLabels(examDoc.sections, examDoc.curriculum?.part)
+        : undefined;
+
       return {
-        attemptId: attempt._id.toString(),
-        studentId: studentDoc?._id.toString() ?? attempt.studentId.toString(),
-        studentName: studentDoc?.fullName ?? studentDoc?.email ?? "Unknown",
+        attemptId: typedAttempt._id.toString(),
+        studentId: studentDoc?._id
+          ? studentDoc._id.toString()
+          : typedAttempt.studentId
+            ? String(typedAttempt.studentId)
+            : "",
+        studentName: studentDoc?.fullName ?? studentDoc?.email ?? "Tài khoản đã xoá",
         examTitle: examDoc?.title ?? "Unknown Exam",
-        submittedAt: attempt.submittedAt ?? null,
-        overallBand: attempt.scores?.overallBand ?? null,
-        suspicious: attempt.suspicious,
+        submittedAt: typedAttempt.submittedAt ?? null,
+        overallBand:
+          scoringMode === "raw"
+            ? null
+            : (typedAttempt.scores?.overallBand ?? null),
+        suspicious: typedAttempt.suspicious,
+        ...(examKind ? { examKind } : {}),
+        ...(scoringMode ? { scoringMode } : {}),
+        ...(typedAttempt.skills && typedAttempt.skills.length > 0
+          ? { skills: typedAttempt.skills }
+          : {}),
+        ...(partLabels && partLabels.length > 0 ? { partLabels } : {}),
+        ...(rawScore !== undefined ? { rawScore } : {}),
+        ...(totalPoints !== undefined ? { totalPoints } : {}),
+        ...(typedAttempt.correctCount !== undefined
+          ? { correctCount: typedAttempt.correctCount }
+          : {}),
+        ...(typedAttempt.questionCount !== undefined
+          ? { questionCount: typedAttempt.questionCount }
+          : {}),
+        ...(percentage !== undefined ? { percentage } : {}),
       };
     }
   );

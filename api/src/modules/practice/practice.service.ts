@@ -8,6 +8,11 @@ import { AttemptModel, type IAttempt } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
 import { countExamQuestions, countExamPoints, normalizeBannerUrl } from "../exams/exam.service.js";
+import {
+  buildCollectionPremiumMap,
+  hasExamPostSubmissionResources,
+  isExamPremiumForPractice,
+} from "./exam-tier.js";
 import type { CatalogQuery, HeatmapQuery } from "./practice.validation.js";
 
 export const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
@@ -75,6 +80,8 @@ export interface CatalogItem {
   questionCount: number;
   totalPoints: number;
   kind: "practice";
+  isPremium?: boolean;
+  hasPostSubmissionResources?: boolean;
   curriculum?: {
     collectionName?: string;
     testNumber?: number;
@@ -247,6 +254,11 @@ export async function getPracticeCatalog(
     attemptsByExam.set(k, list);
   }
 
+  const collectionNames = exams
+    .map((e) => e.curriculum?.collectionName ?? "")
+    .filter((name) => name.trim().length > 0);
+  const collectionPremiumMap = await buildCollectionPremiumMap(collectionNames);
+
   const items: CatalogItem[] = exams.map((exam) => {
     const totalQCount = countExamQuestions(exam);
     const totalPoints = countExamPoints(exam);
@@ -318,6 +330,8 @@ export async function getPracticeCatalog(
       questionCount: totalQCount,
       totalPoints,
       kind: "practice",
+      isPremium: isExamPremiumForPractice(exam, collectionPremiumMap),
+      hasPostSubmissionResources: hasExamPostSubmissionResources(exam),
       curriculum: exam.curriculum
         ? {
             collectionName: exam.curriculum.collectionName,

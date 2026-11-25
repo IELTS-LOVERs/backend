@@ -12,7 +12,6 @@ import { logger } from "../../common/utils/logger.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
-import { UserModel } from "../users/user.model.js";
 import { WritingReviewModel } from "./writing-review.model.js";
 import type { GradeWritingBody } from "./grading.validation.js";
 
@@ -128,23 +127,52 @@ export function assertTeacherOwnsAttempt(
   }
 }
 
+interface WritingExamRef {
+  _id: Types.ObjectId;
+  title?: string;
+  createdBy?: Types.ObjectId;
+}
+
+interface PendingAttemptRef {
+  _id: Types.ObjectId;
+  examId: Types.ObjectId;
+  studentId?: Types.ObjectId | { fullName?: string; email?: string } | null;
+  submittedAt?: Date | null;
+  suspicious?: boolean;
+}
+
+/** Pull the display fields out of a populated (or raw) student reference. */
+function readStudent(
+  ref: PendingAttemptRef["studentId"]
+): { fullName: string; email: string } {
+  if (ref && typeof ref === "object" && ("fullName" in ref || "email" in ref)) {
+    const student = ref as { fullName?: string; email?: string };
+    return { fullName: student.fullName ?? "", email: student.email ?? "" };
+  }
+  return { fullName: "", email: "" };
+}
+
+/**
+ * Pending Writing submissions for the grading queue.
+ *
+ * Everything is narrowed in the database: reviewed attempts are excluded with
+ * `$nin`, only the columns the queue renders are selected, the student is
+ * populated in the same query, and pagination uses `skip`/`limit`. The heavy
+ * `answers` / `resultDetails` arrays are never loaded.
+ */
 export async function getPendingWritingSubmissions(
   teacherId: string,
   role: string,
   options: { page?: number; limit?: number } = {}
 ): Promise<PendingWritingResult> {
-  const writingExamsQuery = ExamModel.find({ "sections.skill": "writing" }).select(
-    "_id title createdBy"
-  );
-  const writingExams =
-    typeof (writingExamsQuery as { lean?: () => unknown }).lean === "function"
-      ? await (writingExamsQuery as { lean: () => Promise<Array<{ _id: unknown; title?: string; createdBy?: unknown }>> }).lean()
-      : await (writingExamsQuery as unknown as Promise<Array<{ _id: unknown; title?: string; createdBy?: unknown }>>);
+  const writingExams = (await ExamModel.find({ "sections.skill": "writing" })
+    .select("_id title createdBy")
+    .lean()) as unknown as WritingExamRef[];
 
-  const writingExamMap = new Map<string, { _id: unknown; title?: string; createdBy?: unknown }>(
-    (writingExams ?? []).map((e) => [String(e._id), e])
+  const writingExamMap = new Map(
+    writingExams.map((exam) => [String(exam._id), exam])
   );
-  const writingExamIds = Array.from(writingExamMap.keys());
+  const writingExamIds = [...writingExamMap.keys()];
 
   if (writingExamIds.length === 0) {
     return { items: [], totalPending: 0 };
@@ -156,111 +184,57 @@ export async function getPendingWritingSubmissions(
   };
 
   if (role !== "admin") {
-    const teacherAssignmentsQuery = AssignmentModel.find({
+    const teacherAssignments = (await AssignmentModel.find({
       teacherId,
       examId: { $in: writingExamIds },
-    }).select("_id");
-    const teacherAssignments =
-      typeof (teacherAssignmentsQuery as { lean?: () => unknown }).lean === "function"
-        ? await (teacherAssignmentsQuery as { lean: () => Promise<Array<{ _id: unknown }>> }).lean()
-        : await (teacherAssignmentsQuery as unknown as Promise<Array<{ _id: unknown }>>);
-    const teacherAssignmentIds = (teacherAssignments ?? []).map((a) => a._id);
-
-    const teacherCreatedExamIds = (writingExams ?? [])
-      .filter((e) => e.createdBy && String(e.createdBy) === String(teacherId))
-      .map((e) => e._id);
+    })
+      .select("_id")
+      .lean()) as unknown as Array<{ _id: Types.ObjectId }>;
 
     attemptFilter.$or = [
-      { examId: { $in: teacherCreatedExamIds } },
-      { assignmentId: { $in: teacherAssignmentIds } },
+      {
+        examId: {
+          $in: writingExams
+            .filter((exam) => String(exam.createdBy) === String(teacherId))
+            .map((exam) => exam._id),
+        },
+      },
+      { assignmentId: { $in: teacherAssignments.map((a) => a._id) } },
     ];
   }
 
-  const attemptsQuery = AttemptModel.find(attemptFilter)
-    .select("_id examId studentId assignmentId submittedAt suspicious")
-    .sort({ submittedAt: 1 });
+  // Reviewed attempts are filtered out by the database so totals stay exact.
+  const reviewedIds = await WritingReviewModel.distinct("attemptId");
+  attemptFilter._id = { $nin: reviewedIds };
 
-  const attempts =
-    typeof (attemptsQuery as { lean?: () => unknown }).lean === "function"
-      ? await (attemptsQuery as { lean: () => Promise<Array<Record<string, unknown>>> }).lean()
-      : await (attemptsQuery as unknown as Promise<Array<Record<string, unknown>>>);
+  const [totalPending, attempts] = await Promise.all([
+    AttemptModel.countDocuments(attemptFilter),
+    (() => {
+      const query = AttemptModel.find(attemptFilter)
+        .select("_id examId studentId submittedAt suspicious")
+        .populate("studentId", "fullName email")
+        .sort({ submittedAt: 1 });
 
-  const attemptIds: string[] = (attempts ?? []).map((a) => String(a._id));
-  let reviewedIds = new Set<string>();
-  if (attemptIds.length > 0) {
-    const reviewsQuery = WritingReviewModel.find({ attemptId: { $in: attemptIds } }).select(
-      "attemptId"
-    );
-    const reviews =
-      typeof (reviewsQuery as { lean?: () => unknown }).lean === "function"
-        ? await (reviewsQuery as { lean: () => Promise<Array<{ attemptId: unknown }>> }).lean()
-        : await (reviewsQuery as unknown as Promise<Array<{ attemptId: unknown }>>);
-    reviewedIds = new Set((reviews ?? []).map((r) => String(r.attemptId)));
-  }
+      if (options.page !== undefined || options.limit !== undefined) {
+        const page = Math.max(1, options.page ?? 1);
+        const limit = Math.max(1, options.limit ?? 20);
+        query.skip((page - 1) * limit).limit(limit);
+      }
 
-  const pendingAttempts = (attempts ?? []).filter((a) => !reviewedIds.has(String(a._id)));
-  const totalPending = pendingAttempts.length;
+      return query.lean();
+    })(),
+  ]);
 
-  const paginationRequested =
-    options.page !== undefined || options.limit !== undefined;
-  const page = Math.max(1, options.page ?? 1);
-  const limit = Math.max(1, options.limit ?? 20);
-  const paginatedAttempts = paginationRequested
-    ? pendingAttempts.slice((page - 1) * limit, page * limit)
-    : pendingAttempts;
-
-  // Over-fetch optimization: populate user details only for the current page slice
-  const unpopulatedStudentIds = Array.from(
-    new Set(
-      paginatedAttempts
-        .map((a) => {
-          if (!a.studentId) return null;
-          if (typeof a.studentId === "object" && "fullName" in (a.studentId as object)) {
-            return null; // Already populated
-          }
-          if (typeof a.studentId === "object" && "_id" in (a.studentId as object)) {
-            return String((a.studentId as { _id: unknown })._id);
-          }
-          return String(a.studentId);
-        })
-        .filter((id): id is string => Boolean(id))
-    )
-  );
-
-  const students =
-    unpopulatedStudentIds.length > 0
-      ? await UserModel.find({ _id: { $in: unpopulatedStudentIds } })
-          .select("_id fullName email")
-          .lean()
-      : [];
-
-  const studentMap = new Map(students.map((s) => [String(s._id), s]));
-
-  const items: PendingWritingSubmission[] = paginatedAttempts.map((attempt) => {
-    const exam = writingExamMap.get(String(attempt.examId));
-    let student: { fullName?: string; email?: string } | undefined;
-    if (
-      attempt.studentId &&
-      typeof attempt.studentId === "object" &&
-      "fullName" in (attempt.studentId as object)
-    ) {
-      student = attempt.studentId as { fullName?: string; email?: string };
-    } else {
-      const sId =
-        attempt.studentId &&
-        typeof attempt.studentId === "object" &&
-        "_id" in (attempt.studentId as object)
-          ? String((attempt.studentId as { _id: unknown })._id)
-          : String(attempt.studentId);
-      student = studentMap.get(sId);
-    }
-
+  const items: PendingWritingSubmission[] = (
+    attempts as unknown as PendingAttemptRef[]
+  ).map((attempt) => {
+    const student = readStudent(attempt.studentId);
     return {
-      attemptId: String(attempt._id),
-      studentName: student?.fullName ?? "",
-      studentEmail: student?.email ?? "",
-      examTitle: exam?.title ?? "",
-      submittedAt: (attempt.submittedAt as Date | null) ?? null,
+      attemptId: attempt._id.toString(),
+      studentName: student.fullName,
+      studentEmail: student.email,
+      examTitle: writingExamMap.get(String(attempt.examId))?.title ?? "",
+      submittedAt: attempt.submittedAt ?? null,
       hasSuspiciousActivity: Boolean(attempt.suspicious),
     };
   });
@@ -351,8 +325,8 @@ export async function getAttemptForGrading(
   return {
     attemptId: attempt._id.toString(),
     student: {
-      id: student?._id?.toString() ?? attempt.studentId.toString(),
-      fullName: student?.fullName ?? "",
+      id: student?._id?.toString() ?? attempt.studentId?.toString() ?? "",
+      fullName: student?.fullName ?? "Tài khoản đã xoá",
     },
     writingTasks,
   };

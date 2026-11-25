@@ -111,6 +111,11 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
     scoringMode,
     bandConversion,
     disableTextSelection: data.disableTextSelection ?? false,
+    listeningAudioMediaId:
+      data.listeningAudioMediaId && mongoose.Types.ObjectId.isValid(data.listeningAudioMediaId)
+        ? new mongoose.Types.ObjectId(data.listeningAudioMediaId)
+        : undefined,
+    isPremium: data.isPremium ?? false,
     curriculum: mapCurriculumInput(data.curriculum),
     postSubmissionResources: mapResourcesInput(data.postSubmissionResources),
     durationMinutes: data.durationMinutes,
@@ -130,6 +135,7 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
     scoringMode: exam.scoringMode,
     bandConversion: exam.bandConversion,
     disableTextSelection: exam.disableTextSelection ?? false,
+    isPremium: exam.isPremium ?? false,
     curriculum: exam.curriculum,
     sectionsCount: exam.sections.length,
     type: exam.kind,
@@ -268,6 +274,7 @@ export async function list(
             ? "raw"
             : exam.scoringMode ?? "band",
         bandConversion: exam.kind === "practice" ? undefined : exam.bandConversion,
+        isPremium: exam.isPremium ?? false,
         curriculum: exam.curriculum,
         sectionsCount: exam.sections?.length ?? 0,
         skills: collectExamSkills(exam.sections),
@@ -298,6 +305,7 @@ export async function getById(
 ): Promise<ExamDetail | StudentExamDetail> {
   const exam = await ExamModel.findById(id).populate([
     { path: "sections.mediaIds", model: "Media" },
+    { path: "listeningAudioMediaId", model: "Media" },
   ]);
 
   if (!exam) {
@@ -385,6 +393,11 @@ export async function getById(
         : exam.scoringMode ?? "band",
     bandConversion: exam.kind === "practice" ? undefined : exam.bandConversion,
     disableTextSelection: exam.disableTextSelection ?? false,
+    listeningAudioMediaId: extractMediaId(exam.listeningAudioMediaId) || null,
+    listeningAudio: exam.listeningAudioMediaId
+      ? toCandidateMediaItem(exam.listeningAudioMediaId, mediaUrlMap)
+      : null,
+    isPremium: exam.isPremium ?? false,
     bandConversionDefaults: {
       listening: defaultThresholdsForSkill("listening"),
       readingAcademic: defaultThresholdsForSkill("reading", "academic"),
@@ -412,6 +425,7 @@ export async function update(
 ): Promise<void> {
   const exam = await findOwnedExam(id, userId, role);
   const previousContentSignature = examContentSignature(exam.sections);
+  const previousListeningAudioId = extractMediaId(exam.listeningAudioMediaId);
 
   const newKind = data.kind ?? data.type;
   if (newKind !== undefined && newKind !== exam.kind) {
@@ -432,6 +446,15 @@ export async function update(
   if (data.bannerUrl !== undefined) exam.bannerUrl = toStoredBannerUrl(data.bannerUrl);
   if (data.disableTextSelection !== undefined) {
     exam.disableTextSelection = data.disableTextSelection;
+  }
+  if (data.listeningAudioMediaId !== undefined) {
+    exam.listeningAudioMediaId =
+      data.listeningAudioMediaId && mongoose.Types.ObjectId.isValid(data.listeningAudioMediaId)
+        ? new mongoose.Types.ObjectId(data.listeningAudioMediaId)
+        : undefined;
+  }
+  if (data.isPremium !== undefined) {
+    exam.isPremium = data.isPremium;
   }
   if (
     data.scoringMode !== undefined ||
@@ -467,7 +490,21 @@ export async function update(
   if (data.curriculum !== undefined) exam.curriculum = mapCurriculumInput(data.curriculum);
   if (data.postSubmissionResources !== undefined) exam.postSubmissionResources = mapResourcesInput(data.postSubmissionResources);
   if (data.durationMinutes !== undefined) exam.durationMinutes = data.durationMinutes;
-  if (data.sections !== undefined) exam.sections = mapSections(data.sections);
+  if (data.sections !== undefined) {
+    exam.sections = mapSections(data.sections);
+    if (
+      exam.kind === "practice" &&
+      exam.sections.length === 1 &&
+      exam.sections[0].skill !== "writing" &&
+      data.curriculum === undefined &&
+      exam.curriculum?.part !== undefined
+    ) {
+      exam.curriculum = {
+        ...exam.curriculum,
+        part: exam.sections[0].part,
+      };
+    }
+  }
   if (data.openAt !== undefined) exam.openAt = data.openAt ? new Date(data.openAt) : undefined;
   if (data.closeAt !== undefined) exam.closeAt = data.closeAt ? new Date(data.closeAt) : undefined;
 
@@ -475,7 +512,8 @@ export async function update(
   // revision. Metadata edits (title, dates, banner…) must not disturb students
   // who are currently taking the exam.
   const contentChanged =
-    examContentSignature(exam.sections) !== previousContentSignature;
+    examContentSignature(exam.sections) !== previousContentSignature ||
+    extractMediaId(exam.listeningAudioMediaId) !== previousListeningAudioId;
 
   if (contentChanged) {
     if (exam.status !== "draft") {
@@ -531,6 +569,15 @@ export async function updateMetadata(
   if (data.bannerUrl !== undefined) exam.bannerUrl = toStoredBannerUrl(data.bannerUrl);
   if (data.disableTextSelection !== undefined) {
     exam.disableTextSelection = data.disableTextSelection;
+  }
+  if (data.listeningAudioMediaId !== undefined) {
+    exam.listeningAudioMediaId =
+      data.listeningAudioMediaId && mongoose.Types.ObjectId.isValid(data.listeningAudioMediaId)
+        ? new mongoose.Types.ObjectId(data.listeningAudioMediaId)
+        : undefined;
+  }
+  if (data.isPremium !== undefined) {
+    exam.isPremium = data.isPremium;
   }
   if (
     data.scoringMode !== undefined ||
@@ -610,6 +657,36 @@ export async function updateCurriculum(
   const exam = await findOwnedExam(id, userId, role);
 
   exam.curriculum = mapCurriculumInput(data);
+
+  // When a standalone single-section practice exam changes its part in curriculum
+  // (e.g., Reading Passage 2), sync the single section's part and default title so
+  // authoring and validation stay consistent instead of jumping back to Passage 1.
+  if (
+    exam.kind === "practice" &&
+    Array.isArray(exam.sections) &&
+    exam.sections.length === 1 &&
+    exam.sections[0].skill !== "writing"
+  ) {
+    const nextPart = exam.curriculum?.part;
+    const maxPart = exam.sections[0].skill === "reading" ? 3 : 4;
+    if (typeof nextPart === "number" && nextPart >= 1 && nextPart <= maxPart) {
+      exam.sections[0].part = nextPart;
+      const curTitle = (exam.sections[0].title ?? "").trim();
+      if (
+        !curTitle ||
+        /^Reading\s+Passage\s+\d+$/i.test(curTitle) ||
+        /^Passage\s+\d+$/i.test(curTitle) ||
+        /^Listening\s+Part\s+\d+$/i.test(curTitle) ||
+        /^Part\s+\d+$/i.test(curTitle)
+      ) {
+        exam.sections[0].title =
+          exam.sections[0].skill === "reading"
+            ? `Reading Passage ${nextPart}`
+            : `Listening Part ${nextPart}`;
+      }
+    }
+  }
+
   await exam.save();
 
   return exam.curriculum ?? null;
@@ -837,6 +914,8 @@ export async function clone(
         ? normalizeBandConversion(original.bandConversion)
         : undefined,
     disableTextSelection: original.disableTextSelection ?? false,
+    listeningAudioMediaId: original.listeningAudioMediaId,
+    isPremium: original.isPremium ?? false,
     curriculum: original.curriculum,
     postSubmissionResources: original.postSubmissionResources,
     durationMinutes: original.durationMinutes,

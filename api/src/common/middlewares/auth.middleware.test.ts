@@ -47,6 +47,7 @@ describe("authenticate (FIX-05 / FIX-20)", () => {
       id: user._id.toString(),
       role: "teacher",
       email: "student@example.com",
+      accountTier: "free",
     });
   });
 

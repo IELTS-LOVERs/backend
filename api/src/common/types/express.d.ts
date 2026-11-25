@@ -5,6 +5,7 @@ declare global {
         id: string;
         role: string;
         email: string;
+        accountTier?: "free" | "premium";
       };
     }
   }

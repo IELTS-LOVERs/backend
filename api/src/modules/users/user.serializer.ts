@@ -1,6 +1,7 @@
 import type { IUser } from "../users/user.model.js";
 
 export function toSafeUser(user: IUser) {
+  const withDerived = user as IUser & { avatarUrl?: string | null };
   return {
     id: user._id.toString(),
     email: user.email,
@@ -9,7 +10,12 @@ export function toSafeUser(user: IUser) {
     role: user.role,
     targetBand: user.targetBand ?? null,
     status: user.status,
+    accountTier: user.accountTier ?? "free",
+    approvedAt: user.approvedAt ?? null,
+    rejectedReason: user.rejectedReason ?? null,
+    pendingClassCode: user.pendingClassCode ?? null,
     avatarMediaId: user.avatarMediaId ? user.avatarMediaId.toString() : null,
+    avatarUrl: withDerived.avatarUrl ?? null,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
   };

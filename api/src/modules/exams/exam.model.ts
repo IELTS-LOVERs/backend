@@ -97,6 +97,10 @@ export interface IExam extends mongoose.Document {
   bandConversion?: IBandConversion;
   /** When true candidates cannot select / highlight exam text. */
   disableTextSelection?: boolean;
+  /** Optional single audio media track shared across all Listening parts (plays continuously). */
+  listeningAudioMediaId?: Types.ObjectId;
+  /** When true, only Premium students can access this exam in free practice catalog. */
+  isPremium?: boolean;
   curriculum?: IExamCurriculum;
   postSubmissionResources?: IExamPostSubmissionResources;
   durationMinutes: number;
@@ -206,6 +210,8 @@ const ExamSchema = new Schema<IExam>(
       type: Boolean,
       default: false,
     },
+    listeningAudioMediaId: { type: Schema.Types.ObjectId, ref: "Media" },
+    isPremium: { type: Boolean, default: false },
     curriculum: {
       collectionName: { type: String, trim: true, maxlength: 120 },
       testNumber: { type: Number, min: 1 },

@@ -75,14 +75,23 @@ export function extractTemplateNumbers(template: string): number[] {
  * questions were renumbered on insert — the k-th blank is matched with the k-th
  * question instead. Unknown numbers are left untouched.
  */
-export function alignTemplateNumbers(
+function extractDocText(node: unknown): string {
+  if (!node || typeof node !== "object") return "";
+  if (Array.isArray(node)) return node.map(extractDocText).join(" ");
+  const obj = node as Record<string, unknown>;
+  if (obj.type === "text" && typeof obj.text === "string") return obj.text;
+  if (Array.isArray(obj.content)) return obj.content.map(extractDocText).join(" ");
+  return "";
+}
+
+function buildTemplateRemap(
   template: string,
   oldNumbers: ReadonlyArray<number | null | undefined>,
   newNumbers: readonly number[]
-): string {
-  if (!template || newNumbers.length === 0) return template;
+): ReadonlyMap<number, number> {
+  if (!template || newNumbers.length === 0) return new Map();
   const blanks = extractTemplateNumbers(template);
-  if (blanks.length === 0) return template;
+  if (blanks.length === 0) return new Map();
 
   const remap = new Map<number, number>();
   oldNumbers.forEach((oldNumber, index) => {
@@ -100,12 +109,59 @@ export function alignTemplateNumbers(
     blanks.some((number) => !remap.has(number)) &&
     blanks.length === newNumbers.length
   ) {
-    return rewriteTemplateNumbers(
-      template,
-      new Map(blanks.map((number, index) => [number, newNumbers[index]]))
-    );
+    return new Map(blanks.map((number, index) => [number, newNumbers[index]]));
   }
 
+  return remap;
+}
+
+export function rewriteRichDocNumbers(
+  node: unknown,
+  remap: ReadonlyMap<number, number>
+): unknown {
+  if (!node || typeof node !== "object" || remap.size === 0) return node;
+  if (Array.isArray(node)) {
+    let changed = false;
+    const mapped = node.map((child) => {
+      const next = rewriteRichDocNumbers(child, remap);
+      if (next !== child) changed = true;
+      return next;
+    });
+    return changed ? mapped : node;
+  }
+  const obj = node as Record<string, unknown>;
+  let nextText = obj.text;
+  let changed = false;
+  if (typeof obj.text === "string") {
+    const rewritten = rewriteTemplateNumbers(obj.text, remap);
+    if (rewritten !== obj.text) {
+      nextText = rewritten;
+      changed = true;
+    }
+  }
+  let nextContent = obj.content;
+  if (Array.isArray(obj.content)) {
+    const rewrittenContent = rewriteRichDocNumbers(obj.content, remap);
+    if (rewrittenContent !== obj.content) {
+      nextContent = rewrittenContent;
+      changed = true;
+    }
+  }
+  if (!changed) return node;
+  return {
+    ...obj,
+    ...(typeof nextText === "string" ? { text: nextText } : {}),
+    ...(nextContent !== undefined ? { content: nextContent } : {}),
+  };
+}
+
+export function alignTemplateNumbers(
+  template: string,
+  oldNumbers: ReadonlyArray<number | null | undefined>,
+  newNumbers: readonly number[]
+): string {
+  const remap = buildTemplateRemap(template, oldNumbers, newNumbers);
+  if (remap.size === 0) return template;
   return rewriteTemplateNumbers(template, remap);
 }
 
@@ -150,14 +206,32 @@ export function normalizeExamSectionNumbering<T extends NumberableSection>(
 
       const config = group.config;
       let nextConfig = config;
-      if (typeof config?.template === "string") {
-        const template = alignTemplateNumbers(
-          config.template,
-          oldNumbers,
-          newNumbers
-        );
-        if (template !== config.template) {
-          nextConfig = { ...config, template };
+      const templateStr =
+        typeof config?.template === "string"
+          ? config.template
+          : config?.templateDoc
+            ? extractDocText(config.templateDoc)
+            : "";
+      const remap = buildTemplateRemap(templateStr, oldNumbers, newNumbers);
+      if (remap.size > 0 && config) {
+        let configChanged = false;
+        const updatedConfig: Record<string, unknown> = { ...config };
+        if (typeof config.template === "string") {
+          const template = rewriteTemplateNumbers(config.template, remap);
+          if (template !== config.template) {
+            updatedConfig.template = template;
+            configChanged = true;
+          }
+        }
+        if (config.templateDoc && typeof config.templateDoc === "object") {
+          const nextDoc = rewriteRichDocNumbers(config.templateDoc, remap);
+          if (nextDoc !== config.templateDoc) {
+            updatedConfig.templateDoc = nextDoc;
+            configChanged = true;
+          }
+        }
+        if (configChanged) {
+          nextConfig = updatedConfig;
           groupChanged = true;
         }
       }

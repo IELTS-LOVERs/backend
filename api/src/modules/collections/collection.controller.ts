@@ -6,6 +6,7 @@ import type {
   AddExamsToCollectionBody,
   CreateCollectionBody,
   ListCollectionsQuery,
+  MoveExamsBetweenCollectionsBody,
   ReorderExamsInCollectionBody,
   UpdateCollectionBody,
   UpdateExamInCollectionBody,
@@ -85,5 +86,13 @@ export async function reorderExamsInCollection(req: Request, res: Response): Pro
   const id = req.params.id as string;
   const body = req.body as ReorderExamsInCollectionBody;
   const result = await collectionService.reorderExamsInCollection(id, body, user.id, user.role);
+  sendSuccess(res, result);
+}
+
+export async function moveExamsBetweenCollections(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const id = req.params.id as string;
+  const body = req.body as MoveExamsBetweenCollectionsBody;
+  const result = await collectionService.moveExamsToCollection(id, body, user.id, user.role);
   sendSuccess(res, result);
 }

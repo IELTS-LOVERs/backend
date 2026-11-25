@@ -2,13 +2,24 @@ import { requireUser } from "../../common/middlewares/auth.middleware.js";
 import type { Request, Response } from "express";
 import { sendSuccess } from "../../common/utils/response.util.js";
 import * as mediaService from "./media.service.js";
-import type { ListMediaQuery, PresignUploadBody } from "./media.validation.js";
+import type {
+  ListMediaQuery,
+  PresignAvatarUploadBody,
+  PresignUploadBody,
+} from "./media.validation.js";
 
 
 export async function presignUpload(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const body = req.body as PresignUploadBody;
   const result = await mediaService.createPresignedUpload(body, user.id);
+  sendSuccess(res, result);
+}
+
+export async function presignAvatarUpload(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const body = req.body as PresignAvatarUploadBody;
+  const result = await mediaService.createAvatarPresignedUpload(body, user.id);
   sendSuccess(res, result);
 }
 

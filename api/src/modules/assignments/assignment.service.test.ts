@@ -71,6 +71,7 @@ describe("getAssignmentsForTeacher", () => {
   it("filters by teacherId for teacher role", async () => {
     let capturedQuery: Record<string, unknown> | undefined;
     const mockFind = {
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
       sort: vi.fn().mockReturnThis(),
       skip: vi.fn().mockReturnThis(),
@@ -101,6 +102,7 @@ describe("getAssignmentsForTeacher", () => {
   it("does not filter by teacherId for admin role", async () => {
     let capturedQuery: Record<string, unknown> | undefined;
     const mockFind = {
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
       sort: vi.fn().mockReturnThis(),
       skip: vi.fn().mockReturnThis(),
@@ -162,6 +164,7 @@ describe("getAssignmentsForTeacher", () => {
     });
 
     const mockFind = {
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
       sort: vi.fn().mockReturnThis(),
       skip: vi.fn().mockReturnThis(),
@@ -203,10 +206,11 @@ describe("getAssignmentsForTeacher", () => {
     const requestedExamId = new mongoose.Types.ObjectId();
     let capturedQuery: Record<string, unknown> | undefined;
 
-    vi.spyOn(ExamModel, "find").mockResolvedValueOnce([
-      { _id: requestedExamId, kind: "mock" },
-    ] as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([{ _id: requestedExamId, kind: "mock" }]),
+    } as never);
     const mockFind = {
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
       sort: vi.fn().mockReturnThis(),
       skip: vi.fn().mockReturnThis(),

@@ -87,6 +87,11 @@ export function collectExamMediaIds(exam: IExam): string[] {
   };
   const ids = new Set<string>();
 
+  if (examObj.listeningAudioMediaId) {
+    const sharedAudioId = extractMediaId(examObj.listeningAudioMediaId);
+    if (mongoose.Types.ObjectId.isValid(sharedAudioId)) ids.add(sharedAudioId);
+  }
+
   for (const section of examObj.sections ?? []) {
     for (const media of section.mediaIds ?? []) {
       const id = extractMediaId(media);
@@ -213,6 +218,7 @@ export const GROUP_CONFIG_WHITELIST = new Set<string>([
   "allowReuse",
   "allowChangeAnswer",
   "template",
+  "templateDoc",
   "maxWords",
   "allowNumbers",
   "wordLimitText",
@@ -220,7 +226,6 @@ export const GROUP_CONFIG_WHITELIST = new Set<string>([
   "imageMediaId",
   "labels",
   "minWords",
-  "sampleAnswer",
   "bandDescriptors",
   "topics",
   "cueCard",
@@ -230,12 +235,18 @@ export const GROUP_CONFIG_WHITELIST = new Set<string>([
   "questions",
 ]);
 
+const POST_SUBMIT_CONFIG_KEYS = new Set<string>(["sampleAnswer"]);
+
 export function stripGroupConfig(
-  config: Record<string, unknown>
+  config: Record<string, unknown>,
+  includePostSubmitContent = false
 ): Record<string, unknown> {
   const safe: Record<string, unknown> = {};
   for (const key of Object.keys(config)) {
-    if (GROUP_CONFIG_WHITELIST.has(key)) {
+    if (
+      GROUP_CONFIG_WHITELIST.has(key) ||
+      (includePostSubmitContent && POST_SUBMIT_CONFIG_KEYS.has(key))
+    ) {
       safe[key] = config[key];
     }
   }
@@ -244,16 +255,29 @@ export function stripGroupConfig(
 
 /**
  * Whitelist-serializes a populated exam for the candidate, guaranteeing that
- * `acceptedAnswers` and `explanation` can never leak.
+ * `acceptedAnswers` and `explanation` can never leak. Post-submission content
+ * (`transcript`, `sampleAnswer`) is omitted during live attempts and included
+ * only when `includePostSubmitContent: true` (post-submit review).
  */
 export function buildCandidateExam(
   exam: IExam,
-  urlMap?: Map<string, string>
+  urlMap?: Map<string, string>,
+  options?: { includePostSubmitContent?: boolean }
 ): CandidateExam {
-  const examObj = exam.toObject() as unknown as RawExamObject;
+  const includePostSubmit = options?.includePostSubmitContent === true;
+  const maybeToObject = exam as unknown as { toObject?: () => unknown };
+  const examObj = (
+    typeof maybeToObject.toObject === "function"
+      ? maybeToObject.toObject()
+      : exam
+  ) as RawExamObject;
   const normalizedSections = normalizeExamSectionNumbering(
     examObj.sections ?? []
   ).sections;
+
+  const listeningAudio = examObj.listeningAudioMediaId
+    ? toCandidateMediaItem(examObj.listeningAudioMediaId, urlMap)
+    : null;
 
   return {
     id: examObj._id.toString(),
@@ -262,6 +286,7 @@ export function buildCandidateExam(
     scoringMode:
       exam.scoringMode ?? (exam.kind === "practice" ? "raw" : "band"),
     disableTextSelection: exam.disableTextSelection ?? false,
+    ...(listeningAudio ? { listeningAudio } : {}),
     sections: normalizedSections.map((section: RawPopulatedSection): CandidateExamSection => {
       const sectionMedia = (section.mediaIds ?? [])
         .map((item) => toCandidateMediaItem(item, urlMap))
@@ -282,7 +307,7 @@ export function buildCandidateExam(
             groupType: group.groupType,
             instructions: group.instructions ?? "",
             instructionsDoc: group.instructionsDoc ?? null,
-            config: stripGroupConfig(group.config ?? {}),
+            config: stripGroupConfig(group.config ?? {}, includePostSubmit),
             media: groupMedia,
             questions: (group.questions ?? []).map((q) => {
               const qMedia = (q.mediaIds ?? [])
@@ -312,7 +337,7 @@ export function buildCandidateExam(
         instructionsDoc: section.instructionsDoc ?? null,
         passageText: section.passageText ?? null,
         passageDoc: section.passageDoc ?? null,
-        transcript: section.transcript ?? null,
+        transcript: includePostSubmit ? (section.transcript ?? null) : null,
         mediaIds: sectionMediaIds,
         media: sectionMedia,
         questionGroups: candidateGroups,

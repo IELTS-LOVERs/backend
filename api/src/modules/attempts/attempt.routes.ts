@@ -7,6 +7,7 @@ import * as attemptController from "./attempt.controller.js";
 import {
   AutosaveAnswersSchema,
   GetMyAttemptsSchema,
+  ListSubmissionsSchema,
   StartAttemptSchema,
 } from "./attempt.validation.js";
 
@@ -25,6 +26,13 @@ router.get(
   validate(GetMyAttemptsSchema),
   attemptController.getMyAttempts
 );
+router.get(
+  "/submissions",
+  authenticate,
+  requireRoles("teacher", "admin"),
+  validate(ListSubmissionsSchema),
+  attemptController.listSubmissions
+);
 router.get("/:id", authenticate, attemptController.getAttempt);
 router.get("/:id/revision", authenticate, attemptController.getRevision);
 router.get("/:id/exam", authenticate, attemptController.getExamContent);
@@ -36,6 +44,7 @@ router.patch(
 );
 router.post("/:id/submit", authenticate, attemptController.submit);
 router.get("/:id/result", authenticate, attemptController.getResult);
+router.get("/:id/review", authenticate, attemptController.getReview);
 router.get("/:id/events", authenticate, antiCheatController.getEvents);
 
 export { router as attemptRoutes };

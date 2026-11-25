@@ -1,13 +1,18 @@
 import type { Request, Response } from "express";
 import { UnauthorizedError } from "../../common/errors/AppError.js";
+import { requireUser } from "../../common/middlewares/auth.middleware.js";
 import { sendSuccess } from "../../common/utils/response.util.js";
 import { toSafeUser } from "./user.serializer.js";
 import * as userService from "./user.service.js";
 import type {
+  ApproveUserBody,
   CreateUserBody,
+  IssueWarningBody,
   ListStudentsQuery,
   ListUsersQuery,
+  RejectUserBody,
   UpdateUserStatusBody,
+  UpdateUserTierBody,
 } from "./user.validation.js";
 
 export async function getMe(req: Request, res: Response): Promise<void> {
@@ -45,12 +50,20 @@ export async function adminResetPassword(req: Request, res: Response): Promise<v
 export async function listUsers(req: Request, res: Response): Promise<void> {
   const query = req.query as unknown as ListUsersQuery;
   const result = await userService.listUsers(query);
-  sendSuccess(res, result.users.map(toSafeUser), 200, {
-    page: result.page,
-    limit: result.limit,
-    total: result.total,
-    totalPages: result.totalPages,
-  });
+  sendSuccess(
+    res,
+    result.users.map((u) => ({
+      ...toSafeUser(u),
+      warningCount: result.warningCounts.get(u._id.toString()) ?? 0,
+    })),
+    200,
+    {
+      page: result.page,
+      limit: result.limit,
+      total: result.total,
+      totalPages: result.totalPages,
+    }
+  );
 }
 
 export async function listStudents(req: Request, res: Response): Promise<void> {
@@ -59,9 +72,10 @@ export async function listStudents(req: Request, res: Response): Promise<void> {
 
   sendSuccess(
     res,
-    result.students.map(({ user, classes }) => ({
+    result.students.map(({ user, classes, warningCount }) => ({
       ...toSafeUser(user),
       classes,
+      warningCount,
     })),
     200,
     {
@@ -79,11 +93,95 @@ export async function createUser(req: Request, res: Response): Promise<void> {
   sendSuccess(res, toSafeUser(user), 201);
 }
 
+export async function approveUser(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const userId = req.params.id as string;
+  const body = req.body as ApproveUserBody;
+  const user = await userService.approveUser(userId, body, {
+    id: actor.id,
+    role: actor.role,
+  });
+  sendSuccess(res, toSafeUser(user));
+}
+
+export async function rejectUser(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const userId = req.params.id as string;
+  const body = (req.body ?? {}) as RejectUserBody;
+  const user = await userService.rejectUser(userId, body.reason, {
+    id: actor.id,
+    role: actor.role,
+  });
+  sendSuccess(res, toSafeUser(user));
+}
+
+export async function updateUserTier(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const userId = req.params.id as string;
+  const body = req.body as UpdateUserTierBody;
+  const user = await userService.updateUserTier(userId, body.accountTier, {
+    id: actor.id,
+    role: actor.role,
+  });
+  sendSuccess(res, toSafeUser(user));
+}
+
 export async function updateUserStatus(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
   const userId = req.params.id as string;
   const body = req.body as UpdateUserStatusBody;
-  const user = await userService.updateUserStatus(userId, body.status);
+  const user = await userService.updateUserStatus(userId, body.status, {
+    id: actor.id,
+    role: actor.role,
+  });
   sendSuccess(res, toSafeUser(user));
+}
+
+export async function deleteUser(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const userId = req.params.id as string;
+  await userService.deleteUser(userId, { id: actor.id, role: actor.role });
+  sendSuccess(res, { message: "Đã xoá tài khoản người dùng" });
+}
+
+export async function issueWarning(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const studentId = req.params.id as string;
+  const body = req.body as IssueWarningBody;
+  const warning = await userService.issueStudentWarning(studentId, body, {
+    id: actor.id,
+    role: actor.role,
+  });
+  sendSuccess(res, warning, 201);
+}
+
+export async function listStudentWarnings(req: Request, res: Response): Promise<void> {
+  const studentId = req.params.id as string;
+  const warnings = await userService.listStudentWarnings(studentId);
+  sendSuccess(res, warnings);
+}
+
+export async function deleteWarning(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const warningId = req.params.warningId as string;
+  await userService.deleteStudentWarning(warningId, {
+    id: actor.id,
+    role: actor.role,
+  });
+  sendSuccess(res, { message: "Đã xoá cảnh cáo" });
+}
+
+export async function getMyWarnings(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const warnings = await userService.getMyWarnings(actor.id);
+  sendSuccess(res, warnings);
+}
+
+export async function acknowledgeWarning(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const warningId = req.params.warningId as string;
+  const warning = await userService.acknowledgeWarning(warningId, actor.id);
+  sendSuccess(res, warning);
 }
 
 export async function revokeSessions(req: Request, res: Response): Promise<void> {

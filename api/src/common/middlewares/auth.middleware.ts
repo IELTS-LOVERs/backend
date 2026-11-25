@@ -34,6 +34,7 @@ export function requireUser(req: Request): AuthenticatedUser {
 export interface CachedAuthUser {
   id: string;
   status: string;
+  accountTier?: "free" | "premium";
   tokenVersion?: number;
   role: string;
   email: string;
@@ -107,7 +108,7 @@ export async function authenticate(
 
     if (!userState || now - userState.cachedAt > AUTH_USER_CACHE_TTL_MS) {
       const user = await UserModel.findById(payload.sub).select(
-        "status tokenVersion role email activeSessionId"
+        "status accountTier tokenVersion role email activeSessionId"
       );
 
       if (!user) {
@@ -119,6 +120,7 @@ export async function authenticate(
       userState = {
         id: user._id.toString(),
         status: user.status,
+        accountTier: (user.accountTier as "free" | "premium" | undefined) ?? "free",
         tokenVersion: user.tokenVersion,
         role: user.role,
         email: user.email,
@@ -128,7 +130,7 @@ export async function authenticate(
       authUserCache.set(payload.sub, userState);
     }
 
-    if (userState.status === "suspended") {
+    if (userState.status !== "active") {
       next(new UnauthorizedError("UNAUTHORIZED", "Tài khoản không khả dụng."));
       return;
     }
@@ -167,6 +169,7 @@ export async function authenticate(
       id: userState.id,
       role: userState.role,
       email: userState.email,
+      accountTier: userState.accountTier ?? "free",
     };
     next();
   } catch (error) {

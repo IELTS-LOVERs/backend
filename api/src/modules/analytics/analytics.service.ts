@@ -5,6 +5,7 @@ import {
   NotFoundError,
 } from "../../common/errors/AppError.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
+import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import {
   collectMultiSelectKeys,
   gradeMultiSelectAnswer,
@@ -368,28 +369,64 @@ export async function getStudentProgress(
     status: { $in: ["submitted", "expired"] },
   });
   if (typeof (progressQuery as { select?: unknown }).select === "function") {
-    progressQuery = (progressQuery as { select: (p: string) => typeof progressQuery }).select("_id examId submittedAt scores");
+    progressQuery = (progressQuery as { select: (p: string) => typeof progressQuery }).select(
+      "_id examId submittedAt scores examKind scoringMode skills questionCount totalPoints correctCount wrongCount blankCount"
+    );
   }
   let chainedProgress = progressQuery
-    .populate("examId", "title")
-    .sort({ submittedAt: 1 })
-    .limit(query.limit ?? 20);
+    .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
+    .sort({ submittedAt: -1, _id: -1 })
+    .limit(query.limit ?? 100);
   if (typeof (chainedProgress as { lean?: unknown }).lean === "function") {
     chainedProgress = (chainedProgress as { lean: () => typeof chainedProgress }).lean();
   }
-  const attempts = (await chainedProgress) as unknown as Array<{
+  const rawAttempts = (await chainedProgress) as unknown as Array<{
     _id: Types.ObjectId;
     examId: unknown;
     submittedAt?: Date;
     scores?: IAttemptScores;
+    examKind?: "practice" | "mock";
+    scoringMode?: "band" | "raw";
+    skills?: string[];
+    questionCount?: number;
+    totalPoints?: number;
+    correctCount?: number;
+    wrongCount?: number;
+    blankCount?: number;
   }>;
 
+  // Sort chronologically (oldest -> newest) among the latest N attempts so trend charts flow left-to-right.
+  const attempts = [...rawAttempts].sort((a, b) => {
+    const tA = a.submittedAt ? new Date(a.submittedAt).getTime() : 0;
+    const tB = b.submittedAt ? new Date(b.submittedAt).getTime() : 0;
+    return tA - tB;
+  });
 
   const points: StudentProgressPoint[] = attempts.map((attempt) => {
     const exam = attempt.examId as unknown as {
       _id?: Types.ObjectId;
       title?: string;
+      kind?: "practice" | "mock";
+      scoringMode?: "band" | "raw";
+      sections?: Array<{ skill?: string; part?: number }>;
+      curriculum?: { part?: number };
     } | null;
+
+    const examKind = attempt.examKind ?? exam?.kind;
+    const scoringMode =
+      examKind === "practice" ? "raw" : (attempt.scoringMode ?? exam?.scoringMode);
+    const rawScore =
+      attempt.scores?.listeningRaw !== undefined || attempt.scores?.readingRaw !== undefined
+        ? (attempt.scores?.listeningRaw ?? 0) + (attempt.scores?.readingRaw ?? 0)
+        : undefined;
+    const totalPoints = attempt.totalPoints;
+    const percentage =
+      rawScore !== undefined && totalPoints && totalPoints > 0
+        ? Math.round((rawScore / totalPoints) * 100)
+        : undefined;
+    const partLabels = exam?.sections
+      ? buildExamPartLabels(exam.sections, exam.curriculum?.part)
+      : undefined;
 
     return {
       attemptId: attempt._id.toString(),
@@ -400,6 +437,17 @@ export async function getStudentProgress(
       reading: attempt.scores?.readingBand ?? null,
       writing: attempt.scores?.writingBand ?? null,
       overall: attempt.scores?.overallBand ?? null,
+      ...(examKind ? { examKind } : {}),
+      ...(scoringMode ? { scoringMode } : {}),
+      ...(attempt.skills && attempt.skills.length > 0 ? { skills: attempt.skills } : {}),
+      ...(partLabels && partLabels.length > 0 ? { partLabels } : {}),
+      ...(attempt.correctCount !== undefined ? { correctCount: attempt.correctCount } : {}),
+      ...(attempt.wrongCount !== undefined ? { wrongCount: attempt.wrongCount } : {}),
+      ...(attempt.blankCount !== undefined ? { blankCount: attempt.blankCount } : {}),
+      ...(attempt.questionCount !== undefined ? { questionCount: attempt.questionCount } : {}),
+      ...(rawScore !== undefined ? { rawScore } : {}),
+      ...(totalPoints !== undefined ? { totalPoints } : {}),
+      ...(percentage !== undefined ? { percentage } : {}),
     };
   });
 

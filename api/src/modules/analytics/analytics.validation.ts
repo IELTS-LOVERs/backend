@@ -15,7 +15,7 @@ export const ClassAnalyticsSchema = z.object({
 export const StudentProgressSchema = z.object({
   query: z.object({
     studentId: z.string().optional(),
-    limit: z.coerce.number().int().positive().max(50).default(20),
+    limit: z.coerce.number().int().positive().max(500).default(100),
   }),
 });
 

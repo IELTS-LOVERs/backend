@@ -4,7 +4,9 @@ const { Schema, model } = mongoose;
 
 export type UserRole = "student" | "teacher" | "admin";
 
-export type UserStatus = "active" | "inactive" | "suspended";
+export type UserStatus = "pending" | "active" | "inactive" | "suspended" | "rejected";
+
+export type AccountTier = "free" | "premium";
 
 export interface IConsumedRefreshHash {
   tokenHash: string;
@@ -40,6 +42,11 @@ export interface IUser extends mongoose.Document {
   targetBand?: number;
   avatarMediaId?: Types.ObjectId;
   status: UserStatus;
+  accountTier: AccountTier;
+  approvedBy?: Types.ObjectId;
+  approvedAt?: Date;
+  rejectedReason?: string;
+  pendingClassCode?: string;
   tokenVersion: number;
   /** FIX-04: server-side refresh sessions (hashed tokens) for rotation/revocation. */
   refreshSessions: IRefreshSession[];
@@ -81,7 +88,20 @@ const UserSchema = new Schema<IUser>(
     role: { type: String, enum: ["student", "teacher", "admin"], default: "student" },
     targetBand: { type: Number, min: 0, max: 9.0 },
     avatarMediaId: { type: Schema.Types.ObjectId, ref: "Media" },
-    status: { type: String, enum: ["active", "inactive", "suspended"], default: "active" },
+    status: {
+      type: String,
+      enum: ["pending", "active", "inactive", "suspended", "rejected"],
+      default: "active",
+    },
+    accountTier: {
+      type: String,
+      enum: ["free", "premium"],
+      default: "free",
+    },
+    approvedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    approvedAt: { type: Date },
+    rejectedReason: { type: String, trim: true, maxlength: 300 },
+    pendingClassCode: { type: String, trim: true, uppercase: true, maxlength: 12 },
     tokenVersion: { type: Number, default: 0 },
     refreshSessions: { type: [RefreshSessionSchema], default: [] },
     activeSessionId: { type: String },

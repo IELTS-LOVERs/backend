@@ -10,6 +10,7 @@ import type {
   AddExamsToCollectionBody,
   CreateCollectionBody,
   ListCollectionsQuery,
+  MoveExamsBetweenCollectionsBody,
   ReorderExamsInCollectionBody,
   UpdateCollectionBody,
   UpdateExamInCollectionBody,
@@ -23,6 +24,7 @@ export interface CollectionWithStats {
   description?: string;
   bannerUrl?: string;
   orderIndex: number;
+  isPremium?: boolean;
   childCount: number;
   examCount: number;
   readingCount: number;
@@ -38,6 +40,7 @@ export interface CollectionTreeNode {
   description?: string;
   bannerUrl?: string;
   orderIndex: number;
+  isPremium?: boolean;
   examCount: number;
   directExamCount: number;
   readingCount: number;
@@ -50,6 +53,7 @@ export interface CollectionTreeNode {
     description?: string;
     bannerUrl?: string;
     orderIndex: number;
+    isPremium?: boolean;
     examCount: number;
     readingCount: number;
     listeningCount: number;
@@ -114,7 +118,7 @@ export async function listCollections(
   let findQuery = CollectionModel.find(filter);
   if (typeof (findQuery as { select?: unknown }).select === "function") {
     findQuery = (findQuery as { select: (p: string) => typeof findQuery }).select(
-      "_id name parentId description bannerUrl orderIndex createdAt updatedAt"
+      "_id name parentId description bannerUrl orderIndex isPremium createdAt updatedAt"
     );
   }
 
@@ -207,6 +211,7 @@ export async function listCollections(
       description: doc.description,
       bannerUrl: doc.bannerUrl,
       orderIndex: doc.orderIndex,
+      isPremium: Boolean(doc.isPremium),
       childCount: childCountMap.get(String(doc._id)) || 0,
       examCount: stats.totalExams,
       readingCount: stats.readingCount,
@@ -230,7 +235,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
   let treeQuery = CollectionModel.find({});
   if (typeof (treeQuery as { select?: unknown }).select === "function") {
     treeQuery = (treeQuery as { select: (p: string) => typeof treeQuery }).select(
-      "_id name parentId description bannerUrl orderIndex"
+      "_id name parentId description bannerUrl orderIndex isPremium"
     );
   }
   const allCollections = await treeQuery
@@ -323,6 +328,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
           description: c.description,
           bannerUrl: c.bannerUrl,
           orderIndex: c.orderIndex,
+          isPremium: Boolean(c.isPremium),
           examCount: cStats.totalExams,
           readingCount: cStats.readingCount,
           listeningCount: cStats.listeningCount,
@@ -342,6 +348,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
         description: root.description,
         bannerUrl: root.bannerUrl,
         orderIndex: root.orderIndex,
+        isPremium: Boolean(root.isPremium),
         examCount: totalExamCount,
         directExamCount: rootStats.totalExams,
         readingCount: totalReadingCount,
@@ -457,6 +464,7 @@ export async function createCollection(
     description: data.description,
     bannerUrl: data.bannerUrl,
     orderIndex,
+    isPremium: data.isPremium ?? false,
     createdBy: userId,
   });
 
@@ -530,6 +538,9 @@ export async function updateCollection(
   }
   if (data.orderIndex !== undefined) {
     collection.orderIndex = data.orderIndex;
+  }
+  if (data.isPremium !== undefined) {
+    collection.isPremium = data.isPremium;
   }
 
   await collection.save();
@@ -727,5 +738,58 @@ export async function reorderExamsInCollection(
   return {
     count: result.modifiedCount,
     message: `Đã cập nhật thứ tự cho ${result.modifiedCount} đề thi.`,
+  };
+}
+
+export async function moveExamsToCollection(
+  sourceCollectionId: string,
+  body: MoveExamsBetweenCollectionsBody,
+  _userId: string,
+  _role: string
+): Promise<{ count: number; message: string }> {
+  if (sourceCollectionId === body.targetCollectionId) {
+    throw new BadRequestError("SAME_COLLECTION", "Bộ đề đích phải khác bộ đề nguồn.");
+  }
+
+  const [source, target] = await Promise.all([
+    CollectionModel.findById(sourceCollectionId).exec(),
+    CollectionModel.findById(body.targetCollectionId).exec(),
+  ]);
+
+  if (!source) {
+    throw new NotFoundError("Không tìm thấy bộ đề nguồn.");
+  }
+  if (!target) {
+    throw new NotFoundError("Không tìm thấy bộ đề đích.");
+  }
+
+  const targetHasChildren = await CollectionModel.exists({ parentId: target._id }).exec();
+  if (targetHasChildren) {
+    throw new ConflictError(
+      "COLLECTION_HAS_CHILDREN",
+      "Bộ đề đích đang có bộ đề con. Hãy chọn một bộ đề con để chuyển đề thi vào."
+    );
+  }
+
+  const examIds = body.examIds
+    .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+  if (examIds.length === 0) {
+    return { count: 0, message: "Không có đề thi hợp lệ để chuyển." };
+  }
+
+  const result = await ExamModel.updateMany(
+    {
+      _id: { $in: examIds },
+      "curriculum.collectionName": source.name,
+    },
+    {
+      $set: { "curriculum.collectionName": target.name },
+    }
+  ).exec();
+
+  return {
+    count: result.modifiedCount,
+    message: `Đã chuyển ${result.modifiedCount} đề thi sang "${target.name}".`,
   };
 }

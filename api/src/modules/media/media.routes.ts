@@ -3,7 +3,11 @@ import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as mediaController from "./media.controller.js";
-import { ListMediaSchema, PresignUploadSchema } from "./media.validation.js";
+import {
+  ListMediaSchema,
+  PresignAvatarUploadSchema,
+  PresignUploadSchema,
+} from "./media.validation.js";
 
 const router = Router();
 
@@ -20,6 +24,12 @@ router.post(
   requireRoles("teacher", "admin"),
   validate(PresignUploadSchema),
   mediaController.presignUpload
+);
+router.post(
+  "/avatar/presign",
+  authenticate,
+  validate(PresignAvatarUploadSchema),
+  mediaController.presignAvatarUpload
 );
 router.post("/:id/confirm", authenticate, mediaController.confirmUpload);
 router.delete(

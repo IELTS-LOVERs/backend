@@ -7,6 +7,7 @@ export const RegisterSchema = z.object({
     fullName: z.string().min(2, "Họ tên tối thiểu 2 ký tự"),
     phone: z.string().optional(),
     targetBand: z.number().min(0).max(9).default(6.5),
+    classCode: z.string().trim().max(12).optional(),
   }),
 });
 

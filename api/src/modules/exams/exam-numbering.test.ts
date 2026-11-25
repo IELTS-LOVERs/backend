@@ -166,4 +166,34 @@ describe("normalizeExamSectionNumbering", () => {
     expect(result.changed).toBe(false);
     expect(result.sections).toHaveLength(2);
   });
+
+  it("rewrites blanks inside templateDoc synchronously with template", () => {
+    const result = normalizeExamSectionNumbering([
+      section("listening", [{ numbers: [1, 2] }]),
+      section("listening", [
+        {
+          config: {
+            template: "Name: [1]\nCity: [2]",
+            templateDoc: {
+              type: "doc",
+              content: [
+                { type: "paragraph", content: [{ type: "text", text: "Name: [1]" }] },
+                { type: "paragraph", content: [{ type: "text", text: "City: [2]" }] },
+              ],
+            },
+          },
+          numbers: [1, 2],
+        },
+      ]),
+    ]);
+
+    expect(result.changed).toBe(true);
+    const updatedConfig = result.sections[1].questionGroups?.[0]?.config as {
+      template: string;
+      templateDoc: { content: Array<{ content: Array<{ text: string }> }> };
+    };
+    expect(updatedConfig.template).toBe("Name: [3]\nCity: [4]");
+    expect(updatedConfig.templateDoc.content[0].content[0].text).toBe("Name: [3]");
+    expect(updatedConfig.templateDoc.content[1].content[0].text).toBe("City: [4]");
+  });
 });

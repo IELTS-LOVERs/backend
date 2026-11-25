@@ -7,6 +7,7 @@ export const CreateCollectionSchema = z.object({
     description: z.string().trim().max(500, "Mô tả tối đa 500 ký tự").optional(),
     bannerUrl: z.string().trim().optional(),
     orderIndex: z.number().int().min(0).default(0),
+    isPremium: z.boolean().optional(),
   }),
 });
 
@@ -20,6 +21,7 @@ export const UpdateCollectionSchema = z.object({
     description: z.string().trim().max(500, "Mô tả tối đa 500 ký tự").optional().nullable(),
     bannerUrl: z.string().trim().optional().nullable(),
     orderIndex: z.number().int().min(0).optional(),
+    isPremium: z.boolean().optional(),
   }),
 });
 
@@ -106,9 +108,20 @@ export const ReorderExamsInCollectionSchema = z.object({
   }),
 });
 
+export const MoveExamsBetweenCollectionsSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Thiếu ID bộ đề nguồn"),
+  }),
+  body: z.object({
+    targetCollectionId: z.string().min(1, "Thiếu ID bộ đề đích"),
+    examIds: z.array(z.string().min(1)).min(1, "Phải chọn ít nhất một đề thi để chuyển"),
+  }),
+});
+
 export type CreateCollectionBody = z.infer<typeof CreateCollectionSchema>["body"];
 export type UpdateCollectionBody = z.infer<typeof UpdateCollectionSchema>["body"];
 export type ListCollectionsQuery = z.infer<typeof ListCollectionsSchema>["query"];
 export type AddExamsToCollectionBody = z.infer<typeof AddExamsToCollectionSchema>["body"];
 export type UpdateExamInCollectionBody = z.infer<typeof UpdateExamInCollectionSchema>["body"];
 export type ReorderExamsInCollectionBody = z.infer<typeof ReorderExamsInCollectionSchema>["body"];
+export type MoveExamsBetweenCollectionsBody = z.infer<typeof MoveExamsBetweenCollectionsSchema>["body"];

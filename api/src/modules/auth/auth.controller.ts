@@ -3,6 +3,7 @@ import { env } from "../../config/env.js";
 import { UnauthorizedError } from "../../common/errors/AppError.js";
 import { sendSuccess } from "../../common/utils/response.util.js";
 import { toSafeUser } from "../users/user.serializer.js";
+import { attachAvatarUrl } from "../users/user.service.js";
 import * as authService from "./auth.service.js";
 
 const REFRESH_COOKIE_NAME = "refreshToken";
@@ -24,13 +25,32 @@ function clearRefreshCookie(res: Response): void {
 }
 
 export async function register(req: Request, res: Response): Promise<void> {
-  const { user, accessToken, refreshToken } = await authService.register(
-    req.body,
-    req.get("user-agent") ?? undefined
-  );
+  const { user, pendingApproval, accessToken, refreshToken } =
+    await authService.register(
+      req.body,
+      req.get("user-agent") ?? undefined
+    );
 
-  setRefreshCookie(res, refreshToken);
-  sendSuccess(res, { user: toSafeUser(user), accessToken }, 201);
+  if (!pendingApproval && accessToken && refreshToken) {
+    setRefreshCookie(res, refreshToken);
+    sendSuccess(
+      res,
+      { user: toSafeUser(user), pendingApproval: false, accessToken },
+      201
+    );
+    return;
+  }
+
+  sendSuccess(
+    res,
+    {
+      user: toSafeUser(user),
+      pendingApproval: true,
+      message:
+        "Đăng ký thành công. Tài khoản của bạn đang chờ giáo viên hoặc quản trị viên duyệt.",
+    },
+    201
+  );
 }
 
 export async function login(req: Request, res: Response): Promise<void> {
@@ -41,6 +61,7 @@ export async function login(req: Request, res: Response): Promise<void> {
     existingRefreshToken
   );
 
+  await attachAvatarUrl(user);
   setRefreshCookie(res, refreshToken);
   sendSuccess(res, { user: toSafeUser(user), accessToken, sessionReplaced });
 }
@@ -68,6 +89,7 @@ export async function logout(req: Request, res: Response): Promise<void> {
   // FIX-04: revoke the session server-side (idempotent) before clearing cookie.
   await authService.logout(token);
   clearRefreshCookie(res);
+  res.setHeader("Clear-Site-Data", '"cookies", "storage", "cache"');
   sendSuccess(res, { message: "Đăng xuất thành công" });
 }
 

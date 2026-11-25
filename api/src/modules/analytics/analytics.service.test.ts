@@ -245,4 +245,86 @@ describe("getStudentProgress", () => {
       getStudentProgress({ id: teacherId, role: "teacher" }, { studentId })
     ).rejects.toThrow(ForbiddenError);
   });
+
+  it("queries latest attempts descending, returns chronological order, and includes practice raw score metadata", async () => {
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue({
+        _id: studentId,
+        fullName: "Student One",
+        email: "s1@test.com",
+        role: "student",
+        targetBand: 7.0,
+      }),
+    } as never);
+
+    const limitMock = vi.fn().mockResolvedValue([
+      {
+        _id: new mongoose.Types.ObjectId(),
+        examId: {
+          _id: new mongoose.Types.ObjectId(),
+          title: "Cam 18 Reading Passage 2",
+          kind: "practice",
+          scoringMode: "raw",
+          sections: [{ skill: "reading", part: 2 }],
+        },
+        examKind: "practice",
+        scoringMode: "raw",
+        skills: ["reading"],
+        submittedAt: new Date("2026-03-10T10:00:00Z"),
+        scores: { readingRaw: 12 },
+        questionCount: 13,
+        totalPoints: 13,
+        correctCount: 12,
+        wrongCount: 1,
+        blankCount: 0,
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        examId: {
+          _id: new mongoose.Types.ObjectId(),
+          title: "Older Mock Exam",
+          kind: "mock",
+          scoringMode: "band",
+          sections: [
+            { skill: "listening", part: 1 },
+            { skill: "reading", part: 1 },
+          ],
+        },
+        examKind: "mock",
+        scoringMode: "band",
+        skills: ["listening", "reading"],
+        submittedAt: new Date("2026-02-01T10:00:00Z"),
+        scores: { listeningBand: 6.5, readingBand: 7.0, overallBand: 6.5 },
+      },
+    ]);
+    const sortMock = vi.fn().mockReturnValue({ limit: limitMock });
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      populate: vi.fn().mockReturnValue({
+        sort: sortMock,
+      }),
+    } as never);
+
+    const result = await getStudentProgress({ id: studentId, role: "student" }, {});
+
+    expect(sortMock).toHaveBeenCalledWith({ submittedAt: -1, _id: -1 });
+    expect(limitMock).toHaveBeenCalledWith(100);
+    // Reversed back into chronological order: Older Mock first, newer Reading Passage 2 last.
+    expect(result.points).toHaveLength(2);
+    expect(result.points[0].examTitle).toBe("Older Mock Exam");
+    expect(result.points[1]).toMatchObject({
+      examTitle: "Cam 18 Reading Passage 2",
+      examKind: "practice",
+      scoringMode: "raw",
+      skills: ["reading"],
+      partLabels: ["Passage 2"],
+      rawScore: 12,
+      totalPoints: 13,
+      correctCount: 12,
+      wrongCount: 1,
+      blankCount: 0,
+      questionCount: 13,
+      percentage: 92,
+    });
+    expect(result.latest.overall).toBe(6.5);
+  });
 });

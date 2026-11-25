@@ -9,6 +9,7 @@ import {
   DeleteCollectionSchema,
   GetCollectionSchema,
   ListCollectionsSchema,
+  MoveExamsBetweenCollectionsSchema,
   RemoveExamFromCollectionSchema,
   ReorderExamsInCollectionSchema,
   UpdateCollectionSchema,
@@ -61,6 +62,12 @@ router.post(
   "/:id/exams",
   validate(AddExamsToCollectionSchema),
   collectionController.addExamsToCollection
+);
+
+router.post(
+  "/:id/move-exams",
+  validate(MoveExamsBetweenCollectionsSchema),
+  collectionController.moveExamsBetweenCollections
 );
 
 // IMPORTANT: /reorder must be mounted BEFORE /:id/exams/:examId

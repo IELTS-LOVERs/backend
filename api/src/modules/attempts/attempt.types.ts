@@ -61,7 +61,18 @@ export interface CandidateExam {
   kind: ExamKind;
   scoringMode?: "band" | "raw";
   disableTextSelection?: boolean;
+  listeningAudio?: CandidateMediaItem | null;
   sections: CandidateExamSection[];
+}
+
+export interface AttemptReviewResult {
+  attemptId: string;
+  status: AttemptStatus;
+  showScore: boolean;
+  practiceMode?: "free" | "premium";
+  resourcesLocked?: boolean;
+  exam: CandidateExam;
+  answers: RecoveryAnswer[];
 }
 
 export interface StartAttemptResult {
@@ -167,6 +178,8 @@ export interface AttemptResult {
   postSubmissionResources?: IExamPostSubmissionResources | null;
   examKind?: ExamKind;
   scoreMode?: "band" | "raw";
+  practiceMode?: "free" | "premium";
+  resourcesLocked?: boolean;
   questionCount?: number;
   totalPoints?: number;
   rawScore?: number;
@@ -197,6 +210,7 @@ export interface RawPopulatedSection {
 export interface RawExamObject {
   _id: Types.ObjectId;
   title: string;
+  listeningAudioMediaId?: unknown;
   sections?: RawPopulatedSection[];
 }
 
@@ -230,4 +244,42 @@ export interface BuiltResultSnapshot {
   details: IAttemptResultDetail[];
   questionCount: number;
   totalPoints: number;
+}
+
+export interface SubmissionListItem {
+  attemptId: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string | null;
+  examId: string;
+  examTitle: string;
+  examKind: ExamKind;
+  scoringMode: "band" | "raw";
+  practiceMode?: "free" | "premium";
+  skills: string[];
+  partLabels: string[];
+  startedAt: Date;
+  submittedAt: Date | null;
+  durationSeconds: number | null;
+  overallBand: number | null;
+  listeningBand: number | null;
+  readingBand: number | null;
+  writingBand: number | null;
+  rawScore?: number;
+  totalPoints?: number;
+  correctCount?: number;
+  wrongCount?: number;
+  blankCount?: number;
+  questionCount?: number;
+  percentage?: number;
+  suspicious: boolean;
+  writingGraded: boolean;
+}
+
+export interface SubmissionListResult {
+  items: SubmissionListItem[];
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
 }

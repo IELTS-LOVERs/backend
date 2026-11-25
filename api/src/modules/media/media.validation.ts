@@ -11,6 +11,16 @@ export const PresignUploadSchema = z.object({
 
 export type PresignUploadBody = z.infer<typeof PresignUploadSchema>["body"];
 
+export const PresignAvatarUploadSchema = z.object({
+  body: z.object({
+    filename: z.string().min(1, "Thiếu tên file"),
+    mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+    size: z.number().positive().max(2 * 1024 * 1024, "Ảnh đại diện tối đa 2MB"),
+  }),
+});
+
+export type PresignAvatarUploadBody = z.infer<typeof PresignAvatarUploadSchema>["body"];
+
 export const ListMediaSchema = z.object({
   query: z.object({
     type: z.enum(["audio", "image"]).optional(),

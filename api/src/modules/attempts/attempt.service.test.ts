@@ -1,10 +1,12 @@
 import mongoose from "mongoose";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "../../config/env.js";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
+import { CollectionModel } from "../collections/collection.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
+import { UserModel } from "../users/user.model.js";
 import { AttemptModel } from "./attempt.model.js";
 import {
   applyQuestionOrder,
@@ -19,6 +21,7 @@ import {
   finalizeAttempt,
   getAttemptForRecovery,
   getAttemptResult,
+  getAttemptReview,
   getAttemptRevision,
   gradeGroupedQuestions,
   gradeGroupedQuestionsDetailed,
@@ -1847,5 +1850,331 @@ describe("result snapshots", () => {
     expect(result.revision).toBe(7);
     expect(result.status).toBe("in_progress");
     expect(result.remainingSeconds).toBeGreaterThan(0);
+  });
+});
+
+describe("YouPass Free vs Premium practice gating & resources locking (Item 7)", () => {
+  const studentId = new mongoose.Types.ObjectId().toString();
+  const examId = new mongoose.Types.ObjectId().toString();
+  const prevPremiumFlag = env.ENABLE_PREMIUM_TIERS;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    env.ENABLE_PREMIUM_TIERS = true;
+  });
+
+  afterEach(() => {
+    env.ENABLE_PREMIUM_TIERS = prevPremiumFlag;
+  });
+
+  it("blocks a free student from starting a premium practice exam or premium mode (403 PREMIUM_REQUIRED)", async () => {
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+      _id: examId,
+      status: "published",
+      kind: "practice",
+      isPremium: true,
+      durationMinutes: 20,
+    } as never);
+
+    await expect(
+      startAttempt(studentId, examId, undefined, undefined, {
+        role: "student",
+        accountTier: "free",
+      })
+    ).rejects.toThrow(ForbiddenError);
+
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+      _id: examId,
+      status: "published",
+      kind: "practice",
+      isPremium: false,
+      durationMinutes: 20,
+    } as never);
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue({ role: "student", accountTier: "free" }),
+    } as never);
+
+    await expect(
+      startAttempt(studentId, examId, undefined, "premium")
+    ).rejects.toThrow(/Premium/);
+  });
+
+  it("blocks free student when exam belongs to a premium collection and allows assigned homework", async () => {
+    const parentColId = new mongoose.Types.ObjectId();
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+      _id: examId,
+      status: "published",
+      kind: "practice",
+      isPremium: false,
+      curriculum: { collectionName: "Cam Plus" },
+      durationMinutes: 20,
+    } as never);
+    vi.spyOn(CollectionModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([
+        { _id: parentColId, name: "Cam Plus", parentId: null, isPremium: true },
+      ]),
+    } as never);
+
+    await expect(
+      startAttempt(studentId, examId, undefined, "free", {
+        role: "student",
+        accountTier: "free",
+      })
+    ).rejects.toThrow(ForbiddenError);
+
+    // Assigned homework bypasses Premium standalone lock
+    const assignmentId = new mongoose.Types.ObjectId().toString();
+    vi.spyOn(ExamModel, "findById")
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "practice",
+        isPremium: true,
+        durationMinutes: 20,
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Homework",
+          durationMinutes: 20,
+          sections: [],
+        }),
+      } as never);
+    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(assignmentId),
+      status: "active",
+      examId: new mongoose.Types.ObjectId(examId),
+      maxAttempts: 3,
+    } as never);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(AttemptModel, "findOne").mockResolvedValue(null as never);
+    vi.spyOn(AttemptModel, "create").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+      examId: new mongoose.Types.ObjectId(examId),
+      startedAt: new Date(),
+      expiresAt: new Date(Date.now() + 60_000),
+      status: "in_progress",
+      questionOrder: [],
+    } as never);
+
+    const res = await startAttempt(studentId, examId, assignmentId, undefined, {
+      role: "student",
+      accountTier: "free",
+    });
+    expect(res.attemptId).toBeDefined();
+  });
+
+  it("strips postSubmissionResources and review transcript in Free mode but reveals them in Premium mode", async () => {
+    const attemptId = new mongoose.Types.ObjectId().toString();
+    const resources = {
+      solutionVideoUrl: "https://youtu.be/secret",
+      solutionNotes: "Ghi chú chi tiết",
+    };
+
+    // 1. Free mode attempt
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(attemptId),
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examId: new mongoose.Types.ObjectId(examId),
+        assignmentId: null,
+        status: "submitted",
+        practiceMode: "free",
+        answers: [],
+        scores: { listeningRaw: 5 },
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Listening T1",
+          kind: "practice",
+          status: "published",
+          postSubmissionResources: resources,
+          sections: [],
+          toObject: () => ({ _id: new mongoose.Types.ObjectId(examId), sections: [] }),
+        }),
+      }),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(1 as never);
+
+    const freeResult = await getAttemptResult(attemptId, {
+      id: studentId,
+      role: "student",
+      accountTier: "free",
+    });
+    expect(freeResult.resourcesLocked).toBe(true);
+    expect(freeResult.practiceMode).toBe("free");
+    expect(freeResult.postSubmissionResources).toBeNull();
+
+    // 2. Review in Free mode strips transcript
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(attemptId),
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examId: new mongoose.Types.ObjectId(examId),
+        assignmentId: null,
+        status: "submitted",
+        practiceMode: "free",
+        answers: [],
+        questionOrder: [],
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(examId),
+        title: "Listening T1",
+        kind: "practice",
+        durationMinutes: 20,
+        sections: [
+          {
+            _id: new mongoose.Types.ObjectId(),
+            skill: "listening",
+            part: 1,
+            transcript: "Audio transcript secret",
+            questionGroups: [],
+          },
+        ],
+        toObject: () => ({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Listening T1",
+          kind: "practice",
+          durationMinutes: 20,
+          sections: [
+            {
+              _id: new mongoose.Types.ObjectId(),
+              skill: "listening",
+              part: 1,
+              transcript: "Audio transcript secret",
+              questionGroups: [],
+            },
+          ],
+        }),
+      }),
+    } as never);
+
+    const freeReview = await getAttemptReview(attemptId, {
+      id: studentId,
+      role: "student",
+      accountTier: "free",
+    });
+    expect(freeReview.resourcesLocked).toBe(true);
+    expect(freeReview.exam.sections[0].transcript).toBeNull();
+
+    // 3. Premium mode reveals postSubmissionResources
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(attemptId),
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examId: new mongoose.Types.ObjectId(examId),
+        assignmentId: null,
+        status: "submitted",
+        practiceMode: "premium",
+        answers: [],
+        scores: { listeningRaw: 5 },
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Listening T1",
+          kind: "practice",
+          status: "published",
+          postSubmissionResources: resources,
+          sections: [],
+          toObject: () => ({ _id: new mongoose.Types.ObjectId(examId), sections: [] }),
+        }),
+      }),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(1 as never);
+
+    const premiumResult = await getAttemptResult(attemptId, {
+      id: studentId,
+      role: "student",
+      accountTier: "premium",
+    });
+    expect(premiumResult.resourcesLocked).toBe(false);
+    expect(premiumResult.postSubmissionResources).toEqual(resources);
+  });
+
+  it("bypasses Free vs Premium gating and resource locking when ENABLE_PREMIUM_TIERS is false", async () => {
+    env.ENABLE_PREMIUM_TIERS = false;
+
+    vi.spyOn(ExamModel, "findById")
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "practice",
+        isPremium: true,
+        durationMinutes: 20,
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Premium Exam",
+          durationMinutes: 20,
+          sections: [],
+        }),
+      } as never);
+    vi.spyOn(AttemptModel, "findOne").mockResolvedValueOnce(null as never);
+    vi.spyOn(AttemptModel, "create").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+      examId: new mongoose.Types.ObjectId(examId),
+      startedAt: new Date(),
+      expiresAt: new Date(Date.now() + 60_000),
+      status: "in_progress",
+      questionOrder: [],
+    } as never);
+
+    const startRes = await startAttempt(studentId, examId, undefined, "premium", {
+      role: "student",
+      accountTier: "free",
+    });
+    expect(startRes.attemptId).toBeDefined();
+
+    const attemptId = new mongoose.Types.ObjectId().toString();
+    const resources = {
+      solutionVideoUrl: "https://youtu.be/unlocked",
+      solutionNotes: "Ghi chú chi tiết",
+    };
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(attemptId),
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examId: new mongoose.Types.ObjectId(examId),
+        assignmentId: null,
+        status: "submitted",
+        practiceMode: "free",
+        answers: [],
+        scores: { listeningRaw: 5 },
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Listening T1",
+          kind: "practice",
+          status: "published",
+          postSubmissionResources: resources,
+          sections: [],
+          toObject: () => ({ _id: new mongoose.Types.ObjectId(examId), sections: [] }),
+        }),
+      }),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(1 as never);
+
+    const freeResultWhenDisabled = await getAttemptResult(attemptId, {
+      id: studentId,
+      role: "student",
+      accountTier: "free",
+    });
+    expect(freeResultWhenDisabled.resourcesLocked).toBe(false);
+    expect(freeResultWhenDisabled.postSubmissionResources).toEqual(resources);
   });
 });

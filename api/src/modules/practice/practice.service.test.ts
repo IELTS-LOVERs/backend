@@ -4,6 +4,7 @@ import { ForbiddenError } from "../../common/errors/AppError.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
+import { CollectionModel } from "../collections/collection.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import {
   exportWeeklyReportCsv,
@@ -106,6 +107,10 @@ describe("Practice Catalog", () => {
       select: vi.fn().mockResolvedValue(mockAttempts),
     } as never);
 
+    vi.spyOn(CollectionModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([]),
+    } as never);
+
     const result = await getPracticeCatalog(studentId, {});
 
     expect(result.items).toHaveLength(2);
@@ -115,6 +120,43 @@ describe("Practice Catalog", () => {
 
     expect(result.items[1].progress.status).toBe("in_progress");
     expect(result.items[0].createdAt).toEqual(new Date("2026-10-01T08:00:00Z"));
+  });
+
+  it("propagates inherited isPremium from parent collection and flags postSubmissionResources", async () => {
+    const parentId = new mongoose.Types.ObjectId();
+    const childId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      sort: vi.fn().mockResolvedValue([
+        {
+          _id: examId,
+          title: "IELTS Plus Vol 2 - T1",
+          durationMinutes: 20,
+          kind: "practice",
+          isPremium: false,
+          curriculum: { collectionName: "Vol 2 Sub" },
+          postSubmissionResources: { solutionVideoUrl: "https://youtu.be/abc" },
+          sections: [{ skill: "reading", part: 1, questionGroups: [] }],
+        },
+      ]),
+    } as never);
+
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([]),
+    } as never);
+
+    vi.spyOn(CollectionModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([
+        { _id: parentId, name: "IELTS Plus", parentId: null, isPremium: true },
+        { _id: childId, name: "Vol 2 Sub", parentId, isPremium: false },
+      ]),
+    } as never);
+
+    const result = await getPracticeCatalog(studentId, {});
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0].isPremium).toBe(true);
+    expect(result.items[0].hasPostSubmissionResources).toBe(true);
   });
 
   it("returns a writing practice with completed progress and no raw score", async () => {

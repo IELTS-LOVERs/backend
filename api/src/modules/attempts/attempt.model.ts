@@ -58,6 +58,7 @@ export interface IAttempt extends mongoose.Document {
   suspicious: boolean;
   questionOrder: string[];
   examKind: ExamKind;
+  practiceMode?: "free" | "premium";
   scoringMode?: "band" | "raw";
   bandConversionSnapshot?: IBandConversion;
   skills: Array<"listening" | "reading" | "writing">;
@@ -131,6 +132,7 @@ const AttemptSchema = new Schema<IAttempt>(
       required: true,
       index: true,
     },
+    practiceMode: { type: String, enum: ["free", "premium"] },
     // Snapshot để đổi scoringMode trên Exam không làm thay đổi kết quả cũ.
     scoringMode: { type: String, enum: ["band", "raw"] },
     bandConversionSnapshot: { type: Schema.Types.Mixed },

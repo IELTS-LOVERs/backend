@@ -1,5 +1,13 @@
 import { z } from "zod";
 
+const ALL_USER_STATUSES = [
+  "pending",
+  "active",
+  "inactive",
+  "suspended",
+  "rejected",
+] as const;
+
 export const AdminResetPasswordSchema = z.object({
   params: z.object({
     id: z.string().min(1, "Thiếu ID người dùng"),
@@ -11,17 +19,18 @@ export const AdminResetPasswordSchema = z.object({
 
 export const UpdateProfileSchema = z.object({
   body: z.object({
-    fullName: z.string().min(2, "Họ và tên tối thiểu 2 ký tự").optional(),
-    phone: z.string().optional(),
-    targetBand: z.coerce.number().min(0).max(9).optional(),
-    avatarMediaId: z.string().optional(),
+    fullName: z.string().trim().min(2, "Họ và tên tối thiểu 2 ký tự").optional(),
+    phone: z.string().trim().max(30).nullable().optional(),
+    targetBand: z.union([z.coerce.number().min(0).max(9), z.null()]).optional(),
+    avatarMediaId: z.string().nullable().optional(),
   }),
 });
 
 export const ListUsersSchema = z.object({
   query: z.object({
     role: z.enum(["student", "teacher", "admin"]).optional(),
-    status: z.enum(["active", "inactive", "suspended"]).optional(),
+    status: z.enum(ALL_USER_STATUSES).optional(),
+    accountTier: z.enum(["free", "premium"]).optional(),
     search: z.string().max(100).optional(),
     page: z.coerce.number().int().positive().default(1),
     limit: z.coerce.number().int().positive().max(100).default(20),
@@ -36,7 +45,8 @@ export const ListUsersSchema = z.object({
  */
 export const ListStudentsSchema = z.object({
   query: z.object({
-    status: z.enum(["active", "inactive", "suspended"]).optional(),
+    status: z.enum(ALL_USER_STATUSES).optional(),
+    accountTier: z.enum(["free", "premium"]).optional(),
     search: z.string().max(100).optional(),
     unassigned: z
       .enum(["true", "false"])
@@ -55,6 +65,7 @@ export const CreateUserSchema = z.object({
     phone: z.string().optional(),
     role: z.enum(["teacher", "admin"]).default("teacher"),
     targetBand: z.coerce.number().min(0).max(9).optional(),
+    accountTier: z.enum(["free", "premium"]).optional(),
   }),
 });
 
@@ -63,7 +74,49 @@ export const UpdateUserStatusSchema = z.object({
     id: z.string().min(1, "Thiếu ID người dùng"),
   }),
   body: z.object({
-    status: z.enum(["active", "inactive", "suspended"]),
+    status: z.enum(ALL_USER_STATUSES),
+  }),
+});
+
+export const ApproveUserSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Thiếu ID người dùng"),
+  }),
+  body: z.object({
+    accountTier: z.enum(["free", "premium"]).default("free"),
+  }),
+});
+
+export const RejectUserSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Thiếu ID người dùng"),
+  }),
+  body: z.object({
+    reason: z.string().trim().max(300, "Lý do tối đa 300 ký tự").optional(),
+  }),
+});
+
+export const UpdateUserTierSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Thiếu ID người dùng"),
+  }),
+  body: z.object({
+    accountTier: z.enum(["free", "premium"]),
+  }),
+});
+
+export const IssueWarningSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Thiếu ID học sinh"),
+  }),
+  body: z.object({
+    reason: z
+      .string()
+      .trim()
+      .min(3, "Nội dung cảnh cáo tối thiểu 3 ký tự")
+      .max(500, "Nội dung cảnh cáo tối đa 500 ký tự"),
+    classId: z.string().optional(),
+    assignmentId: z.string().optional(),
   }),
 });
 
@@ -73,3 +126,7 @@ export type ListUsersQuery = z.infer<typeof ListUsersSchema>["query"];
 export type ListStudentsQuery = z.infer<typeof ListStudentsSchema>["query"];
 export type CreateUserBody = z.infer<typeof CreateUserSchema>["body"];
 export type UpdateUserStatusBody = z.infer<typeof UpdateUserStatusSchema>["body"];
+export type ApproveUserBody = z.infer<typeof ApproveUserSchema>["body"];
+export type RejectUserBody = z.infer<typeof RejectUserSchema>["body"];
+export type UpdateUserTierBody = z.infer<typeof UpdateUserTierSchema>["body"];
+export type IssueWarningBody = z.infer<typeof IssueWarningSchema>["body"];

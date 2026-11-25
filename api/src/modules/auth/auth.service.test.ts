@@ -2,7 +2,11 @@ import bcrypt from "bcrypt";
 import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { UnauthorizedError } from "../../common/errors/AppError.js";
+import {
+  BadRequestError,
+  ForbiddenError,
+  UnauthorizedError,
+} from "../../common/errors/AppError.js";
 import { env } from "../../config/env.js";
 import { UserModel, type IRefreshSession, type IUser } from "../users/user.model.js";
 import {
@@ -12,6 +16,7 @@ import {
   login,
   logout,
   refresh,
+  register,
   signAccessToken,
   signRefreshToken,
 } from "./auth.service.js";
@@ -482,5 +487,73 @@ describe("logout session revocation (FIX-04)", () => {
   it("is idempotent for missing or unparseable tokens", async () => {
     await expect(logout(undefined)).resolves.toBeUndefined();
     await expect(logout("not-a-jwt")).resolves.toBeUndefined();
+  });
+});
+
+describe("approval workflow & status gating (Item 6)", () => {
+  it("creates a pending student account without issuing tokens when approval is enabled", async () => {
+    vi.spyOn(UserModel, "findOne").mockResolvedValueOnce(null);
+    const createdId = new mongoose.Types.ObjectId();
+    vi.spyOn(UserModel, "create").mockResolvedValueOnce({
+      _id: createdId,
+      email: "newstudent@example.com",
+      fullName: "New Student",
+      role: "student",
+      status: "pending",
+      accountTier: "free",
+      pendingClassCode: "FOUND1",
+    } as never);
+
+    const res = await register({
+      email: "newstudent@example.com",
+      password: "Password@1",
+      fullName: "New Student",
+      classCode: "found1",
+    });
+
+    expect(res.pendingApproval).toBe(true);
+    expect(res.accessToken).toBeUndefined();
+    expect(res.refreshToken).toBeUndefined();
+    expect(res.user.status).toBe("pending");
+  });
+
+  it("blocks pending/rejected/suspended logins ONLY after verifying password", async () => {
+    const pendingUser = buildStudent({
+      status: "pending",
+      passwordHash: "hashed",
+    });
+    vi.spyOn(UserModel, "findOne").mockResolvedValueOnce(pendingUser as never);
+    vi.spyOn(bcrypt, "compare").mockResolvedValueOnce(false as never);
+
+    await expect(
+      login({ email: "student@example.com", password: "wrong" })
+    ).rejects.toThrow(BadRequestError);
+
+    vi.spyOn(UserModel, "findOne").mockResolvedValueOnce(pendingUser as never);
+    vi.spyOn(bcrypt, "compare").mockResolvedValueOnce(true as never);
+    await expect(
+      login({ email: "student@example.com", password: "correct" })
+    ).rejects.toThrow(ForbiddenError);
+
+    const rejectedUser = buildStudent({
+      status: "rejected",
+      rejectedReason: "Không thuộc trung tâm",
+      passwordHash: "hashed",
+    });
+    vi.spyOn(UserModel, "findOne").mockResolvedValueOnce(rejectedUser as never);
+    vi.spyOn(bcrypt, "compare").mockResolvedValueOnce(true as never);
+    await expect(
+      login({ email: "student@example.com", password: "correct" })
+    ).rejects.toThrow(/Không thuộc trung tâm/);
+
+    const suspendedUser = buildStudent({
+      status: "suspended",
+      passwordHash: "hashed",
+    });
+    vi.spyOn(UserModel, "findOne").mockResolvedValueOnce(suspendedUser as never);
+    vi.spyOn(bcrypt, "compare").mockResolvedValueOnce(true as never);
+    await expect(
+      login({ email: "student@example.com", password: "correct" })
+    ).rejects.toThrow(ForbiddenError);
   });
 });

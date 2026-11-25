@@ -20,6 +20,7 @@ export interface ExamSummary {
   scoringMode: ExamScoringMode;
   bandConversion?: IBandConversion;
   disableTextSelection?: boolean;
+  isPremium?: boolean;
   curriculum?: IExamCurriculum;
   sectionsCount: number;
   type?: ExamKind;
@@ -33,6 +34,7 @@ export interface ExamListItem {
   kind: ExamKind;
   scoringMode: ExamScoringMode;
   bandConversion?: IBandConversion;
+  isPremium?: boolean;
   curriculum?: IExamCurriculum;
   sectionsCount: number;
   /** Distinct skills present in the sections, in IELTS order. */
@@ -98,6 +100,9 @@ export interface ExamDetail {
   scoringMode: ExamScoringMode;
   bandConversion?: IBandConversion;
   disableTextSelection: boolean;
+  listeningAudioMediaId?: string | null;
+  listeningAudio?: CandidateMediaItem | null;
+  isPremium?: boolean;
   bandConversionDefaults?: {
     listening: Array<{ minRaw: number; band: number }>;
     readingAcademic: Array<{ minRaw: number; band: number }>;
