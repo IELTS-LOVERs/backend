@@ -1,73 +1,47 @@
+import mongoose from "mongoose";
+import { BadRequestError, ForbiddenError } from "../../common/errors/AppError.js";
+import { resolveBannerUrl } from "../../common/utils/banner-url.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
-import mongoose, { type Types } from "mongoose";
-import { env } from "../../config/env.js";
-import { mediaKeyFromUrl } from "../../config/minio.js";
-import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
-import { csvEscape } from "../../common/utils/csv.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
-import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel, type IAttempt } from "../attempts/attempt.model.js";
-import { ClassModel } from "../classes/class.model.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
-import { countExamQuestions, countExamPoints, normalizeBannerUrl } from "../exams/exam.service.js";
-import { resolveMediaKeyUrl } from "../media/media.service.js";
+import { countExamPoints, countExamQuestions } from "../exams/exam.service.js";
 import {
   buildCollectionPremiumMap,
   hasExamPostSubmissionResources,
   isExamPremiumForPractice,
 } from "./exam-tier.js";
 import type { CatalogQuery, HeatmapQuery } from "./practice.validation.js";
+import {
+  addDays,
+  calculatePracticeStreaks,
+  deriveDailyPracticeStatus,
+  toVnDateKey,
+  VN_TIMEZONE,
+  vnDayEndUtc,
+  vnDayStartUtc,
+  type DailyPracticeStatus,
+} from "./vn-date.util.js";
 
-const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+export {
+  addDays,
+  getMondayKey,
+  toVnDateKey,
+  VN_OFFSET_MS,
+  vnDayEndUtc,
+  vnDayStartUtc,
+  type DailyPracticeStatus,
+} from "./vn-date.util.js";
+export {
+  exportWeeklyReportCsv,
+  getClassWeeklyReport,
+  type WeeklyReportDayCell,
+  type WeeklyReportResponse,
+  type WeeklyReportStudentItem,
+} from "./weekly-report.js";
+
 export const DEFAULT_PRACTICE_CATALOG_LIMIT = 200;
 export const MAX_PRACTICE_CATALOG_LIMIT = 200;
-
-async function resolveBannerUrl(url: string | null | undefined): Promise<string | undefined> {
-  if (!url) return undefined;
-  if (env.MINIO_BUCKET_POLICY === "private") {
-    const key = mediaKeyFromUrl(url);
-    if (key) {
-      return await resolveMediaKeyUrl(key);
-    }
-  }
-  return normalizeBannerUrl(url) ?? undefined;
-}
-
-export const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
-
-/** Escape user input before passing it to `new RegExp` (prevents 500/ReDoS). */
-
-export function toVnDateKey(date: Date): string {
-  return new Date(date.getTime() + VN_OFFSET_MS).toISOString().slice(0, 10);
-}
-
-export function vnDayStartUtc(dayKey: string): Date {
-  return new Date(`${dayKey}T00:00:00+07:00`);
-}
-
-export function vnDayEndUtc(dayKey: string): Date {
-  return new Date(`${dayKey}T23:59:59.999+07:00`);
-}
-
-/**
- * Returns Monday (YYYY-MM-DD) for any given local date string.
- */
-export function getMondayKey(dateStr: string): string {
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
-  const day = date.getUTCDay(); // 0 is Sunday, 1 is Monday...
-  const diff = day === 0 ? -6 : 1 - day;
-  date.setUTCDate(date.getUTCDate() + diff);
-  return date.toISOString().slice(0, 10);
-}
-
-export function addDays(dateStr: string, days: number): string {
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d + days, 12, 0, 0));
-  return date.toISOString().slice(0, 10);
-}
-
-export type DailyPracticeStatus = "both" | "listening_only" | "reading_only" | "none";
 
 /** Practice counters per skill. Writing is tracked separately (teacher-graded). */
 export interface SkillPracticeCounts {
@@ -151,51 +125,6 @@ export interface HeatmapResponse {
   };
 }
 
-export interface WeeklyReportDayCell {
-  date: string;
-  status: DailyPracticeStatus;
-  listening: number;
-  reading: number;
-  /** Writing practice attempts on that day (teacher-graded). */
-  writing: number;
-  practiceCount: number;
-  mockCount: number;
-}
-
-export interface WeeklyReportStudentItem {
-  student: {
-    id: string;
-    fullName: string;
-  };
-  days: WeeklyReportDayCell[];
-  assignmentsDue: number;
-  assignmentsCompleted: number;
-  completionRate: number | null;
-  practiceAttempts: number;
-  practiceAccuracy: number | null;
-  mockAverageBand: number | null;
-}
-
-export interface WeeklyReportResponse {
-  class: {
-    id: string;
-    name: string;
-    code: string;
-  };
-  week: {
-    from: string;
-    to: string;
-    timezone: string;
-  };
-  students: WeeklyReportStudentItem[];
-  totals: {
-    students: number;
-    assignmentsDue: number;
-    assignmentsCompleted: number;
-    completionRate: number | null;
-  };
-}
-
 /**
  * Student Practice Catalog with individual progress
  */
@@ -241,44 +170,28 @@ export async function getPracticeCatalog(
   );
   const skip = (page - 1) * limit;
 
-  let examsQuery = ExamModel.find(filter);
-  if (typeof (examsQuery as { select?: unknown }).select === "function") {
-    examsQuery = (examsQuery as { select: (p: string) => typeof examsQuery }).select(
-      "_id title bannerUrl durationMinutes createdAt kind isPremium curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
-    );
-  }
-  const sortedQuery = examsQuery.sort({
-    "curriculum.collectionName": 1,
-    "curriculum.testNumber": 1,
-    "curriculum.orderIndex": 1,
-    "curriculum.part": 1,
-    title: 1,
-  });
-  const hasPaginationChain =
-    typeof (sortedQuery as { skip?: unknown }).skip === "function" &&
-    typeof (sortedQuery as { limit?: unknown }).limit === "function";
-
-  let chainedExams: unknown = sortedQuery;
-  if (hasPaginationChain) {
-    chainedExams = (
-      chainedExams as { skip: (n: number) => { limit: (n: number) => unknown } }
-    )
-      .skip(skip)
-      .limit(limit);
-  }
-  if (typeof (chainedExams as { lean?: unknown }).lean === "function") {
-    chainedExams = (chainedExams as { lean: () => unknown }).lean();
-  }
   const [exams, total] = await Promise.all([
-    chainedExams as Promise<IExam[]>,
-    hasPaginationChain ? ExamModel.countDocuments(filter) : Promise.resolve(-1),
+    ExamModel.find(filter)
+      .select(
+        "_id title bannerUrl durationMinutes createdAt kind isPremium curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
+      )
+      .sort({
+        "curriculum.collectionName": 1,
+        "curriculum.testNumber": 1,
+        "curriculum.orderIndex": 1,
+        "curriculum.part": 1,
+        title: 1,
+      })
+      .skip(skip)
+      .limit(limit)
+      .lean() as Promise<IExam[]>,
+    ExamModel.countDocuments(filter),
   ]);
-  const resolvedTotal = total >= 0 ? total : exams.length;
   const pagination: CatalogPagination = {
-    total: resolvedTotal,
+    total,
     page,
     limit,
-    totalPages: Math.ceil(resolvedTotal / limit) || 1,
+    totalPages: Math.ceil(total / limit) || 1,
   };
 
   if (exams.length === 0) {
@@ -286,19 +199,14 @@ export async function getPracticeCatalog(
   }
 
   const examIds = exams.map((e) => e._id);
-  let attQuery = AttemptModel.find({
+  const attempts = (await AttemptModel.find({
     studentId: new mongoose.Types.ObjectId(studentId),
     examId: { $in: examIds },
-  });
-  if (typeof (attQuery as { select?: unknown }).select === "function") {
-    attQuery = (attQuery as { select: (p: string) => typeof attQuery }).select(
+  })
+    .select(
       "examId status scores submittedAt questionCount startedAt updatedAt totalPoints correctCount wrongCount blankCount"
-    );
-  }
-  if (typeof (attQuery as { lean?: unknown }).lean === "function") {
-    attQuery = (attQuery as { lean: () => typeof attQuery }).lean();
-  }
-  const attempts = (await attQuery) as unknown as IAttempt[];
+    )
+    .lean()) as unknown as IAttempt[];
 
   const attemptsByExam = new Map<string, typeof attempts>();
 
@@ -419,37 +327,38 @@ export async function getPracticeHeatmap(
   currentUser: { id: string; role: string },
   query: HeatmapQuery
 ): Promise<HeatmapResponse> {
+  const requestedStudentId = query.studentId?.trim() || undefined;
   let targetStudentId = currentUser.id;
 
   if (currentUser.role === "student") {
-    if (query.studentId && query.studentId !== currentUser.id) {
+    if (requestedStudentId && requestedStudentId !== currentUser.id) {
       throw new ForbiddenError(
         "FORBIDDEN",
         "Học sinh chỉ có quyền xem biểu đồ luyện tập của chính mình."
       );
     }
   } else if (currentUser.role === "teacher") {
-    if (!query.studentId) {
+    if (!requestedStudentId) {
       throw new BadRequestError(
         "STUDENT_ID_REQUIRED",
         "Giáo viên cần truyền studentId để xem biểu đồ luyện tập."
       );
     }
-    if (!(await canStaffViewStudent(currentUser, query.studentId))) {
+    if (!(await canStaffViewStudent(currentUser, requestedStudentId))) {
       throw new ForbiddenError(
         "FORBIDDEN",
         "Giáo viên chỉ có quyền xem học sinh thuộc lớp/bài tập do mình phụ trách."
       );
     }
-    targetStudentId = query.studentId;
-  } else if (currentUser.role === "admin" && query.studentId) {
-    if (!mongoose.isValidObjectId(query.studentId)) {
+    targetStudentId = requestedStudentId;
+  } else if (currentUser.role === "admin" && requestedStudentId) {
+    if (!mongoose.isValidObjectId(requestedStudentId)) {
       throw new BadRequestError(
         "INVALID_STUDENT_ID",
         "Mã học sinh không hợp lệ."
       );
     }
-    targetStudentId = query.studentId;
+    targetStudentId = requestedStudentId;
   }
 
   const todayKey = toVnDateKey(new Date());
@@ -473,31 +382,22 @@ export async function getPracticeHeatmap(
   const startUtc = vnDayStartUtc(from);
   const endUtc = vnDayEndUtc(to);
 
-  let attemptsFind = AttemptModel.find({
+  const attempts = (await AttemptModel.find({
     studentId: new mongoose.Types.ObjectId(targetStudentId),
     status: { $in: ["submitted", "expired"] },
     suspicious: { $ne: true },
     submittedAt: { $gte: startUtc, $lte: endUtc },
-  });
-  if (typeof (attemptsFind as { select?: unknown }).select === "function") {
-    attemptsFind = (attemptsFind as { select: (p: string) => typeof attemptsFind }).select(
-      "examId examKind submittedAt skills"
-    );
-  }
-  let chainedAttempts = attemptsFind.populate<{ examId: { kind?: string; type?: string; sections?: Array<{ skill: string }> } }>(
-    "examId",
-    "kind type sections.skill"
-  );
-  if (typeof (chainedAttempts as { lean?: unknown }).lean === "function") {
-    chainedAttempts = (chainedAttempts as { lean: () => typeof chainedAttempts }).lean();
-  }
-  const attempts = (await chainedAttempts) as unknown as Array<{
+  })
+    .select("examId examKind submittedAt skills")
+    .populate<{
+      examId: { kind?: string; type?: string; sections?: Array<{ skill: string }> };
+    }>("examId", "kind type sections.skill")
+    .lean()) as unknown as Array<{
     examId?: { kind?: string; type?: string; sections?: Array<{ skill: string }> };
     examKind?: string;
     submittedAt?: Date;
     skills?: string[];
   }>;
-
 
   // Group practice attempts by VN date
   const dayStatsMap = new Map<string, SkillPracticeCounts>();
@@ -534,18 +434,10 @@ export async function getPracticeHeatmap(
 
   while (cursor <= to) {
     const stats = dayStatsMap.get(cursor) ?? { listening: 0, reading: 0, writing: 0 };
-    let status: DailyPracticeStatus = "none";
-    if (stats.listening > 0 && stats.reading > 0) {
-      status = "both";
-    } else if (stats.listening > 0) {
-      status = "listening_only";
-    } else if (stats.reading > 0) {
-      status = "reading_only";
-    }
 
     days.push({
       date: cursor,
-      status,
+      status: deriveDailyPracticeStatus(stats.listening, stats.reading),
       listening: stats.listening,
       reading: stats.reading,
       writing: stats.writing,
@@ -555,393 +447,19 @@ export async function getPracticeHeatmap(
   }
 
   // Calculate streaks (Writing-only practice days count toward activity streaks)
-  const isHeatmapDayActive = (day: HeatmapDay | undefined): boolean =>
-    Boolean(day && day.listening + day.reading + day.writing > 0);
-
-  const dayMap = new Map<string, HeatmapDay>(days.map((d) => [d.date, d]));
-  const yesterdayKey = addDays(todayKey, -1);
-
-  let currentStreak = 0;
-  let streakCursor: string | null = null;
-
-  if (isHeatmapDayActive(dayMap.get(todayKey))) {
-    streakCursor = todayKey;
-  } else if (isHeatmapDayActive(dayMap.get(yesterdayKey))) {
-    streakCursor = yesterdayKey;
-  }
-
-  if (streakCursor) {
-    while (streakCursor) {
-      const d = dayMap.get(streakCursor);
-      if (isHeatmapDayActive(d)) {
-        currentStreak += 1;
-        streakCursor = addDays(streakCursor, -1);
-      } else {
-        break;
-      }
-    }
-  }
-
-  // Longest streak in range
-  let longestStreak = 0;
-  let tempStreak = 0;
-  for (const day of days) {
-    if (isHeatmapDayActive(day)) {
-      tempStreak += 1;
-      if (tempStreak > longestStreak) longestStreak = tempStreak;
-    } else {
-      tempStreak = 0;
-    }
-  }
+  const streak = calculatePracticeStreaks(
+    days,
+    todayKey,
+    (day) => Boolean(day && day.listening + day.reading + day.writing > 0)
+  );
 
   return {
     range: {
       from,
       to,
-      timezone: "Asia/Ho_Chi_Minh",
+      timezone: VN_TIMEZONE,
     },
     days,
-    streak: {
-      current: currentStreak,
-      longest: longestStreak,
-    },
+    streak,
   };
-}
-
-function isObjectivePracticeAttempt(attempt: {
-  skills?: string[];
-  totalPoints?: number;
-  questionCount?: number;
-  examId?: { sections?: Array<{ skill: string }> };
-}): boolean {
-  const skills =
-    attempt.skills && attempt.skills.length > 0
-      ? attempt.skills
-      : (attempt.examId?.sections ?? []).map((s) => s.skill);
-  if (skills.length > 0) {
-    return skills.some((s) => s === "listening" || s === "reading");
-  }
-  return (attempt.totalPoints ?? 0) > 0 || (attempt.questionCount ?? 0) > 0;
-}
-
-/**
- * Class weekly report with CSV export
- */
-export async function getClassWeeklyReport(
-  currentUser: { id: string; role: string },
-  classId: string,
-  weekStartQuery?: string,
-  studentIdFilter?: string
-): Promise<WeeklyReportResponse> {
-  if (!OBJECT_ID_REGEX.test(classId)) {
-    throw new BadRequestError("INVALID_CLASS_ID", "Mã lớp học không hợp lệ.");
-  }
-
-  let clsFind: unknown = ClassModel.findById(classId);
-  if (clsFind && typeof (clsFind as { select?: unknown }).select === "function") {
-    clsFind = (clsFind as { select: (p: string) => unknown }).select(
-      "name code teacherId students"
-    );
-  }
-  const clsPopulated = (clsFind as {
-    populate: (
-      path: string,
-      select: string
-    ) => { lean: () => Promise<{
-      _id: Types.ObjectId;
-      name: string;
-      code?: string;
-      teacherId: Types.ObjectId;
-      students?: Array<{ _id: Types.ObjectId; fullName: string; email: string }>;
-    } | null> };
-  })
-    .populate("students", "fullName email");
-  const cls =
-    typeof (clsPopulated as { lean?: unknown }).lean === "function"
-      ? await clsPopulated.lean()
-      : await (clsPopulated as unknown as Promise<{
-          _id: Types.ObjectId;
-          name: string;
-          code?: string;
-          teacherId: Types.ObjectId;
-          students?: Array<{ _id: Types.ObjectId; fullName: string; email: string }>;
-        } | null>);
-
-  if (!cls) {
-    throw new NotFoundError("Lớp học không tồn tại.");
-  }
-
-  if (currentUser.role !== "admin" && cls.teacherId.toString() !== currentUser.id) {
-    throw new ForbiddenError("FORBIDDEN", "Không có quyền xem báo cáo của lớp học này.");
-  }
-
-  const todayKey = toVnDateKey(new Date());
-  const mondayKey = getMondayKey(weekStartQuery ?? todayKey);
-  const sundayKey = addDays(mondayKey, 6);
-
-  const startUtc = vnDayStartUtc(mondayKey);
-  const endUtc = vnDayEndUtc(sundayKey);
-
-  const studentList = studentIdFilter
-    ? (cls.students ?? []).filter((s) => s._id.toString() === studentIdFilter)
-    : (cls.students ?? []);
-  const studentIds = studentList.map((s) => s._id);
-
-  // 1. Get assignments due in this week (class-wide + individual).
-  const dueDateConditions = [
-    { deadline: { $gte: startUtc, $lte: endUtc } },
-    { deadline: { $exists: false }, assignedAt: { $gte: startUtc, $lte: endUtc } },
-    { deadline: null, assignedAt: { $gte: startUtc, $lte: endUtc } },
-  ];
-  const assignments = await AssignmentModel.find({
-    status: { $ne: "archived" },
-    $or: [
-      { classId: cls._id, $or: dueDateConditions },
-      { studentId: { $in: studentIds }, $or: dueDateConditions },
-    ],
-  })
-    .select("_id examId deadline assignedAt classId studentId")
-    .lean();
-
-  const assignmentIds = assignments.map((a) => a._id);
-
-  // 2. Fetch attempts in week or for due assignments
-  const attempts = studentIds.length > 0
-    ? await AttemptModel.find({
-        studentId: { $in: studentIds },
-        status: { $in: ["submitted", "expired"] },
-        $or: [
-          { submittedAt: { $gte: startUtc, $lte: endUtc } },
-          { assignmentId: { $in: assignmentIds } },
-        ],
-      })
-        .select("_id studentId status assignmentId submittedAt examKind examId skills scores totalPoints questionCount")
-        .populate<{ examId: { kind?: string; type?: string; sections?: Array<{ skill: string }> } }>(
-          "examId",
-          "kind type sections.skill"
-        )
-        .lean()
-    : [];
-
-  const attemptsByStudent = new Map<string, typeof attempts>();
-  for (const attempt of attempts) {
-    const sId = attempt.studentId.toString();
-    const list = attemptsByStudent.get(sId) ?? [];
-    list.push(attempt);
-    attemptsByStudent.set(sId, list);
-  }
-
-  const weekDayKeys: string[] = [];
-  for (let i = 0; i < 7; i++) {
-    weekDayKeys.push(addDays(mondayKey, i));
-  }
-
-  let totalDueAll = 0;
-  let totalCompletedAll = 0;
-
-  const studentsReport: WeeklyReportStudentItem[] = studentList.map((st) => {
-    const sId = st._id.toString();
-    const studentAttempts = attemptsByStudent.get(sId) ?? [];
-
-    // Assignments due & completed for this student
-    const studentAssignments = assignments.filter((assign) => {
-      const classMatches =
-        !assign.classId || assign.classId.toString() === cls._id.toString();
-      const studentMatches =
-        !assign.studentId || assign.studentId.toString() === sId;
-      return classMatches && studentMatches;
-    });
-    const assignmentsDueCount = studentAssignments.length;
-    let assignmentsCompletedCount = 0;
-
-    for (const assign of studentAssignments) {
-      const hasSubmitted = studentAttempts.some(
-        (a) =>
-          a.assignmentId?.toString() === assign._id.toString() &&
-          (a.status === "submitted" || a.status === "expired")
-      );
-      if (hasSubmitted) assignmentsCompletedCount += 1;
-    }
-
-    totalDueAll += assignmentsDueCount;
-    totalCompletedAll += assignmentsCompletedCount;
-
-    const completionRate = assignmentsDueCount > 0
-      ? Math.round((assignmentsCompletedCount / assignmentsDueCount) * 100) / 100
-      : null;
-
-    // Practice attempts submitted in week
-    const weekPracticeAttempts = studentAttempts.filter((a) => {
-      const ts = a.submittedAt;
-      if (!ts || ts < startUtc || ts > endUtc) return false;
-      const kind = a.examKind ?? a.examId?.kind ?? a.examId?.type ?? "mock";
-      return kind === "practice";
-    });
-
-    // Mock attempts submitted in week
-    const weekMockAttempts = studentAttempts.filter((a) => {
-      const ts = a.submittedAt;
-      if (!ts || ts < startUtc || ts > endUtc) return false;
-      const kind = a.examKind ?? a.examId?.kind ?? a.examId?.type ?? "mock";
-      return kind === "mock";
-    });
-
-    const objectivePracticeAttempts = weekPracticeAttempts.filter(
-      isObjectivePracticeAttempt
-    );
-    let practiceAccuracy: number | null = null;
-    if (objectivePracticeAttempts.length > 0) {
-      let totalRaw = 0;
-      let totalMax = 0;
-      for (const p of objectivePracticeAttempts) {
-        const maxPts = p.totalPoints || p.questionCount || 0;
-        if (maxPts <= 0) continue;
-        totalRaw += (p.scores?.listeningRaw ?? 0) + (p.scores?.readingRaw ?? 0);
-        totalMax += maxPts;
-      }
-      if (totalMax > 0) {
-        practiceAccuracy = Math.round((totalRaw / totalMax) * 100);
-      }
-    }
-
-    let mockAverageBand: number | null = null;
-    const mockBands = weekMockAttempts
-      .map((m) => m.scores?.overallBand)
-      .filter((b): b is number => typeof b === "number");
-    if (mockBands.length > 0) {
-      mockAverageBand = Math.round((mockBands.reduce((a, b) => a + b, 0) / mockBands.length) * 10) / 10;
-    }
-
-    // Daily cells
-    const days: WeeklyReportDayCell[] = weekDayKeys.map((dayKey) => {
-      const dayPractice = weekPracticeAttempts.filter((a) => a.submittedAt && toVnDateKey(a.submittedAt) === dayKey);
-      const dayMock = weekMockAttempts.filter((a) => a.submittedAt && toVnDateKey(a.submittedAt) === dayKey);
-
-      let listening = 0;
-      let reading = 0;
-      let writing = 0;
-
-      for (const p of dayPractice) {
-        const skills = p.skills && p.skills.length > 0
-          ? p.skills
-          : (p.examId?.sections ?? []).map((s) => s.skill);
-        if (skills.includes("listening")) listening += 1;
-        if (skills.includes("reading")) reading += 1;
-        if (skills.includes("writing")) writing += 1;
-      }
-
-      let status: DailyPracticeStatus = "none";
-      if (listening > 0 && reading > 0) status = "both";
-      else if (listening > 0) status = "listening_only";
-      else if (reading > 0) status = "reading_only";
-
-      return {
-        date: dayKey,
-        status,
-        listening,
-        reading,
-        writing,
-        practiceCount: dayPractice.length,
-        mockCount: dayMock.length,
-      };
-    });
-
-    return {
-      student: {
-        id: sId,
-        fullName: st.fullName,
-      },
-      days,
-      assignmentsDue: assignmentsDueCount,
-      assignmentsCompleted: assignmentsCompletedCount,
-      completionRate,
-      practiceAttempts: weekPracticeAttempts.length,
-      practiceAccuracy,
-      mockAverageBand,
-    };
-  });
-
-  const totalsCompletionRate = totalDueAll > 0
-    ? Math.round((totalCompletedAll / totalDueAll) * 100) / 100
-    : null;
-
-  return {
-    class: {
-      id: cls._id.toString(),
-      name: cls.name,
-      code: cls.code ?? "",
-    },
-    week: {
-      from: mondayKey,
-      to: sundayKey,
-      timezone: "Asia/Ho_Chi_Minh",
-    },
-    students: studentsReport,
-    totals: {
-      students: studentList.length,
-      assignmentsDue: totalDueAll,
-      assignmentsCompleted: totalCompletedAll,
-      completionRate: totalsCompletionRate,
-    },
-  };
-}
-
-export function exportWeeklyReportCsv(report: WeeklyReportResponse): string {
-  const header = [
-    "Học sinh",
-    "Thứ 2",
-    "Thứ 3",
-    "Thứ 4",
-    "Thứ 5",
-    "Thứ 6",
-    "Thứ 7",
-    "Chủ nhật",
-    "Bài tập đến hạn",
-    "Bài tập đã nộp",
-    "Tỷ lệ hoàn thành",
-    "Bài luyện tập",
-    "Độ chính xác luyện tập",
-    "Điểm TB đề thi",
-  ];
-
-  const lines = [header.map(csvEscape).join(",")];
-
-  for (const s of report.students) {
-    const dayCells = s.days.map((d) => {
-      const objectiveParts = [
-        d.listening > 0 ? `L${d.listening}` : null,
-        d.reading > 0 ? `R${d.reading}` : null,
-      ].filter(Boolean);
-      if (objectiveParts.length > 0) return objectiveParts.join("/");
-      if (d.writing > 0) return `W${d.writing}`;
-      return "";
-    });
-
-    const completionRateText = s.completionRate !== null
-      ? `${Math.round(s.completionRate * 100)}%`
-      : "—";
-
-    const accuracyText = s.practiceAccuracy !== null
-      ? `${s.practiceAccuracy}%`
-      : "—";
-
-    const bandText = s.mockAverageBand !== null
-      ? String(s.mockAverageBand)
-      : "—";
-
-    lines.push(
-      [
-        csvEscape(s.student.fullName),
-        ...dayCells.map(csvEscape),
-        csvEscape(s.assignmentsDue),
-        csvEscape(s.assignmentsCompleted),
-        csvEscape(completionRateText),
-        csvEscape(s.practiceAttempts),
-        csvEscape(accuracyText),
-        csvEscape(bandText),
-      ].join(",")
-    );
-  }
-
-  return lines.join("\n");
 }

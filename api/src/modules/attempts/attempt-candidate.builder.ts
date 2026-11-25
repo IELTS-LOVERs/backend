@@ -43,18 +43,21 @@ export function getPresignedMediaMeta(
   return MEDIA_META_BY_MAP.get(urlMap)?.get(mediaId);
 }
 
+export function toRawExamObject(exam: IExam | RawExamObject): RawExamObject {
+  if ("toObject" in exam && typeof exam.toObject === "function") {
+    return exam.toObject() as unknown as RawExamObject;
+  }
+  return exam as RawExamObject;
+}
+
 export async function loadPopulatedExam(
   examId: Types.ObjectId | string
 ): Promise<IExam> {
-  const query = ExamModel.findById(examId);
-  const exam =
-    typeof (query as { populate?: unknown }).populate === "function"
-      ? await (query as { populate: (opts: unknown) => Promise<IExam | null> }).populate([
-          { path: "sections.mediaIds", model: "Media" },
-          { path: "sections.questionGroups.questions.mediaIds", model: "Media" },
-          { path: "listeningAudioMediaId", model: "Media" },
-        ])
-      : await (query as unknown as Promise<IExam | null>);
+  const exam = await ExamModel.findById(examId).populate([
+    { path: "sections.mediaIds", model: "Media" },
+    { path: "sections.questionGroups.questions.mediaIds", model: "Media" },
+    { path: "listeningAudioMediaId", model: "Media" },
+  ]);
 
   if (!exam) {
     throw new NotFoundError("Đề thi không tồn tại.");
@@ -128,14 +131,29 @@ export function getGroupConfigImageId(
   return /^[0-9a-fA-F]{24}$/.test(str) ? str : undefined;
 }
 
+/** Resolve group-level image (`config.imageMediaId`) from a presigned media urlMap. */
+export function resolveGroupImageMedia(
+  group: { config?: Record<string, unknown> } | null | undefined,
+  mediaUrlMap?: Map<string, string>
+): CandidateMediaItem[] {
+  const imageId = getGroupConfigImageId(group);
+  const imageUrl = imageId ? mediaUrlMap?.get(imageId) : undefined;
+  if (!imageId || !imageUrl) return [];
+
+  const imageMeta = getPresignedMediaMeta(mediaUrlMap, imageId);
+  return [
+    {
+      id: imageId,
+      url: imageUrl,
+      type: imageMeta?.type ?? "image",
+      originalName: imageMeta?.originalName ?? "",
+    },
+  ];
+}
+
 /** Collect every media ObjectId referenced by an exam (all formats). */
 export function collectExamMediaIds(exam: IExam): string[] {
-  const maybeToObject = exam as unknown as { toObject?: () => unknown };
-  const examObj = (
-    typeof maybeToObject.toObject === "function"
-      ? maybeToObject.toObject()
-      : exam
-  ) as RawExamObject & {
+  const examObj = toRawExamObject(exam) as RawExamObject & {
     sections?: Array<RawPopulatedSection & { questionGroups?: IQuestionGroup[] }>;
   };
   const ids = new Set<string>();
@@ -334,12 +352,7 @@ export function buildCandidateExam(
   options?: { includePostSubmitContent?: boolean }
 ): CandidateExam {
   const includePostSubmit = options?.includePostSubmitContent === true;
-  const maybeToObject = exam as unknown as { toObject?: () => unknown };
-  const examObj = (
-    typeof maybeToObject.toObject === "function"
-      ? maybeToObject.toObject()
-      : exam
-  ) as RawExamObject;
+  const examObj = toRawExamObject(exam);
   const normalizedSections = normalizeExamSectionNumbering(
     examObj.sections ?? []
   ).sections;
@@ -364,22 +377,7 @@ export function buildCandidateExam(
 
       const candidateGroups: CandidateQuestionGroup[] = (section.questionGroups ?? []).map(
         (group) => {
-          const groupImageId = getGroupConfigImageId(group);
-          const groupImageUrl = groupImageId ? urlMap?.get(groupImageId) : undefined;
-          const groupImageMeta = groupImageId
-            ? getPresignedMediaMeta(urlMap, groupImageId)
-            : undefined;
-          const groupMedia: CandidateMediaItem[] =
-            groupImageId && groupImageUrl
-              ? [
-                  {
-                    id: groupImageId,
-                    url: groupImageUrl,
-                    type: groupImageMeta?.type ?? "image",
-                    originalName: groupImageMeta?.originalName ?? "",
-                  },
-                ]
-              : [];
+          const groupMedia = resolveGroupImageMedia(group, urlMap);
 
           return {
             id: group._id?.toString() ?? "",

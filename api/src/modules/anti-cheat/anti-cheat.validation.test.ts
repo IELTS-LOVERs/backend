@@ -84,4 +84,51 @@ describe("LogExamEventSchema", () => {
       }).success
     ).toBe(false);
   });
+
+  it("accepts scalar metadata values and rejects nested objects, arrays, and non-finite numbers", () => {
+    expect(
+      LogExamEventSchema.safeParse({
+        body: {
+          attemptId: "66e8681c262f3b9200000007",
+          type: "TAB_SWITCH",
+          metadata: {
+            reason: "focus_lost",
+            count: 3,
+            hidden: true,
+            note: null,
+          },
+        },
+      }).success
+    ).toBe(true);
+
+    expect(
+      LogExamEventSchema.safeParse({
+        body: {
+          attemptId: "66e8681c262f3b9200000007",
+          type: "TAB_SWITCH",
+          metadata: { nested: { a: 1 } },
+        },
+      }).success
+    ).toBe(false);
+
+    expect(
+      LogExamEventSchema.safeParse({
+        body: {
+          attemptId: "66e8681c262f3b9200000007",
+          type: "TAB_SWITCH",
+          metadata: { items: ["a", "b"] },
+        },
+      }).success
+    ).toBe(false);
+
+    expect(
+      LogExamEventSchema.safeParse({
+        body: {
+          attemptId: "66e8681c262f3b9200000007",
+          type: "TAB_SWITCH",
+          metadata: { count: Number.POSITIVE_INFINITY },
+        },
+      }).success
+    ).toBe(false);
+  });
 });

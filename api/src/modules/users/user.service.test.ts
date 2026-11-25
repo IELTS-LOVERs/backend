@@ -134,7 +134,9 @@ describe("getProfile & updateProfile (BE-MED-09)", () => {
       uploadedBy: userId,
     } as never);
     vi.spyOn(MediaModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([]),
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
     } as never);
 
     const result = await updateProfile(userId.toString(), {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { logger } from "../common/utils/logger.js";
 import {
   buildPublicReadPolicy,
   clearPresignCache,
@@ -99,10 +100,20 @@ describe("mediaKeyFromUrl", () => {
     expect(mediaKeyFromUrl("avatars/u1/pic.png")).toBe("avatars/u1/pic.png");
   });
 
-  it("returns null for non-media / external URLs", () => {
+  it("returns null for non-media / external URLs without warning and warns on malformed http URLs", () => {
+    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
     expect(mediaKeyFromUrl("https://images.unsplash.com/photo-1?w=600")).toBeNull();
+    expect(mediaKeyFromUrl("plain-non-url-string")).toBeNull();
     expect(mediaKeyFromUrl("")).toBeNull();
     expect(mediaKeyFromUrl(null)).toBeNull();
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    expect(mediaKeyFromUrl("https://[invalid-url")).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(
+      "media.url_parse_failed",
+      expect.objectContaining({ message: expect.any(String) })
+    );
   });
 });
 
@@ -167,5 +178,22 @@ describe("presignGetObject cache (BE-MED-06)", () => {
 
     await presignGetObject("uploads/audio/1.mp3", 900);
     expect(spy).toHaveBeenCalledTimes(PRESIGN_CACHE_MAX_SIZE + 2);
+  });
+
+  it("logs a warning and returns null when presignedGetObject fails", async () => {
+    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    vi.spyOn(minioPresignClient, "presignedGetObject").mockRejectedValueOnce(
+      new Error("MinIO offline")
+    );
+
+    const result = await presignGetObject("uploads/audio/fail.mp3", 900);
+    expect(result).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(
+      "media.presign_get_failed",
+      expect.objectContaining({
+        key: "uploads/audio/fail.mp3",
+        message: "MinIO offline",
+      })
+    );
   });
 });

@@ -17,7 +17,7 @@ export async function logEvent(req: Request, res: Response): Promise<void> {
 
 export async function getEvents(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
-  const attemptId = (req.params.attemptId ?? req.params.id) as string;
+  const attemptId = req.params.id as string;
   const result = await antiCheatService.getAttemptEvents(attemptId, user);
   sendSuccess(res, result);
 }

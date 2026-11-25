@@ -1,9 +1,26 @@
 import type { Types } from "mongoose";
 import { env } from "../../config/env.js";
+import { NotFoundError } from "../../common/errors/AppError.js";
+import { assertOwnership } from "../../common/utils/ownership.util.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
-import type { IExam } from "./exam.model.js";
+import { ExamModel, type IExam } from "./exam.model.js";
+
+export async function findOwnedExam(
+  id: string,
+  userId: string,
+  role: string
+): Promise<IExam> {
+  const exam = await ExamModel.findById(id);
+
+  if (!exam) {
+    throw new NotFoundError("Đề thi không tồn tại.");
+  }
+
+  assertOwnership(exam, userId, role);
+  return exam;
+}
 
 export async function getAssignedExamIds(studentId: string): Promise<Types.ObjectId[]> {
   const classes = await ClassModel.find({ students: studentId }).select("_id");

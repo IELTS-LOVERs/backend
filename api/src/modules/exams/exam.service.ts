@@ -1,18 +1,19 @@
-import { countExamPoints } from "../../common/utils/exam-points.util.js";
-import { assertOwnership } from "../../common/utils/ownership.util.js";
-import { extractMediaId } from "../../common/utils/media.util.js";
-import { escapeRegExp } from "../../common/utils/escape-regexp.js";
-import {
-  defaultThresholdsForSkill,
-  normalizeBandConversion,
-} from "../../common/utils/band-conversion.js";
 import mongoose, { type Types } from "mongoose";
 import {
   BadRequestError,
   ForbiddenError,
-  NotFoundError,
 } from "../../common/errors/AppError.js";
+import {
+  defaultThresholdsForSkill,
+  normalizeBandConversion,
+} from "../../common/utils/band-conversion.js";
+import { resolveBannerUrl } from "../../common/utils/banner-url.util.js";
+import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { countExamPoints } from "../../common/utils/exam-points.util.js";
 import { logger } from "../../common/utils/logger.js";
+import { extractMediaId } from "../../common/utils/media.util.js";
+import { assertOwnership } from "../../common/utils/ownership.util.js";
+import { AssignmentModel } from "../assignments/assignment.model.js";
 import {
   buildCandidateExam,
   examMediaPresignTtl,
@@ -20,35 +21,40 @@ import {
   presignMediaMap,
   toCandidateMediaItem,
 } from "../attempts/attempt-candidate.builder.js";
-import type { CandidateMediaItem } from "../attempts/attempt.types.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
-import { AssignmentModel } from "../assignments/assignment.model.js";
-import { ExamEventModel } from "../anti-cheat/exam-event.model.js";
-import { WritingReviewModel } from "../grading/writing-review.model.js";
+import type { CandidateMediaItem } from "../attempts/attempt.types.js";
 import { normalizeExamSectionNumbering } from "./exam-numbering.js";
 import {
+  canStudentAccessExam,
+  findOwnedExam,
+  getAssignedExamIds,
+} from "./exam.access.js";
+import {
+  buildCollectionFilter,
+  collectExamSkills,
+  compareExamTitles,
+  examContentSignature,
+  examKindFilter,
+  getDefaultSectionTitle,
+  mapBandConversionInput,
+  mapCurriculumInput,
+  mapResourcesInput,
+  mapSections,
+  sameBandConversion,
+  serializeQuestionGroup,
+  toSafeObjectId,
+  toStoredBannerUrl,
+} from "./exam.mapper.js";
+import {
   ExamModel,
-  type ExamStatus,
+  type ExamKind,
   type ExamScoringMode,
+  type IBandConversion,
   type IExam,
   type IExamCurriculum,
   type IExamPostSubmissionResources,
 } from "./exam.model.js";
-import { canStudentAccessExam, getAssignedExamIds } from "./exam.access.js";
-import type {
-  CreateExamBody,
-  UpdateExamBody,
-  UpdateExamCurriculumBody,
-  UpdateExamMetadataBody,
-  UpdateExamResourcesBody,
-} from "./exam.validation.js";
-
-export { canStudentAccessExam, getAssignedExamIds };
-
-export * from "./exam.types.js";
-export * from "./exam.mapper.js";
-export * from "./exam.publish-validator.js";
-
+import { validateExamReadyForPublish } from "./exam.publish-validator.js";
 import {
   EXAM_LIST_SORTS,
   type ExamDetail,
@@ -59,41 +65,163 @@ import {
   type ListExamsFilters,
   type StudentExamDetail,
 } from "./exam.types.js";
+import type {
+  CreateExamBody,
+  UpdateExamBody,
+  UpdateExamCurriculumBody,
+  UpdateExamMetadataBody,
+  UpdateExamResourcesBody,
+} from "./exam.validation.js";
 
-import {
-  collectExamSkills,
-  compareExamTitles,
-  buildCollectionFilter,
-  examContentSignature,
-  examKindFilter,
-  getDefaultSectionTitle,
-  mapBandConversionInput,
-  mapCurriculumInput,
-  mapResourcesInput,
-  mapSections,
-  normalizeBannerUrl,
-  sameBandConversion,
-  serializeQuestionGroup,
-  toStoredBannerUrl,
-} from "./exam.mapper.js";
+export * from "./exam-lifecycle.service.js";
+export { canStudentAccessExam, getAssignedExamIds };
+export * from "./exam.types.js";
+export * from "./exam.mapper.js";
+export * from "./exam.publish-validator.js";
+export { assertOwnership, countExamPoints };
 
-import {
-  validateExamReadyForPublish,
-} from "./exam.publish-validator.js";
-
-
-
-async function findOwnedExam(id: string, userId: string, role: string): Promise<IExam> {
-  const exam = await ExamModel.findById(id);
-
-  if (!exam) {
-    throw new NotFoundError("Đề thi không tồn tại.");
-  }
-
-  assertOwnership(exam, userId, role);
-  return exam;
+export interface ResolvedExamScoring {
+  shouldRecomputeScoring: boolean;
+  nextScoringMode: ExamScoringMode;
+  nextBandConversion: IBandConversion | undefined;
 }
 
+export interface ApplyExamMetadataResolved {
+  kindChanged: boolean;
+  nextKind: ExamKind;
+  nextListeningAudioMediaId: Types.ObjectId | undefined;
+  scoring: ResolvedExamScoring;
+  nextCurriculum?: IExamCurriculum;
+  applyCurriculum?: boolean;
+  nextOpenAt?: Date;
+  nextCloseAt?: Date;
+}
+
+async function validateExamKindChange(
+  exam: IExam,
+  newKind: ExamKind | undefined
+): Promise<{ nextKind: ExamKind; kindChanged: boolean; hasAttempt?: boolean }> {
+  const kindChanged = newKind !== undefined && newKind !== exam.kind;
+  if (!kindChanged) {
+    return { nextKind: exam.kind, kindChanged: false };
+  }
+
+  if (exam.status !== "draft") {
+    throw new BadRequestError(
+      "EXAM_KIND_IMMUTABLE",
+      "Không thể thay đổi loại đề thi sau khi đã xuất bản."
+    );
+  }
+
+  const [hasAssignment, hasAttempt] = await Promise.all([
+    AssignmentModel.exists({ examId: exam._id }),
+    AttemptModel.exists({ examId: exam._id }),
+  ]);
+  if (hasAssignment || hasAttempt) {
+    throw new BadRequestError(
+      "EXAM_KIND_IMMUTABLE",
+      "Không thể thay đổi loại đề thi sau khi đã có bài tập hoặc lượt làm bài."
+    );
+  }
+
+  return { nextKind: newKind, kindChanged: true, hasAttempt: false };
+}
+
+function resolveListeningAudioMediaId(
+  value: string | null | undefined,
+  fallback: Types.ObjectId | undefined
+): Types.ObjectId | undefined {
+  if (value === undefined) return fallback;
+  return toSafeObjectId(value);
+}
+
+export async function resolveExamScoringUpdate(
+  exam: Pick<IExam, "kind" | "scoringMode" | "bandConversion">,
+  data: Pick<UpdateExamBody, "scoringMode" | "bandConversion">,
+  nextKind: ExamKind,
+  kindChanged: boolean,
+  checkHasAttempt: () => Promise<boolean>
+): Promise<ResolvedExamScoring> {
+  const shouldRecomputeScoring =
+    data.scoringMode !== undefined ||
+    data.bandConversion !== undefined ||
+    kindChanged;
+
+  if (!shouldRecomputeScoring) {
+    return {
+      shouldRecomputeScoring: false,
+      nextScoringMode: exam.scoringMode,
+      nextBandConversion: exam.bandConversion,
+    };
+  }
+
+  const nextScoringMode: ExamScoringMode =
+    nextKind === "practice"
+      ? "raw"
+      : data.scoringMode ?? (kindChanged ? "band" : exam.scoringMode ?? "band");
+  const nextBandConversion =
+    nextKind === "mock" && nextScoringMode === "band"
+      ? data.bandConversion !== undefined
+        ? mapBandConversionInput(data.bandConversion) ?? normalizeBandConversion()
+        : normalizeBandConversion(exam.bandConversion)
+      : undefined;
+
+  const scoringConfigChanged =
+    nextScoringMode !== exam.scoringMode ||
+    !sameBandConversion(nextBandConversion, exam.bandConversion);
+
+  if (scoringConfigChanged && (await checkHasAttempt())) {
+    throw new BadRequestError(
+      "EXAM_SCORING_MODE_IMMUTABLE",
+      "Không thể thay đổi cách chấm điểm sau khi đã có lượt làm bài."
+    );
+  }
+
+  return {
+    shouldRecomputeScoring: true,
+    nextScoringMode,
+    nextBandConversion,
+  };
+}
+
+export function applyExamMetadataFields(
+  exam: IExam,
+  data: UpdateExamMetadataBody | UpdateExamBody,
+  resolved: ApplyExamMetadataResolved
+): void {
+  if (resolved.kindChanged) exam.kind = resolved.nextKind;
+  if (data.title !== undefined) exam.title = data.title;
+  if (data.description !== undefined) exam.description = data.description ?? undefined;
+  if (data.bannerUrl !== undefined) exam.bannerUrl = toStoredBannerUrl(data.bannerUrl);
+  if (data.disableTextSelection !== undefined) {
+    exam.disableTextSelection = data.disableTextSelection;
+  }
+  if (data.listeningAudioMediaId !== undefined) {
+    exam.listeningAudioMediaId = resolved.nextListeningAudioMediaId;
+  }
+  if (data.isPremium !== undefined) {
+    exam.isPremium = data.isPremium;
+  }
+  if (resolved.scoring.shouldRecomputeScoring) {
+    exam.scoringMode = resolved.scoring.nextScoringMode;
+    exam.bandConversion = resolved.scoring.nextBandConversion;
+  }
+  if (resolved.applyCurriculum || data.curriculum !== undefined) {
+    exam.curriculum = resolved.applyCurriculum
+      ? resolved.nextCurriculum
+      : mapCurriculumInput(data.curriculum);
+  }
+  if (data.postSubmissionResources !== undefined) {
+    exam.postSubmissionResources = mapResourcesInput(data.postSubmissionResources);
+  }
+  if (data.openAt !== undefined) {
+    exam.openAt = resolved.nextOpenAt ?? (data.openAt ? new Date(data.openAt) : undefined);
+  }
+  if (data.closeAt !== undefined) {
+    exam.closeAt =
+      resolved.nextCloseAt ?? (data.closeAt ? new Date(data.closeAt) : undefined);
+  }
+}
 
 export async function create(data: CreateExamBody, userId: string): Promise<ExamSummary> {
   const kind = data.kind ?? data.type ?? "mock";
@@ -112,10 +240,7 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
     scoringMode,
     bandConversion,
     disableTextSelection: data.disableTextSelection ?? false,
-    listeningAudioMediaId:
-      data.listeningAudioMediaId && mongoose.Types.ObjectId.isValid(data.listeningAudioMediaId)
-        ? new mongoose.Types.ObjectId(data.listeningAudioMediaId)
-        : undefined,
+    listeningAudioMediaId: toSafeObjectId(data.listeningAudioMediaId),
     isPremium: data.isPremium ?? false,
     curriculum: mapCurriculumInput(data.curriculum),
     postSubmissionResources: mapResourcesInput(data.postSubmissionResources),
@@ -195,20 +320,14 @@ export async function list(
   if (and.length > 0) query.$and = and;
 
   const sortSpec = EXAM_LIST_SORTS[sort ?? "date_desc"];
-  let examsQuery = ExamModel.find(query);
-  if (typeof (examsQuery as { select?: unknown }).select === "function") {
-    examsQuery = (examsQuery as { select: (p: string) => typeof examsQuery }).select(
-      "-sections.passageDoc -sections.instructionsDoc -sections.transcript -sections.mediaIds"
-    );
-  }
+  let examsQuery = ExamModel.find(query).select(
+    "-sections.passageDoc -sections.instructionsDoc -sections.transcript -sections.mediaIds"
+  );
 
   // `numericOrdering` makes Mongo sort "CAM 8" before "CAM 9"/"CAM 10" across
   // the whole result set (not just the current page).
-  if (
-    (sort === "title_asc" || sort === "title_desc" || sort === "collection_asc") &&
-    typeof examsQuery.collation === "function"
-  ) {
-    examsQuery.collation({ locale: "en", numericOrdering: true });
+  if (sort === "title_asc" || sort === "title_desc" || sort === "collection_asc") {
+    examsQuery = examsQuery.collation({ locale: "en", numericOrdering: true });
   }
 
   const [exams, total] = await Promise.all([
@@ -340,11 +459,13 @@ export async function getById(
     throw new ForbiddenError("FORBIDDEN", "Người dùng không đủ quyền thực hiện hành động.");
   }
 
-  const [attemptsCount, activeAttemptsCount, hasAssignments] = await Promise.all([
-    AttemptModel.countDocuments({ examId: exam._id }),
-    AttemptModel.countDocuments({ examId: exam._id, status: "in_progress" }),
-    AssignmentModel.exists({ examId: exam._id }),
-  ]);
+  const [attemptsCount, activeAttemptsCount, hasAssignments, resolvedBannerUrl] =
+    await Promise.all([
+      AttemptModel.countDocuments({ examId: exam._id }),
+      AttemptModel.countDocuments({ examId: exam._id, status: "in_progress" }),
+      AssignmentModel.exists({ examId: exam._id }),
+      resolveBannerUrl(exam.bannerUrl),
+    ]);
 
   const sections: ExamSectionDetail[] = exam.sections.map((section) => {
     const sectionMediaIds = (section.mediaIds ?? []).map(extractMediaId).filter(Boolean);
@@ -377,7 +498,7 @@ export async function getById(
     id: exam._id.toString(),
     title: exam.title,
     description: exam.description ?? null,
-    bannerUrl: normalizeBannerUrl(exam.bannerUrl),
+    bannerUrl: resolvedBannerUrl ?? null,
     durationMinutes: exam.durationMinutes,
     status: exam.status,
     kind: exam.kind ?? "mock",
@@ -421,7 +542,8 @@ export async function update(
   const previousContentSignature = examContentSignature(exam.sections);
   const previousListeningAudioId = extractMediaId(exam.listeningAudioMediaId);
 
-  let cachedHasAttempt: boolean | undefined;
+  const kindResult = await validateExamKindChange(exam, data.kind ?? data.type);
+  let cachedHasAttempt: boolean | undefined = kindResult.hasAttempt;
   const checkHasAttempt = async (): Promise<boolean> => {
     if (cachedHasAttempt === undefined) {
       cachedHasAttempt = Boolean(await AttemptModel.exists({ examId: exam._id }));
@@ -429,58 +551,13 @@ export async function update(
     return cachedHasAttempt;
   };
 
-  const newKind = data.kind ?? data.type;
-  const kindChanged = newKind !== undefined && newKind !== exam.kind;
-  if (kindChanged) {
-    if (exam.status !== "draft") {
-      throw new BadRequestError(
-        "EXAM_KIND_IMMUTABLE",
-        "Không thể thay đổi loại đề thi sau khi đã xuất bản."
-      );
-    }
-    const [hasAssignment, hasAttempt] = await Promise.all([
-      AssignmentModel.exists({ examId: exam._id }),
-      AttemptModel.exists({ examId: exam._id }),
-    ]);
-    cachedHasAttempt = Boolean(hasAttempt);
-    if (hasAssignment || hasAttempt) {
-      throw new BadRequestError(
-        "EXAM_KIND_IMMUTABLE",
-        "Không thể thay đổi loại đề thi sau khi đã có bài tập hoặc lượt làm bài."
-      );
-    }
-  }
-
-  const nextKind = newKind ?? exam.kind;
-  let nextScoringMode = exam.scoringMode;
-  let nextBandConversion = exam.bandConversion;
-  const shouldRecomputeScoring =
-    data.scoringMode !== undefined ||
-    data.bandConversion !== undefined ||
-    kindChanged;
-
-  if (shouldRecomputeScoring) {
-    nextScoringMode =
-      nextKind === "practice"
-        ? "raw"
-        : data.scoringMode ?? (kindChanged ? "band" : exam.scoringMode ?? "band");
-    nextBandConversion =
-      nextKind === "mock" && nextScoringMode === "band"
-        ? data.bandConversion !== undefined
-          ? mapBandConversionInput(data.bandConversion) ?? normalizeBandConversion()
-          : normalizeBandConversion(exam.bandConversion)
-        : undefined;
-    const scoringConfigChanged =
-      nextScoringMode !== exam.scoringMode ||
-      !sameBandConversion(nextBandConversion, exam.bandConversion);
-
-    if (scoringConfigChanged && (await checkHasAttempt())) {
-      throw new BadRequestError(
-        "EXAM_SCORING_MODE_IMMUTABLE",
-        "Không thể thay đổi cách chấm điểm sau khi đã có lượt làm bài."
-      );
-    }
-  }
+  const scoring = await resolveExamScoringUpdate(
+    exam,
+    data,
+    kindResult.nextKind,
+    kindResult.kindChanged,
+    checkHasAttempt
+  );
 
   const durationChanged =
     data.durationMinutes !== undefined && data.durationMinutes !== exam.durationMinutes;
@@ -493,13 +570,10 @@ export async function update(
 
   const mappedSections =
     data.sections !== undefined ? mapSections(data.sections) : undefined;
-  const nextListeningAudioMediaId =
-    data.listeningAudioMediaId !== undefined
-      ? data.listeningAudioMediaId &&
-        mongoose.Types.ObjectId.isValid(data.listeningAudioMediaId)
-        ? new mongoose.Types.ObjectId(data.listeningAudioMediaId)
-        : undefined
-      : exam.listeningAudioMediaId;
+  const nextListeningAudioMediaId = resolveListeningAudioMediaId(
+    data.listeningAudioMediaId,
+    exam.listeningAudioMediaId
+  );
   const nextAudioId = extractMediaId(nextListeningAudioMediaId);
   const nextSections = mappedSections ?? exam.sections;
 
@@ -520,7 +594,7 @@ export async function update(
     data.curriculum !== undefined ? mapCurriculumInput(data.curriculum) : exam.curriculum;
   if (
     mappedSections !== undefined &&
-    nextKind === "practice" &&
+    kindResult.nextKind === "practice" &&
     mappedSections.length === 1 &&
     mappedSections[0].skill !== "writing" &&
     data.curriculum === undefined &&
@@ -544,9 +618,9 @@ export async function update(
   if (contentChanged && exam.status !== "draft") {
     const candidateExam = {
       _id: exam._id,
-      kind: nextKind,
-      scoringMode: nextScoringMode,
-      bandConversion: nextBandConversion,
+      kind: kindResult.nextKind,
+      scoringMode: scoring.nextScoringMode,
+      bandConversion: scoring.nextBandConversion,
       durationMinutes: data.durationMinutes ?? exam.durationMinutes,
       openAt: nextOpenAt,
       closeAt: nextCloseAt,
@@ -564,35 +638,21 @@ export async function update(
     }
   }
 
-  if (kindChanged) exam.kind = nextKind;
-  if (data.title !== undefined) exam.title = data.title;
-  if (data.description !== undefined) exam.description = data.description ?? undefined;
-  if (data.bannerUrl !== undefined) exam.bannerUrl = toStoredBannerUrl(data.bannerUrl);
-  if (data.disableTextSelection !== undefined) {
-    exam.disableTextSelection = data.disableTextSelection;
-  }
-  if (data.listeningAudioMediaId !== undefined) {
-    exam.listeningAudioMediaId = nextListeningAudioMediaId;
-  }
-  if (data.isPremium !== undefined) {
-    exam.isPremium = data.isPremium;
-  }
-  if (shouldRecomputeScoring) {
-    exam.scoringMode = nextScoringMode;
-    exam.bandConversion = nextBandConversion;
-  }
-  if (data.curriculum !== undefined || mappedSections !== undefined) {
-    exam.curriculum = nextCurriculum;
-  }
-  if (data.postSubmissionResources !== undefined) {
-    exam.postSubmissionResources = mapResourcesInput(data.postSubmissionResources);
-  }
+  applyExamMetadataFields(exam, data, {
+    kindChanged: kindResult.kindChanged,
+    nextKind: kindResult.nextKind,
+    nextListeningAudioMediaId,
+    scoring,
+    nextCurriculum,
+    applyCurriculum: data.curriculum !== undefined || mappedSections !== undefined,
+    nextOpenAt,
+    nextCloseAt,
+  });
+
   if (data.durationMinutes !== undefined) exam.durationMinutes = data.durationMinutes;
   if (mappedSections !== undefined) {
     exam.sections = validatedSections;
   }
-  if (data.openAt !== undefined) exam.openAt = nextOpenAt;
-  if (data.closeAt !== undefined) exam.closeAt = nextCloseAt;
 
   if (contentChanged) {
     exam.contentRevision = (exam.contentRevision ?? 0) + 1;
@@ -619,42 +679,19 @@ export async function updateMetadata(
   const exam = await findOwnedExam(id, userId, role);
 
   const previousListeningAudioId = extractMediaId(exam.listeningAudioMediaId);
-  const newKind = data.kind ?? data.type;
-  const kindChanged = newKind !== undefined && newKind !== exam.kind;
-  let cachedHasAttempt: boolean | undefined;
+  const kindResult = await validateExamKindChange(exam, data.kind ?? data.type);
+  let cachedHasAttempt: boolean | undefined = kindResult.hasAttempt;
   const checkHasAttempt = async (): Promise<boolean> => {
     if (cachedHasAttempt === undefined) {
       cachedHasAttempt = Boolean(await AttemptModel.exists({ examId: exam._id }));
     }
     return cachedHasAttempt;
   };
-  if (kindChanged) {
-    if (exam.status !== "draft") {
-      throw new BadRequestError(
-        "EXAM_KIND_IMMUTABLE",
-        "Không thể thay đổi loại đề thi sau khi đã xuất bản."
-      );
-    }
-    const [hasAssignment, hasAttempt] = await Promise.all([
-      AssignmentModel.exists({ examId: exam._id }),
-      AttemptModel.exists({ examId: exam._id }),
-    ]);
-    cachedHasAttempt = Boolean(hasAttempt);
-    if (hasAssignment || hasAttempt) {
-      throw new BadRequestError(
-        "EXAM_KIND_IMMUTABLE",
-        "Không thể thay đổi loại đề thi sau khi đã có bài tập hoặc lượt làm bài."
-      );
-    }
-    exam.kind = newKind;
-  }
 
-  const nextListeningAudioMediaId =
-    data.listeningAudioMediaId !== undefined
-      ? data.listeningAudioMediaId && mongoose.Types.ObjectId.isValid(data.listeningAudioMediaId)
-        ? new mongoose.Types.ObjectId(data.listeningAudioMediaId)
-        : undefined
-      : exam.listeningAudioMediaId;
+  const nextListeningAudioMediaId = resolveListeningAudioMediaId(
+    data.listeningAudioMediaId,
+    exam.listeningAudioMediaId
+  );
   const nextAudioId = extractMediaId(nextListeningAudioMediaId);
   const audioChanged =
     data.listeningAudioMediaId !== undefined && nextAudioId !== previousListeningAudioId;
@@ -667,55 +704,24 @@ export async function updateMetadata(
     }
   }
 
-  if (data.title !== undefined) exam.title = data.title;
-  if (data.description !== undefined) exam.description = data.description ?? undefined;
-  if (data.bannerUrl !== undefined) exam.bannerUrl = toStoredBannerUrl(data.bannerUrl);
-  if (data.disableTextSelection !== undefined) {
-    exam.disableTextSelection = data.disableTextSelection;
-  }
-  if (data.listeningAudioMediaId !== undefined) {
-    exam.listeningAudioMediaId = nextListeningAudioMediaId;
-  }
+  const scoring = await resolveExamScoringUpdate(
+    exam,
+    data,
+    kindResult.nextKind,
+    kindResult.kindChanged,
+    checkHasAttempt
+  );
+
+  applyExamMetadataFields(exam, data, {
+    kindChanged: kindResult.kindChanged,
+    nextKind: kindResult.nextKind,
+    nextListeningAudioMediaId,
+    scoring,
+  });
+
   if (audioChanged && exam.status !== "draft") {
     exam.contentRevision = (exam.contentRevision ?? 0) + 1;
   }
-  if (data.isPremium !== undefined) {
-    exam.isPremium = data.isPremium;
-  }
-  if (
-    data.scoringMode !== undefined ||
-    data.bandConversion !== undefined ||
-    kindChanged
-  ) {
-    const nextKind = newKind ?? exam.kind;
-    const nextScoringMode: ExamScoringMode =
-      nextKind === "practice"
-        ? "raw"
-        : data.scoringMode ?? (kindChanged ? "band" : exam.scoringMode ?? "band");
-    const nextBandConversion =
-      nextKind === "mock" && nextScoringMode === "band"
-        ? data.bandConversion !== undefined
-          ? mapBandConversionInput(data.bandConversion) ?? normalizeBandConversion()
-          : normalizeBandConversion(exam.bandConversion)
-        : undefined;
-    const scoringConfigChanged =
-      nextScoringMode !== exam.scoringMode ||
-      !sameBandConversion(nextBandConversion, exam.bandConversion);
-
-    if (scoringConfigChanged && (await checkHasAttempt())) {
-      throw new BadRequestError(
-        "EXAM_SCORING_MODE_IMMUTABLE",
-        "Không thể thay đổi cách chấm điểm sau khi đã có lượt làm bài."
-      );
-    }
-
-    exam.scoringMode = nextScoringMode;
-    exam.bandConversion = nextBandConversion;
-  }
-  if (data.curriculum !== undefined) exam.curriculum = mapCurriculumInput(data.curriculum);
-  if (data.postSubmissionResources !== undefined) exam.postSubmissionResources = mapResourcesInput(data.postSubmissionResources);
-  if (data.openAt !== undefined) exam.openAt = data.openAt ? new Date(data.openAt) : undefined;
-  if (data.closeAt !== undefined) exam.closeAt = data.closeAt ? new Date(data.closeAt) : undefined;
 
   await exam.save();
 }
@@ -732,15 +738,29 @@ export async function updateResources(
   const currentResources = exam.postSubmissionResources ?? {};
 
   const updatedResources: IExamPostSubmissionResources = {
-    solutionVideoUrl: data.solutionVideoUrl !== undefined ? (data.solutionVideoUrl ?? undefined) : currentResources.solutionVideoUrl,
-    solutionDocumentUrl: data.solutionDocumentUrl !== undefined ? (data.solutionDocumentUrl ?? undefined) : currentResources.solutionDocumentUrl,
-    solutionNotes: data.solutionNotes !== undefined ? (data.solutionNotes ?? undefined) : currentResources.solutionNotes,
-    vocabularyItems: data.vocabularyItems !== undefined ? (data.vocabularyItems ? data.vocabularyItems.map((v) => ({
-      word: v.word,
-      phonetic: v.phonetic ?? undefined,
-      meaning: v.meaning,
-      contextSentence: v.contextSentence ?? undefined,
-    })) : []) : currentResources.vocabularyItems,
+    solutionVideoUrl:
+      data.solutionVideoUrl !== undefined
+        ? (data.solutionVideoUrl ?? undefined)
+        : currentResources.solutionVideoUrl,
+    solutionDocumentUrl:
+      data.solutionDocumentUrl !== undefined
+        ? (data.solutionDocumentUrl ?? undefined)
+        : currentResources.solutionDocumentUrl,
+    solutionNotes:
+      data.solutionNotes !== undefined
+        ? (data.solutionNotes ?? undefined)
+        : currentResources.solutionNotes,
+    vocabularyItems:
+      data.vocabularyItems !== undefined
+        ? data.vocabularyItems
+          ? data.vocabularyItems.map((v) => ({
+              word: v.word,
+              phonetic: v.phonetic ?? undefined,
+              meaning: v.meaning,
+              contextSentence: v.contextSentence ?? undefined,
+            }))
+          : []
+        : currentResources.vocabularyItems,
   };
 
   exam.postSubmissionResources = updatedResources;
@@ -793,330 +813,3 @@ export async function updateCurriculum(
 
   return exam.curriculum ?? null;
 }
-
-export interface RemoveExamOptions {
-  /**
-   * Admin-only hard delete. Removes attempts (including ones still in
-   * progress), writing reviews and anti-cheat events as well. Teachers may
-   * never use it.
-   */
-  force?: boolean;
-}
-
-export interface RemoveExamResult {
-  id: string;
-  deletedAssignments: number;
-  deletedAttempts: number;
-  /** Attempts that were still in progress when the exam was force deleted. */
-  deletedActiveAttempts: number;
-  forced: boolean;
-}
-
-export async function remove(
-  id: string,
-  userId: string,
-  role: string,
-  options: RemoveExamOptions = {}
-): Promise<RemoveExamResult> {
-  const exam = await findOwnedExam(id, userId, role);
-  const force = options.force === true;
-
-  if (force && role !== "admin") {
-    throw new ForbiddenError(
-      "FORBIDDEN",
-      "Chỉ quản trị viên mới có thể xoá cứng đề thi."
-    );
-  }
-
-  if (!force && exam.status === "published") {
-    throw new BadRequestError(
-      "EXAM_CANNOT_EDIT_PUBLISHED",
-      "Đề đã xuất bản không thể xoá trực tiếp. Hãy dùng “Sửa” để chuyển về nháp trước."
-    );
-  }
-
-  if (!force) {
-    const hasAttempt = await AttemptModel.exists({ examId: exam._id });
-    if (hasAttempt) {
-      throw new BadRequestError(
-        "EXAM_HAS_ATTEMPTS",
-        "Không thể xoá đề đã có học sinh làm bài."
-      );
-    }
-  }
-
-  let deletedAttempts = 0;
-  let deletedActiveAttempts = 0;
-
-  if (force) {
-    // Force delete also stops students who are still working on the exam: the
-    // admin has explicitly confirmed a hard delete, so leaving the exam behind
-    // would keep an orphaned attempt alive forever.
-    deletedActiveAttempts = await AttemptModel.countDocuments({
-      examId: exam._id,
-      status: "in_progress",
-    });
-
-    // Delete children before the parent: the repo has no transactions, so a
-    // failure halfway leaves the exam in place and the operation can be retried.
-    const attemptIds = await AttemptModel.distinct("_id", { examId: exam._id });
-    if (attemptIds.length > 0) {
-      await WritingReviewModel.deleteMany({ attemptId: { $in: attemptIds } });
-      await ExamEventModel.deleteMany({ attemptId: { $in: attemptIds } });
-    }
-    const attemptResult = await AttemptModel.deleteMany({ examId: exam._id });
-    deletedAttempts = attemptResult.deletedCount ?? 0;
-  }
-
-  const assignmentResult = await AssignmentModel.deleteMany({ examId: exam._id });
-  const deletedAssignments = assignmentResult.deletedCount ?? 0;
-
-  await ExamModel.deleteOne({ _id: exam._id });
-
-  if (force) {
-    logger.warn("exam.force_deleted", {
-      examId: exam._id.toString(),
-      adminId: userId,
-      deletedAttempts,
-      deletedActiveAttempts,
-      deletedAssignments,
-    });
-  }
-
-  return {
-    id: exam._id.toString(),
-    deletedAssignments,
-    deletedAttempts,
-    deletedActiveAttempts,
-    forced: force,
-  };
-}
-
-/**
- * Reopen a closed exam. Reuses the publish validation so an exam can never be
- * reopened in a state that could not have been published. A `closeAt` in the
- * past is cleared, otherwise the exam would be "open" but still blocked.
- */
-export async function reopen(
-  id: string,
-  userId: string,
-  role: string
-): Promise<{ id: string; status: ExamStatus; clearedCloseAt?: boolean }> {
-  const exam = await findOwnedExam(id, userId, role);
-
-  if (exam.status !== "closed") {
-    throw new BadRequestError(
-      "EXAM_NOT_CLOSED",
-      "Chỉ có thể mở lại đề thi đang ở trạng thái đã đóng."
-    );
-  }
-
-  const originalCloseAt = exam.closeAt;
-  const hadPastCloseAt = Boolean(
-    originalCloseAt && originalCloseAt.getTime() <= Date.now()
-  );
-
-  if (hadPastCloseAt) {
-    exam.closeAt = undefined;
-    await exam.save();
-  }
-
-  try {
-    const result = await publish(id, userId, role);
-    return hadPastCloseAt ? { ...result, clearedCloseAt: true } : result;
-  } catch (error) {
-    if (hadPastCloseAt) {
-      exam.closeAt = originalCloseAt;
-      await exam.save();
-    }
-    throw error;
-  }
-}
-
-/**
- * Convert a published/closed exam back to draft so its content can be edited
- * again. Exams that already have attempts are rejected: editing them would
- * change the exam students were graded against (the UI offers clone-to-edit).
- */
-export async function convertToDraft(
-  id: string,
-  userId: string,
-  role: string
-): Promise<{ id: string; status: ExamStatus; clearedCloseAt?: boolean }> {
-  const exam = await findOwnedExam(id, userId, role);
-
-  if (exam.status === "draft") {
-    return { id: exam._id.toString(), status: exam.status };
-  }
-
-  const hasAttempt = await AttemptModel.exists({ examId: exam._id });
-  if (hasAttempt) {
-    throw new BadRequestError(
-      "EXAM_HAS_ATTEMPTS",
-      "Đề đã có học sinh làm bài. Hãy nhân bản đề để chỉnh sửa."
-    );
-  }
-
-  // A closed exam normally has a past `closeAt`. Keeping it would silently
-  // block students again right after the teacher re-publishes the draft.
-  const hadPastCloseAt = Boolean(
-    exam.closeAt && exam.closeAt.getTime() <= Date.now()
-  );
-  if (hadPastCloseAt) exam.closeAt = undefined;
-
-  exam.status = "draft";
-  await exam.save();
-
-  return {
-    id: exam._id.toString(),
-    status: exam.status,
-    ...(hadPastCloseAt ? { clearedCloseAt: true } : {}),
-  };
-}
-
-export async function clone(
-  id: string,
-  userId: string,
-  role: string
-): Promise<{ id: string; title: string; status: ExamStatus }> {
-  const original = await ExamModel.findById(id);
-
-  if (!original) {
-    throw new NotFoundError("Đề thi không tồn tại.");
-  }
-
-  assertOwnership(original, userId, role);
-
-  const clonedKind = original.kind ?? "mock";
-  const clonedScoringMode: ExamScoringMode =
-    clonedKind === "practice" ? "raw" : original.scoringMode ?? "band";
-
-  const clonedSections = normalizeExamSectionNumbering(
-    (original.sections ?? []).map((section) => ({
-      skill: section.skill,
-      part: section.part,
-      title: section.title,
-      instructions: section.instructions,
-      instructionsDoc: section.instructionsDoc,
-      passageText: section.passageText,
-      passageDoc: section.passageDoc,
-      transcript: section.transcript,
-      mediaIds: [...(section.mediaIds ?? [])],
-      questionGroups: (section.questionGroups ?? []).map((group) => ({
-        groupType: group.groupType,
-        instructions: group.instructions,
-        instructionsDoc: group.instructionsDoc,
-        config: group.config ? { ...group.config } : {},
-        questions: (group.questions ?? []).map((q) => ({
-          questionNumber: q.questionNumber,
-          prompt: q.prompt,
-          promptDoc: q.promptDoc,
-          acceptedAnswers: [...(q.acceptedAnswers ?? [])],
-          points: q.points,
-          explanation: q.explanation,
-          mediaIds: [...(q.mediaIds ?? [])],
-        })),
-      })),
-    })) as IExam["sections"]
-  ).sections;
-
-  const clonedResources: IExamPostSubmissionResources | undefined =
-    original.postSubmissionResources
-      ? {
-          solutionVideoUrl: original.postSubmissionResources.solutionVideoUrl,
-          solutionDocumentUrl: original.postSubmissionResources.solutionDocumentUrl,
-          solutionNotes: original.postSubmissionResources.solutionNotes,
-          vocabularyItems: original.postSubmissionResources.vocabularyItems?.map((v) => ({
-            word: v.word,
-            phonetic: v.phonetic,
-            meaning: v.meaning,
-            contextSentence: v.contextSentence,
-          })),
-        }
-      : undefined;
-
-  const cloned = await ExamModel.create({
-    title: `[Bản sao] ${original.title}`,
-    description: original.description,
-    bannerUrl: toStoredBannerUrl(original.bannerUrl),
-    kind: clonedKind,
-    scoringMode: clonedScoringMode,
-    bandConversion:
-      clonedKind === "mock" && clonedScoringMode === "band"
-        ? normalizeBandConversion(original.bandConversion)
-        : undefined,
-    disableTextSelection: original.disableTextSelection ?? false,
-    listeningAudioMediaId: original.listeningAudioMediaId,
-    isPremium: original.isPremium ?? false,
-    curriculum: original.curriculum,
-    postSubmissionResources: clonedResources,
-    durationMinutes: original.durationMinutes,
-    sections: clonedSections,
-    status: "draft",
-    openAt: original.openAt,
-    closeAt: original.closeAt,
-    createdBy: new mongoose.Types.ObjectId(userId),
-  });
-
-  return { id: cloned._id.toString(), title: cloned.title, status: cloned.status };
-}
-
-
-
-export async function publish(
-  id: string,
-  userId: string,
-  role: string
-): Promise<{ id: string; status: ExamStatus }> {
-  const exam = await findOwnedExam(id, userId, role);
-
-  validateExamReadyForPublish(exam);
-
-  exam.status = "published";
-  await exam.save();
-
-  return { id: exam._id.toString(), status: exam.status };
-}
-
-export async function unpublish(
-  id: string,
-  userId: string,
-  role: string
-): Promise<{ id: string; status: ExamStatus }> {
-  const exam = await findOwnedExam(id, userId, role);
-
-  if (exam.status !== "published") {
-    throw new BadRequestError(
-      "EXAM_NOT_PUBLISHED",
-      "Chỉ có thể hủy xuất bản đề thi đang ở trạng thái published."
-    );
-  }
-
-  const attemptCount = await AttemptModel.countDocuments({ examId: exam._id });
-  if (attemptCount > 0) {
-    throw new BadRequestError(
-      "EXAM_HAS_ATTEMPTS",
-      "Không thể hủy xuất bản đề thi đã có học sinh làm bài."
-    );
-  }
-
-  exam.status = "draft";
-  await exam.save();
-
-  return { id: exam._id.toString(), status: exam.status };
-}
-
-export async function close(
-  id: string,
-  userId: string,
-  role: string
-): Promise<{ id: string; status: ExamStatus }> {
-  const exam = await findOwnedExam(id, userId, role);
-
-  exam.status = "closed";
-  await exam.save();
-
-  return { id: exam._id.toString(), status: exam.status };
-}
-
-export { assertOwnership, countExamPoints };

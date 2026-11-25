@@ -189,14 +189,12 @@ export async function resolveMediaUrlsByIds(
   const urlMap = new Map<string, string>();
   if (uniqueIds.length === 0) return urlMap;
 
-  const query = MediaModel.find({
+  const records = (await MediaModel.find({
     _id: { $in: uniqueIds.map((id) => new mongoose.Types.ObjectId(id)) },
     status: "confirmed",
-  });
-  const records =
-    typeof (query as { select?: unknown }).select === "function"
-      ? await (query as { select: (f: string) => Promise<Array<{ _id: mongoose.Types.ObjectId; key: string }>> }).select("_id key")
-      : await (query as unknown as Promise<Array<{ _id: mongoose.Types.ObjectId; key: string }>>);
+  })
+    .select("_id key")
+    .lean()) as Array<{ _id: mongoose.Types.ObjectId; key: string }>;
 
   await Promise.all(
     records.map(async (item) => {
@@ -369,7 +367,12 @@ export async function confirmUpload(
   let stat: { size?: number; metaData?: Record<string, unknown> };
   try {
     stat = await minioClient.statObject(env.MINIO_BUCKET, media.key);
-  } catch {
+  } catch (error) {
+    logger.warn("media.stat_failed", {
+      mediaId,
+      key: media.key,
+      message: error instanceof Error ? error.message : String(error),
+    });
     throw new BadRequestError(
       "MEDIA_NOT_UPLOADED",
       "File chưa được upload lên MinIO."
@@ -403,7 +406,12 @@ export async function confirmUpload(
   let headerBytes: Buffer;
   try {
     headerBytes = await readPartialObjectHeader(media.key, MAGIC_HEADER_BYTES);
-  } catch {
+  } catch (error) {
+    logger.warn("media.read_header_failed", {
+      mediaId,
+      key: media.key,
+      message: error instanceof Error ? error.message : String(error),
+    });
     return removeInvalidObjectAndThrow(
       media.key,
       "Không thể kiểm tra nội dung file đã tải lên."

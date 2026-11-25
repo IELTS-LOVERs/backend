@@ -2,13 +2,13 @@ import { Router } from "express";
 import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
-import * as dashboardController from "../dashboard/dashboard.controller.js";
+import * as warningController from "../warnings/warning.controller.js";
+import { IssueWarningSchema } from "../warnings/warning.validation.js";
 import * as userController from "./user.controller.js";
 import {
   AdminResetPasswordSchema,
   ApproveUserSchema,
   CreateUserSchema,
-  IssueWarningSchema,
   ListStudentsSchema,
   ListUsersSchema,
   RejectUserSchema,
@@ -21,23 +21,11 @@ const router = Router();
 
 router.get("/me", authenticate, userController.getMe);
 router.patch("/me", authenticate, validate(UpdateProfileSchema), userController.updateMe);
-router.get("/me/warnings", authenticate, userController.getMyWarnings);
+router.get("/me/warnings", authenticate, warningController.getMyWarnings);
 router.patch(
   "/me/warnings/:warningId/acknowledge",
   authenticate,
-  userController.acknowledgeWarning
-);
-router.get(
-  "/dashboard/student",
-  authenticate,
-  requireRoles("student"),
-  dashboardController.getStudentDashboard
-);
-router.get(
-  "/dashboard/teacher",
-  authenticate,
-  requireRoles("teacher", "admin"),
-  dashboardController.getTeacherDashboard
+  warningController.acknowledgeWarning
 );
 router.get(
   "/students",
@@ -99,19 +87,19 @@ router.post(
   authenticate,
   requireRoles("teacher", "admin"),
   validate(IssueWarningSchema),
-  userController.issueWarning
+  warningController.issueWarning
 );
 router.get(
   "/:id/warnings",
   authenticate,
   requireRoles("teacher", "admin"),
-  userController.listStudentWarnings
+  warningController.listStudentWarnings
 );
 router.delete(
   "/:id/warnings/:warningId",
   authenticate,
   requireRoles("teacher", "admin"),
-  userController.deleteWarning
+  warningController.deleteWarning
 );
 router.post(
   "/:id/reset-password",

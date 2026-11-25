@@ -22,6 +22,39 @@ beforeEach(() => {
   clearPresignCache();
 });
 
+function mockCatalogExamQuery(exams: unknown[], total = exams.length) {
+  vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+    select: vi.fn().mockReturnValueOnce({
+      sort: vi.fn().mockReturnValueOnce({
+        skip: vi.fn().mockReturnValueOnce({
+          limit: vi.fn().mockReturnValueOnce({
+            lean: vi.fn().mockResolvedValueOnce(exams),
+          }),
+        }),
+      }),
+    }),
+  } as never);
+  vi.spyOn(ExamModel, "countDocuments").mockResolvedValueOnce(total as never);
+}
+
+function mockCatalogAttemptQuery(attempts: unknown[]) {
+  vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+    select: vi.fn().mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValueOnce(attempts),
+    }),
+  } as never);
+}
+
+function mockHeatmapAttemptQuery(attempts: unknown[]) {
+  vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+    select: vi.fn().mockReturnValueOnce({
+      populate: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce(attempts),
+      }),
+    }),
+  } as never);
+}
+
 describe("Vietnam Timezone and Date Helpers", () => {
   it("converts 2026-10-22T17:30:00Z to 2026-10-23 in Vietnam timezone (UTC+7)", () => {
     const dateUtc = new Date("2026-10-22T17:30:00Z");
@@ -90,9 +123,7 @@ describe("Practice Catalog", () => {
       },
     ];
 
-    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
-      sort: vi.fn().mockResolvedValue(mockExams),
-    } as never);
+    mockCatalogExamQuery(mockExams);
 
     const mockAttempts = [
       {
@@ -111,9 +142,7 @@ describe("Practice Catalog", () => {
       },
     ];
 
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue(mockAttempts),
-    } as never);
+    mockCatalogAttemptQuery(mockAttempts);
 
     vi.spyOn(CollectionModel, "find").mockReturnValueOnce({
       select: vi.fn().mockResolvedValue([]),
@@ -135,24 +164,20 @@ describe("Practice Catalog", () => {
     const childId = new mongoose.Types.ObjectId();
     const examId = new mongoose.Types.ObjectId();
 
-    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
-      sort: vi.fn().mockResolvedValue([
-        {
-          _id: examId,
-          title: "IELTS Plus Vol 2 - T1",
-          durationMinutes: 20,
-          kind: "practice",
-          isPremium: false,
-          curriculum: { collectionName: "Vol 2 Sub" },
-          postSubmissionResources: { solutionVideoUrl: "https://youtu.be/abc" },
-          sections: [{ skill: "reading", part: 1, questionGroups: [] }],
-        },
-      ]),
-    } as never);
+    mockCatalogExamQuery([
+      {
+        _id: examId,
+        title: "IELTS Plus Vol 2 - T1",
+        durationMinutes: 20,
+        kind: "practice",
+        isPremium: false,
+        curriculum: { collectionName: "Vol 2 Sub" },
+        postSubmissionResources: { solutionVideoUrl: "https://youtu.be/abc" },
+        sections: [{ skill: "reading", part: 1, questionGroups: [] }],
+      },
+    ]);
 
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([]),
-    } as never);
+    mockCatalogAttemptQuery([]);
 
     vi.spyOn(CollectionModel, "find").mockReturnValueOnce({
       select: vi.fn().mockResolvedValue([
@@ -170,40 +195,36 @@ describe("Practice Catalog", () => {
   it("returns a writing practice with completed progress and no raw score", async () => {
     const writingExamId = new mongoose.Types.ObjectId();
 
-    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
-      sort: vi.fn().mockResolvedValue([
-        {
-          _id: writingExamId,
-          title: "Writing Task 2 - Environment",
-          durationMinutes: 40,
-          kind: "practice",
-          sections: [
-            {
-              skill: "writing",
-              part: 2,
-              title: "Writing Task 2",
-              questionGroups: [
-                { groupType: "writing_task_2", questions: [{ points: 1 }] },
-              ],
-            },
-          ],
-        },
-      ]),
-    } as never);
+    mockCatalogExamQuery([
+      {
+        _id: writingExamId,
+        title: "Writing Task 2 - Environment",
+        durationMinutes: 40,
+        kind: "practice",
+        sections: [
+          {
+            skill: "writing",
+            part: 2,
+            title: "Writing Task 2",
+            questionGroups: [
+              { groupType: "writing_task_2", questions: [{ points: 1 }] },
+            ],
+          },
+        ],
+      },
+    ]);
 
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([
-        {
-          _id: new mongoose.Types.ObjectId(),
-          examId: writingExamId,
-          status: "submitted",
-          submittedAt: new Date("2026-10-20T10:00:00Z"),
-          scores: {},
-          questionCount: 0,
-          totalPoints: 0,
-        },
-      ]),
-    } as never);
+    mockCatalogAttemptQuery([
+      {
+        _id: new mongoose.Types.ObjectId(),
+        examId: writingExamId,
+        status: "submitted",
+        submittedAt: new Date("2026-10-20T10:00:00Z"),
+        scores: {},
+        questionCount: 0,
+        totalPoints: 0,
+      },
+    ]);
 
     const result = await getPracticeCatalog(studentId, { skill: "writing" });
 
@@ -339,14 +360,39 @@ describe("Practice Heatmap", () => {
     ).rejects.toThrow(ForbiddenError);
   });
 
+  it("trims whitespace in query.studentId before validating or checking staff access", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toHexString();
+    const canViewSpy = vi.spyOn(ClassModel, "exists");
+
+    await expect(
+      getPracticeHeatmap(
+        { id: teacherId, role: "teacher" },
+        { studentId: "   " }
+      )
+    ).rejects.toThrow(BadRequestError);
+    expect(canViewSpy).not.toHaveBeenCalled();
+
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null as never);
+    mockHeatmapAttemptQuery([]);
+
+    const result = await getPracticeHeatmap(
+      { id: teacherId, role: "teacher" },
+      { studentId: `  ${studentId}  `, from: "2026-10-20", to: "2026-10-20" }
+    );
+
+    expect(result.days).toHaveLength(1);
+    expect(result.days[0].status).toBe("none");
+  });
+
   it("allows a teacher to view a student they assigned directly", async () => {
     vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null as never);
     vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce({
       _id: new mongoose.Types.ObjectId(),
     } as never);
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      populate: vi.fn().mockResolvedValue([]),
-    } as never);
+    mockHeatmapAttemptQuery([]);
 
     const result = await getPracticeHeatmap(
       { id: new mongoose.Types.ObjectId().toHexString(), role: "teacher" },
@@ -397,9 +443,7 @@ describe("Practice Heatmap", () => {
       },
     ];
 
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      populate: vi.fn().mockResolvedValue(attempts),
-    } as never);
+    mockHeatmapAttemptQuery(attempts);
 
     const result = await getPracticeHeatmap(
       { id: studentId, role: "student" },
@@ -423,28 +467,26 @@ describe("Practice Heatmap", () => {
   });
 
   it("counts writing practice attempts separately from listening/reading", async () => {
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      populate: vi.fn().mockResolvedValue([
-        {
-          _id: new mongoose.Types.ObjectId(),
-          studentId: new mongoose.Types.ObjectId(studentId),
-          examKind: "practice",
-          skills: ["writing"],
-          status: "submitted",
-          submittedAt: new Date("2026-10-22T03:00:00Z"), // 10:00 VN
-          examId: { kind: "practice", sections: [{ skill: "writing" }] },
-        },
-        {
-          _id: new mongoose.Types.ObjectId(),
-          studentId: new mongoose.Types.ObjectId(studentId),
-          examKind: "practice",
-          skills: ["reading", "writing"],
-          status: "submitted",
-          submittedAt: new Date("2026-10-22T04:00:00Z"),
-          examId: { kind: "practice", sections: [{ skill: "reading" }, { skill: "writing" }] },
-        },
-      ]),
-    } as never);
+    mockHeatmapAttemptQuery([
+      {
+        _id: new mongoose.Types.ObjectId(),
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examKind: "practice",
+        skills: ["writing"],
+        status: "submitted",
+        submittedAt: new Date("2026-10-22T03:00:00Z"), // 10:00 VN
+        examId: { kind: "practice", sections: [{ skill: "writing" }] },
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examKind: "practice",
+        skills: ["reading", "writing"],
+        status: "submitted",
+        submittedAt: new Date("2026-10-22T04:00:00Z"),
+        examId: { kind: "practice", sections: [{ skill: "reading" }, { skill: "writing" }] },
+      },
+    ]);
 
     const result = await getPracticeHeatmap(
       { id: studentId, role: "student" },

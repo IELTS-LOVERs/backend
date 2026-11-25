@@ -106,31 +106,6 @@ export function resolveBandScore(
   return matched?.band ?? 0;
 }
 
-/** Create custom thresholds from a 0–40 raw-to-band map (used by backfill/tests). */
-export function thresholdsFromRawMap(
-  map: Record<number, number>
-): IBandThreshold[] {
-  const entries = Object.entries(map)
-    .map(([raw, band]) => ({ minRaw: Number(raw), band }))
-    .sort((a, b) => a.minRaw - b.minRaw);
-
-  const thresholds: IBandThreshold[] = [];
-  let previousBand: number | undefined;
-
-  for (const entry of entries) {
-    if (previousBand === undefined || entry.band !== previousBand) {
-      thresholds.push(entry);
-      previousBand = entry.band;
-    }
-  }
-
-  if (thresholds[0]?.minRaw !== 0) {
-    thresholds.unshift({ minRaw: 0, band: thresholds[0]?.band ?? 2 });
-  }
-
-  return thresholds;
-}
-
 /** Built-in IELTS table as compact custom thresholds (for the editor preview). */
 export function defaultThresholdsForSkill(
   skill: "listening" | "reading",

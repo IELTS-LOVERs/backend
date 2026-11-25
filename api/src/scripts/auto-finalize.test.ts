@@ -116,9 +116,16 @@ describe("runAutoFinalize", () => {
     vi.spyOn(AttemptModel, "updateMany").mockResolvedValueOnce({
       modifiedCount: 0,
     } as never);
+    async function* attemptCursor() {
+      yield attempt1;
+      yield attempt2;
+    }
+
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValue({
-        lean: vi.fn().mockResolvedValue([attempt1, attempt2]),
+        lean: vi.fn().mockReturnValue({
+          cursor: () => attemptCursor(),
+        }),
       }),
     } as never);
 

@@ -14,24 +14,6 @@ export interface AutoFinalizeResult {
   failed: number;
 }
 
-async function iterateAttempts(
-  query: unknown,
-  onAttempt: (attempt: IAttempt) => Promise<void>
-): Promise<void> {
-  const cursorOwner = query as { cursor?: () => AsyncIterable<IAttempt> };
-  if (typeof cursorOwner.cursor === "function") {
-    for await (const attempt of cursorOwner.cursor()) {
-      await onAttempt(attempt);
-    }
-    return;
-  }
-
-  const attempts = (await (query as Promise<IAttempt[]>)) ?? [];
-  for (const attempt of attempts) {
-    await onAttempt(attempt);
-  }
-}
-
 export async function runAutoFinalize(options: {
   now?: number;
   staleLockMs?: number;
@@ -51,26 +33,20 @@ export async function runAutoFinalize(options: {
   const staleLocksReleased = staleResult.modifiedCount ?? 0;
 
   const cutoff = new Date(now - EXAM_GRACE_PERIOD_SECONDS * 1000);
-  let query: unknown = AttemptModel.find({
+  const cursor = AttemptModel.find({
     status: "in_progress",
     expiresAt: { $lt: cutoff },
     isSubmitting: { $ne: true },
-  });
-
-  if (typeof (query as { select?: unknown }).select === "function") {
-    query = (query as { select: (p: string) => unknown }).select(
-      "_id examId studentId expiresAt scoringMode bandConversionSnapshot scores"
-    );
-  }
-  if (typeof (query as { lean?: unknown }).lean === "function") {
-    query = (query as { lean: () => unknown }).lean();
-  }
+  })
+    .select("_id examId studentId expiresAt scoringMode bandConversionSnapshot scores")
+    .lean()
+    .cursor() as AsyncIterable<IAttempt>;
 
   let candidatesFound = 0;
   let finalized = 0;
   let failed = 0;
 
-  await iterateAttempts(query, async (attempt) => {
+  for await (const attempt of cursor) {
     candidatesFound += 1;
     try {
       await finalizeAttempt(
@@ -87,7 +63,7 @@ export async function runAutoFinalize(options: {
         error
       );
     }
-  });
+  }
 
   console.log(
     `[auto-finalize] Đã giải phóng ${staleLocksReleased} lock treo, chốt ${finalized}/${candidatesFound} bài làm hết giờ.`

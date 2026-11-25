@@ -78,9 +78,10 @@ function warnAboutPublicMediaConfig(): void {
         publicMediaUrl: env.PUBLIC_MEDIA_URL,
       });
     }
-  } catch {
+  } catch (error) {
     logger.warn("media.public_media_url_invalid", {
       publicMediaUrl: env.PUBLIC_MEDIA_URL,
+      message: error instanceof Error ? error.message : String(error),
     });
   }
 }
@@ -107,7 +108,13 @@ export const minioPresignClient = presignUsesInternalEndpoint
     });
 
 export async function ensureBucket(bucketName: string): Promise<void> {
-  const exists = await minioClient.bucketExists(bucketName).catch(() => false);
+  const exists = await minioClient.bucketExists(bucketName).catch((error: unknown) => {
+    logger.warn("media.bucket_exists_check_failed", {
+      bucket: bucketName,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  });
 
   if (!exists) {
     await minioClient.makeBucket(bucketName);
@@ -186,10 +193,17 @@ export function mediaKeyFromUrl(url: string | null | undefined): string | null {
     return trimmed;
   }
 
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
-  } catch {
+  } catch (error) {
+    logger.warn("media.url_parse_failed", {
+      message: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 
@@ -312,7 +326,12 @@ export async function presignGetObject(
     );
     setPresignCacheEntry(cacheKey, url, expiresInSeconds, Date.now());
     return url;
-  } catch {
+  } catch (error) {
+    logger.warn("media.presign_get_failed", {
+      bucket: env.MINIO_BUCKET,
+      key,
+      message: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }

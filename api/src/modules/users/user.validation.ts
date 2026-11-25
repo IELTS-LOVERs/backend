@@ -105,20 +105,7 @@ export const UpdateUserTierSchema = z.object({
   }),
 });
 
-export const IssueWarningSchema = z.object({
-  params: z.object({
-    id: z.string().min(1, "Thiếu ID học sinh"),
-  }),
-  body: z.object({
-    reason: z
-      .string()
-      .trim()
-      .min(3, "Nội dung cảnh cáo tối thiểu 3 ký tự")
-      .max(500, "Nội dung cảnh cáo tối đa 500 ký tự"),
-    classId: z.string().optional(),
-    assignmentId: z.string().optional(),
-  }),
-});
+export { IssueWarningSchema, type IssueWarningBody } from "../warnings/warning.validation.js";
 
 export type AdminResetPasswordBody = z.infer<typeof AdminResetPasswordSchema>["body"];
 export type UpdateProfileBody = z.infer<typeof UpdateProfileSchema>["body"];
@@ -129,4 +116,3 @@ export type UpdateUserStatusBody = z.infer<typeof UpdateUserStatusSchema>["body"
 export type ApproveUserBody = z.infer<typeof ApproveUserSchema>["body"];
 export type RejectUserBody = z.infer<typeof RejectUserSchema>["body"];
 export type UpdateUserTierBody = z.infer<typeof UpdateUserTierSchema>["body"];
-export type IssueWarningBody = z.infer<typeof IssueWarningSchema>["body"];

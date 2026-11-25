@@ -6,18 +6,12 @@ import {
   normalizeBandConversion,
   validateBandConversion,
 } from "../../common/utils/band-conversion.js";
-import {
-  getGroupConfigImageId,
-  getPresignedMediaMeta,
-  toCandidateMediaItem,
-} from "../attempts/attempt-candidate.builder.js";
+import { resolveGroupImageMedia, toCandidateMediaItem } from "../attempts/attempt-candidate.builder.js";
 import type { CandidateMediaItem } from "../attempts/attempt.types.js";
-import { mediaKeyFromUrl, publicObjectUrl } from "../../config/minio.js";
 import type { SkillType, QuestionGroupType } from "../questions/question.model.js";
 import { normalizeExamSectionNumbering } from "./exam-numbering.js";
 import type {
   ExamKind,
-  ExamScoringMode,
   IBandConversion,
   IExamCurriculum,
   IExamPostSubmissionResources,
@@ -38,28 +32,7 @@ import type {
   SerializedQuestionItem,
 } from "./exam.types.js";
 
-/**
- * Normalise a stored banner URL to the permanent public object URL.
- *
- * Older banners were saved with the media-library value, which was a presigned
- * URL with a 15-minute TTL — after that the practice cards got 403 (broken
- * image). Rewriting the key here fixes existing rows at read time without a
- * migration, while external URLs (Unsplash, …) pass through untouched.
- */
-export function normalizeBannerUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  const trimmed = url.trim();
-  if (!trimmed) return null;
-
-  const key = mediaKeyFromUrl(trimmed);
-  return key ? publicObjectUrl(key)! : trimmed;
-}
-
-/** Value to persist when a banner is set: never store a signed URL. */
-export function toStoredBannerUrl(url: string | null | undefined): string | undefined {
-  if (!url) return undefined;
-  return normalizeBannerUrl(url) ?? undefined;
-}
+export { normalizeBannerUrl, toStoredBannerUrl } from "../../config/minio.js";
 
 export const SKILL_ORDER: SkillType[] = ["listening", "reading", "writing"];
 
@@ -281,22 +254,7 @@ export function serializeQuestionGroup(
   group: IQuestionGroup,
   mediaUrlMap?: Map<string, string>
 ): SerializedQuestionGroup {
-  const imageId = getGroupConfigImageId(group);
-  const imageUrl = imageId ? mediaUrlMap?.get(imageId) : undefined;
-  const imageMeta = imageId
-    ? getPresignedMediaMeta(mediaUrlMap, imageId)
-    : undefined;
-  const media: CandidateMediaItem[] =
-    imageId && imageUrl
-      ? [
-          {
-            id: imageId,
-            url: imageUrl,
-            type: imageMeta?.type ?? "image",
-            originalName: imageMeta?.originalName ?? "",
-          },
-        ]
-      : [];
+  const media = resolveGroupImageMedia(group, mediaUrlMap);
 
   return {
     id: group._id?.toString() ?? "",
@@ -353,13 +311,4 @@ export function sameBandConversion(
   b?: IBandConversion | null
 ): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-}
-
-export function resolveExamBandConversion(
-  kind: ExamKind,
-  scoringMode: ExamScoringMode,
-  config?: IBandConversion | null
-): IBandConversion | undefined {
-  if (kind === "practice" || scoringMode === "raw") return undefined;
-  return normalizeBandConversion(config);
 }

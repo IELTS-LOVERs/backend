@@ -1,6 +1,5 @@
 import mongoose, { type Types } from "mongoose";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
-import { csvEscape } from "../../common/utils/csv.js";
 import { AttemptModel, type IAttempt, type IAttemptScores } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import {
@@ -9,24 +8,33 @@ import {
   type IExamCurriculum,
   type IExam,
 } from "../exams/exam.model.js";
-import { collectExamSkills, examKindFilter } from "../exams/exam.mapper.js";
-import type { SkillType } from "../questions/question.model.js";
+import { examKindFilter } from "../exams/exam.mapper.js";
 import { UserModel } from "../users/user.model.js";
 import {
   AssignmentModel,
   type AssignmentStatus,
-  type IAssignment,
 } from "./assignment.model.js";
+import {
+  aggregateAttemptProgressByAssignment,
+  formatAssignmentCsv,
+  formatAssignmentProgressResult,
+  formatTeacherAssignmentSummary,
+  SUBMISSION_STATUS_PRIORITY,
+  type AssignmentProgressResult,
+  type PopulatedAssignment,
+  type SubmissionStatus,
+  type TeacherAssignmentSummary,
+} from "./assignment-report.js";
 import type { CreateAssignmentBody, UpdateAssignmentBody } from "./assignment.validation.js";
 
-export type SubmissionStatus = "not_started" | "in_progress" | "submitted" | "expired";
-
-const SUBMISSION_STATUS_PRIORITY: Record<SubmissionStatus, number> = {
-  not_started: 0,
-  expired: 1,
-  in_progress: 2,
-  submitted: 3,
-};
+export {
+  SUBMISSION_STATUS_PRIORITY,
+  type AssignmentProgressResult,
+  type AssignmentProgressStudent,
+  type SubmissionStatus,
+  type TeacherAssignmentOverview,
+  type TeacherAssignmentSummary,
+} from "./assignment-report.js";
 
 export interface AssignmentSummary {
   id: string;
@@ -421,21 +429,13 @@ export async function getMyAssignments(
         $or: [{ classId: { $in: classIds } }, { studentId }],
       };
 
-  let assignQuery = AssignmentModel.find(assignmentQuery);
-  if (typeof (assignQuery as { select?: unknown }).select === "function") {
-    assignQuery = (assignQuery as { select: (p: string) => typeof assignQuery }).select(
-      "_id examId teacherId classId deadline"
-    );
-  }
-  let chainedAssign = assignQuery
+  const assignments = await AssignmentModel.find(assignmentQuery)
+    .select("_id examId teacherId classId deadline")
     .populate("examId", "title durationMinutes kind type curriculum")
     .populate("teacherId", "fullName")
     .populate("classId", "name")
-    .sort({ assignedAt: -1 });
-  if (typeof (chainedAssign as { lean?: unknown }).lean === "function") {
-    chainedAssign = (chainedAssign as { lean: () => typeof chainedAssign }).lean();
-  }
-  const assignments = await chainedAssign;
+    .sort({ assignedAt: -1 })
+    .lean();
 
 
   const entries: Array<{
@@ -488,32 +488,18 @@ export async function getMyAssignments(
   const assignmentIds = entries.map((entry) => new mongoose.Types.ObjectId(entry.id));
   const examIds = entries.map((entry) => new mongoose.Types.ObjectId(entry.examId));
 
-  const attemptsQuery =
+  const attempts: IAttempt[] =
     entries.length > 0
-      ? AttemptModel.find({
+      ? ((await AttemptModel.find({
           studentId,
           $or: [
             { assignmentId: { $in: assignmentIds } },
             { examId: { $in: examIds }, assignmentId: null },
           ],
         })
+          .select("assignmentId examId status scores submittedAt updatedAt")
+          .lean()) as unknown as IAttempt[])
       : [];
-
-  let rawAttempts: unknown;
-  if (Array.isArray(attemptsQuery)) {
-    rawAttempts = attemptsQuery;
-  } else if (typeof (attemptsQuery as { select?: unknown }).select === "function") {
-    let sel = (attemptsQuery as { select: (p: string) => unknown }).select(
-      "assignmentId examId status scores submittedAt updatedAt"
-    );
-    if (typeof (sel as { lean?: unknown }).lean === "function") {
-      sel = (sel as { lean: () => unknown }).lean();
-    }
-    rawAttempts = await sel;
-  } else {
-    rawAttempts = await attemptsQuery;
-  }
-  const attempts = (Array.isArray(rawAttempts) ? rawAttempts : []) as unknown as IAttempt[];
 
   const result: MyAssignment[] = entries.map((entry) => {
     const directAttempts = attempts.filter(
@@ -570,92 +556,6 @@ export async function getMyAssignments(
   return result;
 }
 
-export interface TeacherAssignmentOverview {
-  totalStudents: number;
-  submittedCount: number;
-  inProgressCount: number;
-  notStartedCount: number;
-  averageBand: number | null;
-}
-
-export interface AssignmentProgressStudent {
-  student: {
-    id: string;
-    fullName: string;
-    email: string;
-  };
-  attemptId: string | null;
-  status: "not_started" | "in_progress" | "submitted" | "expired";
-  scores?: IAttemptScores;
-  submittedAt?: Date;
-  suspicious?: boolean;
-}
-
-export interface AssignmentProgressResult {
-  assignment: {
-    id: string;
-    examId: string;
-    examTitle: string;
-    examSkills: SkillType[];
-    deadline: Date | null;
-    maxAttempts: number;
-    status: AssignmentStatus;
-    class: {
-      id: string;
-      name: string;
-      code: string;
-    } | null;
-  };
-  overview: TeacherAssignmentOverview;
-  students: AssignmentProgressStudent[];
-}
-
-export interface TeacherAssignmentSummary {
-  id: string;
-  examId: string;
-  examTitle: string;
-  kind: ExamKind;
-  type: ExamKind;
-  curriculum?: IExamCurriculum;
-  classId: string | null;
-  className: string | null;
-  targetLabel: string;
-  studentId: string | null;
-  assignedAt?: Date;
-  deadline: Date | null;
-  status: AssignmentStatus;
-  maxAttempts: number;
-  shuffleQuestions: boolean;
-  showScoreAfterSubmit: boolean;
-  stats: { assigned: number; submitted: number; inProgress: number };
-}
-
-interface PopulatedExamRef {
-  _id: Types.ObjectId;
-  title?: string;
-  kind?: ExamKind;
-  type?: string;
-  curriculum?: IExamCurriculum;
-}
-
-interface PopulatedClassRef {
-  _id: Types.ObjectId;
-  name?: string;
-  students?: Types.ObjectId[];
-}
-
-interface PopulatedStudentRef {
-  _id?: Types.ObjectId;
-  fullName?: string;
-  email?: string;
-}
-
-type PopulatedAssignment = Omit<IAssignment, "examId" | "classId" | "studentId"> & {
-  examId?: PopulatedExamRef | null;
-  classId?: PopulatedClassRef | null;
-  studentId?: PopulatedStudentRef | Types.ObjectId | string | null;
-};
-
 /**
  * Assignments list for the teacher/admin dashboard.
  *
@@ -699,17 +599,12 @@ export async function getAssignmentsForTeacher(
   if (requestedKind) {
     const kindQuery = examKindFilter(requestedKind);
     if (examId) {
-      let examFind = ExamModel.find({
+      const matchingExams = (await ExamModel.find({
         _id: examId,
         kind: kindQuery,
-      } as mongoose.QueryFilter<IExam>);
-      if (typeof (examFind as { select?: unknown }).select === "function") {
-        examFind = (examFind as { select: (p: string) => typeof examFind }).select("_id");
-      }
-      if (typeof (examFind as { lean?: unknown }).lean === "function") {
-        examFind = (examFind as { lean: () => typeof examFind }).lean();
-      }
-      const matchingExams = (await examFind) as unknown as Array<{ _id: Types.ObjectId }>;
+      } as mongoose.QueryFilter<IExam>)
+        .select("_id")
+        .lean()) as Array<{ _id: Types.ObjectId }>;
       if (matchingExams.length === 0) {
         return {
           assignments: [],
@@ -725,17 +620,12 @@ export async function getAssignmentsForTeacher(
           meta: { page, limit, total: 0, totalPages: 1 },
         };
       }
-      let examFind = ExamModel.find({
+      const matchingExams = (await ExamModel.find({
         _id: { $in: candidateExamIds },
         kind: kindQuery,
-      } as mongoose.QueryFilter<IExam>);
-      if (typeof (examFind as { select?: unknown }).select === "function") {
-        examFind = (examFind as { select: (p: string) => typeof examFind }).select("_id");
-      }
-      if (typeof (examFind as { lean?: unknown }).lean === "function") {
-        examFind = (examFind as { lean: () => typeof examFind }).lean();
-      }
-      const matchingExams = (await examFind) as unknown as Array<{ _id: Types.ObjectId }>;
+      } as mongoose.QueryFilter<IExam>)
+        .select("_id")
+        .lean()) as Array<{ _id: Types.ObjectId }>;
       const matchingIds = matchingExams.map((e) => e._id);
       if (matchingIds.length === 0) {
         return {
@@ -773,75 +663,10 @@ export async function getAssignmentsForTeacher(
     : [];
 
   // Aggregate per assignment, counting each student at most once.
-  const progress = new Map<
-    string,
-    { submitted: Set<string>; inProgress: Set<string> }
-  >();
-  for (const attempt of attempts) {
-    if (!attempt.assignmentId || !attempt.studentId) continue;
-
-    const key = attempt.assignmentId.toString();
-    const entry = progress.get(key) ?? {
-      submitted: new Set<string>(),
-      inProgress: new Set<string>(),
-    };
-    const studentKey = attempt.studentId.toString();
-    if (attempt.status === "submitted" || attempt.status === "expired") {
-      entry.submitted.add(studentKey);
-    } else if (attempt.status === "in_progress") {
-      entry.inProgress.add(studentKey);
-    }
-    progress.set(key, entry);
-  }
-
-  const mappedAssignments = assignments.map((doc): TeacherAssignmentSummary => {
-    const exam = doc.examId ?? null;
-    const cls = doc.classId ?? null;
-    const studentObj = doc.studentId ?? null;
-    const studentRef =
-      studentObj && typeof studentObj === "object" && "fullName" in studentObj
-        ? (studentObj as PopulatedStudentRef)
-        : null;
-    const studentIdStr = studentRef?._id
-      ? studentRef._id.toString()
-      : studentObj
-        ? String(studentObj)
-        : null;
-    const studentLabel = studentRef
-      ? studentRef.fullName?.trim() || studentRef.email || "—"
-      : "—";
-
-    const itemKind: ExamKind =
-      exam?.kind ?? (exam?.type === "practice" ? "practice" : "mock");
-    const entry = progress.get(doc._id.toString());
-    const assigned = cls?.students?.length ?? (studentIdStr ? 1 : 0);
-
-    return {
-      id: doc._id.toString(),
-      examId: exam?._id?.toString() ?? "",
-      examTitle: exam?.title ?? "",
-      kind: itemKind,
-      type: itemKind,
-      curriculum: exam?.curriculum,
-      classId: cls?._id?.toString() ?? null,
-      className: cls?.name ?? null,
-      targetLabel: cls?.name ?? studentLabel,
-      studentId: studentIdStr,
-      assignedAt: doc.assignedAt,
-      deadline: doc.deadline ?? null,
-      status: doc.status,
-      maxAttempts: doc.maxAttempts,
-      shuffleQuestions: doc.shuffleQuestions,
-      showScoreAfterSubmit: doc.showScoreAfterSubmit,
-      stats: {
-        assigned,
-        submitted: entry?.submitted.size ?? 0,
-        inProgress: entry
-          ? [...entry.inProgress].filter((id) => !entry.submitted.has(id)).length
-          : 0,
-      },
-    };
-  });
+  const progress = aggregateAttemptProgressByAssignment(attempts);
+  const mappedAssignments = assignments.map((doc) =>
+    formatTeacherAssignmentSummary(doc, progress.get(doc._id.toString()))
+  );
 
   return {
     assignments: mappedAssignments,
@@ -903,171 +728,17 @@ export async function getAssignmentProgress(
   }
 
   const studentIds = studentList.map((s) => s.id);
-  const targetExamId =
-    (assignment.examId as { _id?: Types.ObjectId } | null)?._id ?? assignment.examId;
-
-  const attemptsQuery =
+  const attempts: IAttempt[] =
     studentIds.length > 0
-      ? AttemptModel.find({
+      ? ((await AttemptModel.find({
           assignmentId: assignment._id,
           studentId: { $in: studentIds },
         })
+          .select("_id studentId assignmentId status scores submittedAt updatedAt createdAt suspicious")
+          .lean()) as unknown as IAttempt[])
       : [];
 
-  let attempts: IAttempt[];
-  if (Array.isArray(attemptsQuery)) {
-    attempts = attemptsQuery;
-  } else if (typeof (attemptsQuery as { select?: unknown }).select === "function") {
-    let sel = (attemptsQuery as { select: (p: string) => unknown }).select(
-      "_id studentId assignmentId status scores submittedAt updatedAt createdAt suspicious"
-    );
-    if (typeof (sel as { lean?: unknown }).lean === "function") {
-      sel = (sel as { lean: () => unknown }).lean();
-    }
-    attempts = (await sel) as unknown as IAttempt[];
-  } else {
-    attempts = (await attemptsQuery) as unknown as IAttempt[];
-  }
-
-  const STATUS_PRIORITY: Record<string, number> = {
-    not_started: 0,
-    expired: 1,
-    in_progress: 2,
-    submitted: 3,
-  };
-
-  const students: AssignmentProgressStudent[] = studentList.map((student) => {
-    const studentAttempts = attempts.filter(
-      (a) => a.studentId.toString() === student.id
-    );
-
-    if (studentAttempts.length === 0) {
-      const deadlinePassed = Boolean(
-        assignment.deadline && assignment.deadline.getTime() < Date.now()
-      );
-      return {
-        student,
-        attemptId: null,
-        status: deadlinePassed ? "expired" : "not_started",
-      };
-    }
-
-    studentAttempts.sort((a, b) => {
-      const isCurrentAssignA =
-        a.assignmentId?.toString() === assignment._id.toString() ? 1 : 0;
-      const isCurrentAssignB =
-        b.assignmentId?.toString() === assignment._id.toString() ? 1 : 0;
-      if (isCurrentAssignA !== isCurrentAssignB) {
-        return isCurrentAssignB - isCurrentAssignA;
-      }
-
-      const prioA = STATUS_PRIORITY[a.status] ?? 0;
-      const prioB = STATUS_PRIORITY[b.status] ?? 0;
-      if (prioA !== prioB) {
-        return prioB - prioA;
-      }
-
-      const timeRefA = a.submittedAt ?? a.updatedAt ?? a.createdAt;
-      const timeRefB = b.submittedAt ?? b.updatedAt ?? b.createdAt;
-      const timeA = timeRefA ? new Date(timeRefA).getTime() : 0;
-      const timeB = timeRefB ? new Date(timeRefB).getTime() : 0;
-      return timeB - timeA;
-    });
-
-    const bestAttempt = studentAttempts[0];
-    const item: AssignmentProgressStudent = {
-      student,
-      attemptId: bestAttempt._id ? bestAttempt._id.toString() : null,
-      status: bestAttempt.status,
-    };
-
-    if (bestAttempt.scores) {
-      item.scores = bestAttempt.scores;
-    }
-    if (bestAttempt.submittedAt) {
-      item.submittedAt = bestAttempt.submittedAt;
-    }
-    if (typeof bestAttempt.suspicious === "boolean") {
-      item.suspicious = bestAttempt.suspicious;
-    }
-
-    return item;
-  });
-
-  const totalStudents = studentList.length;
-  let submittedCount = 0;
-  let inProgressCount = 0;
-  let notStartedCount = 0;
-
-  for (const item of students) {
-    if (
-      item.status === "submitted" ||
-      (item.status === "expired" && item.attemptId !== null)
-    ) {
-      submittedCount += 1;
-    } else if (item.status === "in_progress") {
-      inProgressCount += 1;
-    } else if (item.status === "not_started") {
-      notStartedCount += 1;
-    }
-  }
-
-  const submittedBands = students
-    .filter(
-      (item) =>
-        (item.status === "submitted" || item.status === "expired") &&
-        typeof item.scores?.overallBand === "number" &&
-        !Number.isNaN(item.scores.overallBand)
-    )
-    .map((item) => item.scores!.overallBand!);
-
-  const averageBand =
-    submittedBands.length > 0
-      ? Math.round(
-          (submittedBands.reduce((acc, val) => acc + val, 0) / submittedBands.length) * 10
-        ) / 10
-      : null;
-
-  const overview: TeacherAssignmentOverview = {
-    totalStudents,
-    submittedCount,
-    inProgressCount,
-    notStartedCount,
-    averageBand,
-  };
-
-  const examObj = assignment.examId as {
-    _id?: Types.ObjectId;
-    title?: string;
-    sections?: Array<{ skill?: string | null }>;
-  } | null;
-  const classObj = assignment.classId as {
-    _id?: Types.ObjectId;
-    name?: string;
-    code?: string;
-  } | null;
-
-  return {
-    assignment: {
-      id: assignment._id.toString(),
-      examId: targetExamId ? targetExamId.toString() : "",
-      examTitle: examObj?.title ?? "",
-      examSkills: collectExamSkills(examObj?.sections),
-      deadline: assignment.deadline ?? null,
-      maxAttempts: assignment.maxAttempts ?? 1,
-      status: assignment.status ?? "active",
-      class:
-        classObj && classObj.name
-          ? {
-              id: (classObj._id ?? classObj).toString(),
-              name: classObj.name,
-              code: classObj.code ?? "",
-            }
-          : null,
-    },
-    overview,
-    students,
-  };
+  return formatAssignmentProgressResult(assignment, studentList, attempts);
 }
 
 export async function exportAssignmentCsv(
@@ -1076,38 +747,5 @@ export async function exportAssignmentCsv(
   role: string
 ): Promise<string> {
   const progress = await getAssignmentProgress(assignmentId, userId, role);
-
-  const header = [
-    "Student",
-    "Email",
-    "Status",
-    "Listening",
-    "Reading",
-    "Writing",
-    "Overall",
-    "SubmittedAt",
-    "Suspicious",
-  ];
-
-  const lines = [header.join(",")];
-
-  for (const item of progress.students) {
-    const scores = item.scores;
-
-    lines.push(
-      [
-        csvEscape(item.student.fullName),
-        csvEscape(item.student.email),
-        csvEscape(item.status),
-        csvEscape(scores?.listeningBand ?? ""),
-        csvEscape(scores?.readingBand ?? ""),
-        csvEscape(scores?.writingBand ?? ""),
-        csvEscape(scores?.overallBand ?? ""),
-        csvEscape(item.submittedAt ? item.submittedAt.toISOString() : ""),
-        csvEscape(item.suspicious === true ? "yes" : "no"),
-      ].join(",")
-    );
-  }
-
-  return lines.join("\n");
+  return formatAssignmentCsv(progress);
 }

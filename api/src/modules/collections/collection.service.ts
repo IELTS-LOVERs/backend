@@ -1,11 +1,10 @@
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { assertOwnership } from "../../common/utils/ownership.util.js";
+import { resolveBannerUrl } from "../../common/utils/banner-url.util.js";
 import mongoose, { type Types } from "mongoose";
 import { BadRequestError, ConflictError, NotFoundError } from "../../common/errors/AppError.js";
-import { env } from "../../config/env.js";
-import { mediaKeyFromUrl, normalizeBannerUrl, toStoredBannerUrl } from "../../config/minio.js";
+import { toStoredBannerUrl } from "../../config/minio.js";
 import { ExamModel } from "../exams/exam.model.js";
-import { resolveMediaKeyUrl } from "../media/media.service.js";
 import {
   CollectionModel,
   type ICollection,
@@ -132,17 +131,6 @@ function buildCollectionStatsMap(
   return statsMap;
 }
 
-async function resolveBannerUrl(url: string | null | undefined): Promise<string | undefined> {
-  if (!url) return undefined;
-  if (env.MINIO_BUCKET_POLICY === "private") {
-    const key = mediaKeyFromUrl(url);
-    if (key) {
-      return await resolveMediaKeyUrl(key);
-    }
-  }
-  return normalizeBannerUrl(url) ?? undefined;
-}
-
 async function assertOwnedExams(
   examIds: string[],
   userId: string,
@@ -201,22 +189,10 @@ export async function listCollections(
   const limit = query.limit ?? 50;
   const skip = (page - 1) * limit;
 
-  let findQuery = CollectionModel.find(filter);
-  if (typeof (findQuery as { select?: unknown }).select === "function") {
-    findQuery = (findQuery as { select: (p: string) => typeof findQuery }).select(
-      "_id name parentId description bannerUrl orderIndex isPremium createdAt updatedAt"
-    );
-  }
-  if (typeof (findQuery as { collation?: unknown }).collation === "function") {
-    findQuery = (
-      findQuery as {
-        collation: (opts: { locale: string; numericOrdering: boolean }) => typeof findQuery;
-      }
-    ).collation({ locale: "vi", numericOrdering: true });
-  }
-
   const [pagedDocs, total] = await Promise.all([
-    findQuery
+    CollectionModel.find(filter)
+      .select("_id name parentId description bannerUrl orderIndex isPremium createdAt updatedAt")
+      .collation({ locale: "vi", numericOrdering: true })
       .sort({ orderIndex: 1, name: 1, createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -320,13 +296,8 @@ export async function listCollections(
 }
 
 export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
-  let treeQuery = CollectionModel.find({});
-  if (typeof (treeQuery as { select?: unknown }).select === "function") {
-    treeQuery = (treeQuery as { select: (p: string) => typeof treeQuery }).select(
-      "_id name parentId description bannerUrl orderIndex isPremium"
-    );
-  }
-  const allCollections = await treeQuery
+  const allCollections = await CollectionModel.find({})
+    .select("_id name parentId description bannerUrl orderIndex isPremium")
     .lean()
     .exec();
 

@@ -1,6 +1,6 @@
 import { BadRequestError } from "../../common/errors/AppError.js";
 import { logger } from "../../common/utils/logger.js";
-import { shouldEnforceWordLimit } from "../attempts/attempt.service.js";
+import { shouldEnforceWordLimit } from "../attempts/attempt-grading.js";
 import { normalizeExamSectionNumbering } from "./exam-numbering.js";
 import type { IExam } from "./exam.model.js";
 

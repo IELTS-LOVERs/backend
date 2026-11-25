@@ -211,7 +211,9 @@ describe("getAssignmentsForTeacher", () => {
     let capturedQuery: Record<string, unknown> | undefined;
 
     vi.spyOn(ExamModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([{ _id: requestedExamId, kind: "mock" }]),
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ _id: requestedExamId, kind: "mock" }]),
+      }),
     } as never);
     const mockFind = {
       select: vi.fn().mockReturnThis(),
@@ -536,8 +538,10 @@ describe("getMyAssignments enrichment", () => {
     } as never);
 
     const mockFind = {
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
-      sort: vi.fn().mockResolvedValue([
+      sort: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([
         {
           _id: assignmentId,
           examId: { _id: examId, title: "Mock Exam", durationMinutes: 60 },
@@ -550,16 +554,18 @@ describe("getMyAssignments enrichment", () => {
     vi.spyOn(AssignmentModel, "find").mockReturnValueOnce(mockFind as never);
 
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([
-        {
-          _id: attemptId,
-          assignmentId,
-          examId,
-          status: "submitted",
-          scores: { overallBand: 7 },
-          submittedAt: new Date("2026-09-20"),
-        },
-      ]),
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          {
+            _id: attemptId,
+            assignmentId,
+            examId,
+            status: "submitted",
+            scores: { overallBand: 7 },
+            submittedAt: new Date("2026-09-20"),
+          },
+        ]),
+      }),
     } as never);
 
     const result = await getMyAssignments(studentId);
@@ -583,8 +589,10 @@ describe("getMyAssignments enrichment", () => {
     } as never);
 
     const mockFind = {
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
-      sort: vi.fn().mockResolvedValue([
+      sort: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([
         {
           _id: assignmentId,
           examId: { _id: examId, title: "Solo Exam", durationMinutes: 45 },
@@ -596,7 +604,9 @@ describe("getMyAssignments enrichment", () => {
     };
     vi.spyOn(AssignmentModel, "find").mockReturnValueOnce(mockFind as never);
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([]),
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
     } as never);
 
     const result = await getMyAssignments(studentId);
@@ -939,17 +949,21 @@ describe("exportAssignmentCsv", () => {
       }),
     } as never);
 
-    vi.spyOn(AttemptModel, "find").mockResolvedValue([
-      {
-        studentId,
-        examId,
-        assignmentId,
-        status: "submitted",
-        suspicious: true,
-        scores: { listeningBand: 6.5, overallBand: 6.5 },
-        submittedAt: new Date("2026-09-18T00:00:00Z"),
-      },
-    ] as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          {
+            studentId,
+            examId,
+            assignmentId,
+            status: "submitted",
+            suspicious: true,
+            scores: { listeningBand: 6.5, overallBand: 6.5 },
+            submittedAt: new Date("2026-09-18T00:00:00Z"),
+          },
+        ]),
+      }),
+    } as never);
 
     const csv = await exportAssignmentCsv(
       assignmentId.toString(),

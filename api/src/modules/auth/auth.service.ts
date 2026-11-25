@@ -255,8 +255,12 @@ function resolveReusableSessionId(
     if (target?.sessionId && target.sessionId === user.activeSessionId) {
       return target.sessionId;
     }
-  } catch {
+  } catch (error) {
     // Token không hợp lệ/hết hạn → coi như thiết bị mới.
+    logger.warn("auth.reusable_session_token_invalid", {
+      userId: user._id.toString(),
+      message: error instanceof Error ? error.message : String(error),
+    });
   }
 
   return undefined;
@@ -331,7 +335,11 @@ export async function login(
   if (!user) {
     // FIX-17: run a dummy compare so unknown emails take the same time as a
     // wrong password (no timing oracle).
-    await bcrypt.compare(data.password, getDummyPasswordHash()).catch(() => {});
+    await bcrypt.compare(data.password, getDummyPasswordHash()).catch((error: unknown) => {
+      logger.warn("auth.dummy_bcrypt_compare_failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
     logger.warn("auth.login_failed", { email: data.email, reason: "unknown_email" });
     throw new BadRequestError("INVALID_CREDENTIALS", "Sai email hoặc mật khẩu.");
   }
@@ -416,8 +424,11 @@ export async function refresh(
 
   try {
     payload = jwt.verify(refreshToken, env.JWT_REFRESH_SECRET) as RefreshTokenPayload;
-  } catch {
-    logger.warn("auth.refresh_failed", { reason: "invalid_token" });
+  } catch (error) {
+    logger.warn("auth.refresh_failed", {
+      reason: "invalid_token",
+      message: error instanceof Error ? error.message : String(error),
+    });
     throw new UnauthorizedError("REFRESH_TOKEN_INVALID", "Refresh Token không hợp lệ.");
   }
 
@@ -652,7 +663,10 @@ export async function logout(refreshToken?: string): Promise<void> {
   let payload: RefreshTokenPayload;
   try {
     payload = jwt.verify(refreshToken, env.JWT_REFRESH_SECRET) as RefreshTokenPayload;
-  } catch {
+  } catch (error) {
+    logger.warn("auth.logout_invalid_token", {
+      message: error instanceof Error ? error.message : String(error),
+    });
     return;
   }
 

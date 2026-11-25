@@ -23,40 +23,44 @@ describe("getExamAnalytics", () => {
   const q2 = new mongoose.Types.ObjectId();
 
   function mockExam(createdBy: mongoose.Types.ObjectId = teacherId) {
-    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
-      _id: examId,
-      title: "Mock",
-      status: "published",
-      createdBy,
-      sections: [
-        {
-          skill: "listening",
-          part: 1,
-          title: "S1",
-          questionGroups: [
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: examId,
+          title: "Mock",
+          status: "published",
+          createdBy,
+          sections: [
             {
-              groupType: "form_completion",
-              config: {},
-              questions: [
+              skill: "listening",
+              part: 1,
+              title: "S1",
+              questionGroups: [
                 {
-                  _id: q1,
-                  questionNumber: 1,
-                  prompt: "Q1",
-                  acceptedAnswers: ["London"],
-                  points: 1,
-                },
-                {
-                  _id: q2,
-                  questionNumber: 2,
-                  prompt: "Q2",
-                  acceptedAnswers: ["Paris"],
-                  points: 1,
+                  groupType: "form_completion",
+                  config: {},
+                  questions: [
+                    {
+                      _id: q1,
+                      questionNumber: 1,
+                      prompt: "Q1",
+                      acceptedAnswers: ["London"],
+                      points: 1,
+                    },
+                    {
+                      _id: q2,
+                      questionNumber: 2,
+                      prompt: "Q2",
+                      acceptedAnswers: ["Paris"],
+                      points: 1,
+                    },
+                  ],
                 },
               ],
             },
           ],
-        },
-      ],
+        }),
+      }),
     } as never);
   }
 
@@ -70,22 +74,28 @@ describe("getExamAnalytics", () => {
 
   it("aggregates section accuracy, hardest questions and band distribution", async () => {
     mockExam();
+    async function* attemptCursor() {
+      yield {
+        _id: new mongoose.Types.ObjectId(),
+        answers: [{ questionId: q1, value: "London" }],
+        scores: { overallBand: 6.5 },
+      };
+      yield {
+        _id: new mongoose.Types.ObjectId(),
+        answers: [
+          { questionId: q1, value: "Berlin" },
+          { questionId: q2, value: "Paris" },
+        ],
+        scores: { overallBand: 7 },
+      };
+    }
+
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([
-        {
-          _id: new mongoose.Types.ObjectId(),
-          answers: [{ questionId: q1, value: "London" }],
-          scores: { overallBand: 6.5 },
-        },
-        {
-          _id: new mongoose.Types.ObjectId(),
-          answers: [
-            { questionId: q1, value: "Berlin" },
-            { questionId: q2, value: "Paris" },
-          ],
-          scores: { overallBand: 7 },
-        },
-      ]),
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockReturnValue({
+          cursor: () => attemptCursor(),
+        }),
+      }),
     } as never);
 
     const result = await getExamAnalytics(examId.toString(), teacherId.toString(), "teacher");
@@ -264,10 +274,14 @@ describe("getClassAnalytics", () => {
   const studentId = new mongoose.Types.ObjectId();
 
   it("throws ForbiddenError for a non-owner teacher", async () => {
-    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
-      _id: classId,
-      teacherId: new mongoose.Types.ObjectId(),
-      students: [],
+    vi.spyOn(ClassModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: classId,
+          teacherId: new mongoose.Types.ObjectId(),
+          students: [],
+        }),
+      }),
     } as never);
 
     await expect(
@@ -276,26 +290,37 @@ describe("getClassAnalytics", () => {
   });
 
   it("computes per-student and class skill averages", async () => {
-    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
-      _id: classId,
-      name: "IELTS 10A",
-      code: "ABC123",
-      teacherId,
-      students: [studentId],
+    vi.spyOn(ClassModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: classId,
+          name: "IELTS 10A",
+          code: "ABC123",
+          teacherId,
+          students: [studentId],
+        }),
+      }),
     } as never);
     vi.spyOn(UserModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([
-        { _id: studentId, fullName: "Student One", email: "s1@test.com" },
-      ]),
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([
+          { _id: studentId, fullName: "Student One", email: "s1@test.com" },
+        ]),
+      }),
     } as never);
+    async function* attemptCursor() {
+      yield {
+        studentId,
+        scores: { listeningBand: 6.5, readingBand: 6, writingBand: 5.5, overallBand: 6 },
+      };
+      yield { studentId, scores: { listeningBand: 7.5, overallBand: 7 } };
+    }
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([
-        {
-          studentId,
-          scores: { listeningBand: 6.5, readingBand: 6, writingBand: 5.5, overallBand: 6 },
-        },
-        { studentId, scores: { listeningBand: 7.5, overallBand: 7 } },
-      ]),
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockReturnValue({
+          cursor: () => attemptCursor(),
+        }),
+      }),
     } as never);
 
     const result = await getClassAnalytics(classId.toString(), teacherId.toString(), "teacher");
@@ -314,12 +339,16 @@ describe("getClassAnalytics", () => {
       getClassAnalytics("bad-class-id", teacherId.toString(), "teacher")
     ).rejects.toThrow(BadRequestError);
 
-    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
-      _id: classId,
-      name: "Empty Class",
-      code: "EMPTY",
-      teacherId,
-      students: [],
+    vi.spyOn(ClassModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: classId,
+          name: "Empty Class",
+          code: "EMPTY",
+          teacherId,
+          students: [],
+        }),
+      }),
     } as never);
     const userFindSpy = vi.spyOn(UserModel, "find");
     const attemptFindSpy = vi.spyOn(AttemptModel, "find");
@@ -342,12 +371,16 @@ describe("getClassAnalytics", () => {
 
   it("streams class attempts via cursor and preserves ClassStudentRow[]", async () => {
     const s2 = new mongoose.Types.ObjectId();
-    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
-      _id: classId,
-      name: "IELTS 10B",
-      code: "XYZ",
-      teacherId,
-      students: [studentId, s2],
+    vi.spyOn(ClassModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: classId,
+          name: "IELTS 10B",
+          code: "XYZ",
+          teacherId,
+          students: [studentId, s2],
+        }),
+      }),
     } as never);
     vi.spyOn(UserModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValue({
@@ -402,31 +435,37 @@ describe("getStudentProgress", () => {
 
   it("forces the authenticated student id and computes delta against targetBand", async () => {
     vi.spyOn(UserModel, "findById").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue({
-        _id: studentId,
-        fullName: "Student One",
-        email: "s1@test.com",
-        role: "student",
-        targetBand: 7,
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: studentId,
+          fullName: "Student One",
+          email: "s1@test.com",
+          role: "student",
+          targetBand: 7,
+        }),
       }),
     } as never);
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      populate: vi.fn().mockReturnValue({
-        sort: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([
-            {
-              _id: new mongoose.Types.ObjectId(),
-              examId: { _id: new mongoose.Types.ObjectId(), title: "E1" },
-              submittedAt: new Date("2026-01-01"),
-              scores: { overallBand: 6, listeningBand: 6 },
-            },
-            {
-              _id: new mongoose.Types.ObjectId(),
-              examId: null,
-              submittedAt: new Date("2026-02-01"),
-              scores: { overallBand: 6.5, readingBand: 7 },
-            },
-          ]),
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          sort: vi.fn().mockReturnValue({
+            limit: vi.fn().mockReturnValue({
+              lean: vi.fn().mockResolvedValue([
+                {
+                  _id: new mongoose.Types.ObjectId(),
+                  examId: { _id: new mongoose.Types.ObjectId(), title: "E1" },
+                  submittedAt: new Date("2026-01-01"),
+                  scores: { overallBand: 6, listeningBand: 6 },
+                },
+                {
+                  _id: new mongoose.Types.ObjectId(),
+                  examId: null,
+                  submittedAt: new Date("2026-02-01"),
+                  scores: { overallBand: 6.5, readingBand: 7 },
+                },
+              ]),
+            }),
+          }),
         }),
       }),
     } as never);
@@ -456,18 +495,24 @@ describe("getStudentProgress", () => {
       _id: new mongoose.Types.ObjectId(),
     } as never);
     vi.spyOn(UserModel, "findById").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue({
-        _id: studentId,
-        fullName: "Assigned Student",
-        email: "assigned@test.com",
-        role: "student",
-        targetBand: 6.5,
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: studentId,
+          fullName: "Assigned Student",
+          email: "assigned@test.com",
+          role: "student",
+          targetBand: 6.5,
+        }),
       }),
     } as never);
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      populate: vi.fn().mockReturnValue({
-        sort: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([]),
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          sort: vi.fn().mockReturnValue({
+            limit: vi.fn().mockReturnValue({
+              lean: vi.fn().mockResolvedValue([]),
+            }),
+          }),
         }),
       }),
     } as never);
@@ -493,16 +538,18 @@ describe("getStudentProgress", () => {
 
   it("queries latest attempts descending, returns chronological order, and includes practice raw score metadata", async () => {
     vi.spyOn(UserModel, "findById").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue({
-        _id: studentId,
-        fullName: "Student One",
-        email: "s1@test.com",
-        role: "student",
-        targetBand: 7.0,
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: studentId,
+          fullName: "Student One",
+          email: "s1@test.com",
+          role: "student",
+          targetBand: 7.0,
+        }),
       }),
     } as never);
 
-    const limitMock = vi.fn().mockResolvedValue([
+    const leanMock = vi.fn().mockResolvedValue([
       {
         _id: new mongoose.Types.ObjectId(),
         examId: {
@@ -542,10 +589,13 @@ describe("getStudentProgress", () => {
         scores: { listeningBand: 6.5, readingBand: 7.0, overallBand: 6.5 },
       },
     ]);
+    const limitMock = vi.fn().mockReturnValue({ lean: leanMock });
     const sortMock = vi.fn().mockReturnValue({ limit: limitMock });
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
-      populate: vi.fn().mockReturnValue({
-        sort: sortMock,
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          sort: sortMock,
+        }),
       }),
     } as never);
 

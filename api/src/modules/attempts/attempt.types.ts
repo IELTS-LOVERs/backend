@@ -283,3 +283,41 @@ export interface SubmissionListResult {
   total: number;
   totalPages: number;
 }
+
+export interface MyAttemptExamSummary {
+  id: string;
+  title: string;
+  durationMinutes: number;
+  skills: string[];
+  kind?: ExamKind;
+}
+
+export interface MyAttemptItem {
+  id: string;
+  exam: MyAttemptExamSummary | null;
+  assignmentId: string | null;
+  startedAt: Date;
+  expiresAt: Date;
+  submittedAt: Date | null;
+  status: AttemptStatus;
+  scores: IAttemptScores;
+  suspicious: boolean;
+  examKind?: ExamKind;
+  scoringMode?: "band" | "raw";
+  totalPoints?: number;
+  rawScore?: number;
+  percentage?: number;
+  correctCount?: number;
+  wrongCount?: number;
+  blankCount?: number;
+}
+
+export interface MyAttemptsResult {
+  items: MyAttemptItem[];
+  pagination: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  };
+}

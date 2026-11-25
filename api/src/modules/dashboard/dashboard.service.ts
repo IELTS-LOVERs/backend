@@ -131,13 +131,12 @@ export async function getTeacherDashboard(
   const isAdmin = role === "admin";
   const classFilter = isAdmin ? {} : { teacherId: userId };
 
-  let classQuery: unknown = ClassModel.find(classFilter).select("_id students");
-  if (typeof (classQuery as { lean?: unknown }).lean === "function") {
-    classQuery = (classQuery as { lean: () => unknown }).lean();
-  }
+  const classesPromise = ClassModel.find(classFilter)
+    .select("_id students")
+    .lean() as Promise<Array<{ _id: Types.ObjectId; students?: Types.ObjectId[] }>>;
 
   const [classes, scope, pendingGradingResult] = await Promise.all([
-    classQuery as Promise<Array<{ _id: Types.ObjectId; students?: Types.ObjectId[] }>>,
+    classesPromise,
     isAdmin ? Promise.resolve(null) : getTeacherAttemptScope(userId),
     getPendingWritingSubmissions(userId, role, { page: 1, limit: 5 }),
   ]);

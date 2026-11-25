@@ -79,7 +79,7 @@ export interface IAttempt extends mongoose.Document {
 
 const AttemptAnswerSchema = new Schema<IAttemptAnswer>(
   {
-    questionId: { type: Schema.Types.ObjectId, ref: "Question", required: true },
+    questionId: { type: Schema.Types.ObjectId, required: true },
     value: { type: String, default: "" },
     savedAt: { type: Date, default: Date.now },
   },

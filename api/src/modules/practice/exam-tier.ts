@@ -18,13 +18,9 @@ export async function buildCollectionPremiumMap(
     }
   }
 
-  const query = CollectionModel.find({});
-  const collections =
-    typeof (query as { select?: unknown }).select === "function"
-      ? await (
-          query as { select: (fields: string) => Promise<CollectionDocLite[]> }
-        ).select("_id name parentId isPremium")
-      : await (query as unknown as Promise<CollectionDocLite[]>);
+  const collections = (await CollectionModel.find({}).select(
+    "_id name parentId isPremium"
+  )) as unknown as CollectionDocLite[];
 
   if (!Array.isArray(collections) || collections.length === 0) {
     return result;

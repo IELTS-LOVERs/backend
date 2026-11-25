@@ -76,7 +76,10 @@ async function main(): Promise<void> {
     console.log(`[fix-indexes] Đã chuyển ${expiredCount} attempt trùng sang 'expired'.`);
 
     const collection = AttemptModel.collection;
-    const existing = await collection.indexes().catch(() => []);
+    const existing = await collection.indexes().catch((error: unknown) => {
+      console.warn("[fix-indexes] Không thể đọc danh sách index hiện tại:", error);
+      return [];
+    });
 
     if (existing.some((index) => index.name === LEGACY_INDEX_NAME)) {
       await collection.dropIndex(LEGACY_INDEX_NAME);

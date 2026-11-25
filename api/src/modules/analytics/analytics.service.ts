@@ -95,23 +95,6 @@ function averageFromAccumulator(acc: SkillAccumulator | undefined): number | nul
   return roundToOneDecimal(acc.sum / acc.count);
 }
 
-async function iterateQueryCursor<T>(
-  query: unknown,
-  onDoc: (doc: T) => void
-): Promise<void> {
-  const cursorOwner = query as { cursor?: () => AsyncIterable<T> };
-  if (typeof cursorOwner.cursor === "function") {
-    for await (const doc of cursorOwner.cursor()) {
-      onDoc(doc);
-    }
-    return;
-  }
-  const docs = (await (query as Promise<T[]>)) ?? [];
-  for (const doc of docs) {
-    onDoc(doc);
-  }
-}
-
 export async function getExamAnalytics(
   examId: string,
   userId: string,
@@ -121,20 +104,14 @@ export async function getExamAnalytics(
     throw new BadRequestError("INVALID_EXAM_ID", "Mã đề thi không hợp lệ.");
   }
 
-  let examQuery: unknown = ExamModel.findById(examId);
-  if (examQuery && typeof (examQuery as { select?: unknown }).select === "function") {
-    examQuery = (examQuery as { select: (p: string) => unknown }).select(
+  const exam = (await ExamModel.findById(examId)
+    .select(
       "title status createdBy sections.skill sections.part sections.title sections.questionGroups._id sections.questionGroups.groupType sections.questionGroups.config sections.questionGroups.questions._id sections.questionGroups.questions.questionNumber sections.questionGroups.questions.prompt sections.questionGroups.questions.acceptedAnswers sections.questionGroups.questions.points"
-    );
-  }
-  if (examQuery && typeof (examQuery as { lean?: unknown }).lean === "function") {
-    examQuery = (examQuery as { lean: () => unknown }).lean();
-  }
-  const exam = (await examQuery) as
+    )
+    .lean()) as
     | (RawExamObject & {
         status: string;
         createdBy: Types.ObjectId | string;
-        toObject?: () => RawExamObject;
       })
     | null;
 
@@ -144,8 +121,7 @@ export async function getExamAnalytics(
 
   assertOwnership(exam as unknown as Parameters<typeof assertOwnership>[0], userId, role);
 
-  const examObj: RawExamObject =
-    typeof exam.toObject === "function" ? exam.toObject() : exam;
+  const examObj: RawExamObject = exam;
 
   const sectionStats = new Map<string, SectionAccuracy>();
   const questionMetaMap = new Map<
@@ -201,18 +177,13 @@ export async function getExamAnalytics(
     }
   }
 
-  let attemptsQuery: unknown = AttemptModel.find({
+  const attemptsCursor = AttemptModel.find({
     examId: exam._id,
     status: { $in: ["submitted", "expired"] },
-  });
-  if (typeof (attemptsQuery as { select?: unknown }).select === "function") {
-    attemptsQuery = (attemptsQuery as { select: (p: string) => unknown }).select(
-      "scores resultDetails answers"
-    );
-  }
-  if (typeof (attemptsQuery as { lean?: unknown }).lean === "function") {
-    attemptsQuery = (attemptsQuery as { lean: () => unknown }).lean();
-  }
+  })
+    .select("scores resultDetails answers")
+    .lean()
+    .cursor() as AsyncIterable<AnalyticsExamAttempt>;
 
   const questionStats = new Map<string, HardestQuestion>();
   const bandCounts = new Map<number, number>();
@@ -220,7 +191,7 @@ export async function getExamAnalytics(
   let overallBandSum = 0;
   let overallBandCount = 0;
 
-  await iterateQueryCursor<AnalyticsExamAttempt>(attemptsQuery, (attempt) => {
+  for await (const attempt of attemptsCursor) {
     totalAttempts += 1;
 
     const overall = attempt.scores?.overallBand;
@@ -288,7 +259,7 @@ export async function getExamAnalytics(
       if (isCorrect) existingQuestion.correct += 1;
       questionStats.set(qId, existingQuestion);
     }
-  });
+  }
 
   const sections =
     totalAttempts === 0
@@ -337,16 +308,9 @@ export async function getClassAnalytics(
     throw new BadRequestError("INVALID_CLASS_ID", "Mã lớp học không hợp lệ.");
   }
 
-  let clsQuery: unknown = ClassModel.findById(classId);
-  if (clsQuery && typeof (clsQuery as { select?: unknown }).select === "function") {
-    clsQuery = (clsQuery as { select: (p: string) => unknown }).select(
-      "name code teacherId students"
-    );
-  }
-  if (clsQuery && typeof (clsQuery as { lean?: unknown }).lean === "function") {
-    clsQuery = (clsQuery as { lean: () => unknown }).lean();
-  }
-  const cls = (await clsQuery) as {
+  const cls = (await ClassModel.findById(classId)
+    .select("name code teacherId students")
+    .lean()) as {
     _id: Types.ObjectId;
     name: string;
     code: string;
@@ -380,38 +344,26 @@ export async function getClassAnalytics(
     };
   }
 
-  let studentsQuery: unknown = UserModel.find({ _id: { $in: studentIds } });
-  if (typeof (studentsQuery as { select?: unknown }).select === "function") {
-    studentsQuery = (studentsQuery as { select: (p: string) => unknown }).select(
-      "fullName email"
-    );
-  }
-  if (typeof (studentsQuery as { lean?: unknown }).lean === "function") {
-    studentsQuery = (studentsQuery as { lean: () => unknown }).lean();
-  }
-  const students = (await studentsQuery) as Array<{
+  const students = (await UserModel.find({ _id: { $in: studentIds } })
+    .select("fullName email")
+    .lean()) as Array<{
     _id: Types.ObjectId;
     fullName?: string;
     email?: string;
   }>;
 
-  let attemptsQuery: unknown = AttemptModel.find({
+  const attemptsCursor = AttemptModel.find({
     studentId: { $in: studentIds },
     status: { $in: ["submitted", "expired"] },
-  });
-  if (typeof (attemptsQuery as { select?: unknown }).select === "function") {
-    attemptsQuery = (attemptsQuery as { select: (p: string) => unknown }).select(
-      "studentId scores"
-    );
-  }
-  if (typeof (attemptsQuery as { lean?: unknown }).lean === "function") {
-    attemptsQuery = (attemptsQuery as { lean: () => unknown }).lean();
-  }
+  })
+    .select("studentId scores")
+    .lean()
+    .cursor() as AsyncIterable<ClassAttemptDoc>;
 
   const scoreMap = new Map<string, StudentScoreAccumulator>();
 
-  await iterateQueryCursor<ClassAttemptDoc>(attemptsQuery, (attempt) => {
-    if (!attempt.studentId) return;
+  for await (const attempt of attemptsCursor) {
+    if (!attempt.studentId) continue;
     const sId = attempt.studentId.toString();
     let acc = scoreMap.get(sId);
     if (!acc) {
@@ -429,7 +381,7 @@ export async function getClassAnalytics(
     addBandToAccumulator(acc.reading, attempt.scores?.readingBand);
     addBandToAccumulator(acc.writing, attempt.scores?.writingBand);
     addBandToAccumulator(acc.overall, attempt.scores?.overallBand);
-  });
+  }
 
   const rows: ClassStudentRow[] = students.map((student) => {
     const sId = student._id.toString();
@@ -504,36 +456,31 @@ export async function getStudentProgress(
     );
   }
 
-  let studentQuery = UserModel.findById(studentId);
-  if (typeof (studentQuery as { select?: unknown }).select === "function") {
-    studentQuery = (studentQuery as { select: (p: string) => typeof studentQuery }).select("fullName email role targetBand");
-  }
-  if (typeof (studentQuery as { lean?: unknown }).lean === "function") {
-    studentQuery = (studentQuery as { lean: () => typeof studentQuery }).lean();
-  }
-  const student = (await studentQuery) as unknown as { _id: Types.ObjectId; role: string; fullName?: string; email?: string; targetBand?: number } | null;
+  const student = (await UserModel.findById(studentId)
+    .select("fullName email role targetBand")
+    .lean()) as {
+    _id: Types.ObjectId;
+    role: string;
+    fullName?: string;
+    email?: string;
+    targetBand?: number;
+  } | null;
 
   if (!student || student.role !== "student") {
     throw new NotFoundError("Học sinh không tồn tại.");
   }
 
-  let progressQuery = AttemptModel.find({
+  const rawAttempts = (await AttemptModel.find({
     studentId,
     status: { $in: ["submitted", "expired"] },
-  });
-  if (typeof (progressQuery as { select?: unknown }).select === "function") {
-    progressQuery = (progressQuery as { select: (p: string) => typeof progressQuery }).select(
+  })
+    .select(
       "_id examId submittedAt scores examKind scoringMode skills questionCount totalPoints correctCount wrongCount blankCount"
-    );
-  }
-  let chainedProgress = progressQuery
+    )
     .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
     .sort({ submittedAt: -1, _id: -1 })
-    .limit(query.limit ?? 100);
-  if (typeof (chainedProgress as { lean?: unknown }).lean === "function") {
-    chainedProgress = (chainedProgress as { lean: () => typeof chainedProgress }).lean();
-  }
-  const rawAttempts = (await chainedProgress) as unknown as Array<{
+    .limit(query.limit ?? 100)
+    .lean()) as unknown as Array<{
     _id: Types.ObjectId;
     examId: unknown;
     submittedAt?: Date;

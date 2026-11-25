@@ -18,7 +18,10 @@ export const LogExamEventSchema = z.object({
     type: z.enum(EXAM_EVENT_TYPES),
     timestamp: z.iso.datetime().optional(),
     metadata: z
-      .record(z.string().max(64), z.unknown())
+      .record(
+        z.string().max(64),
+        z.union([z.string().max(1024), z.number().finite(), z.boolean(), z.null()])
+      )
       .refine(
         (m) => Object.keys(m).length <= 20 && JSON.stringify(m).length <= 4096,
         "Metadata vượt quá giới hạn cho phép"

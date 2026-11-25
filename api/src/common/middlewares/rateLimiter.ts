@@ -1,6 +1,6 @@
 import rateLimit from "express-rate-limit";
 import type { RequestHandler } from "express";
-import { AppError } from "../errors/AppError.js";
+import { TooManyRequestsError } from "../errors/AppError.js";
 
 export interface RateLimiterOptions {
   /**
@@ -32,11 +32,7 @@ export function createRateLimiter(
     skipSuccessfulRequests: options.skipSuccessfulRequests ?? false,
     handler: (_req, _res, next) => {
       next(
-        new AppError(
-          429,
-          "TOO_MANY_REQUESTS",
-          "Quá nhiều yêu cầu. Vui lòng thử lại sau."
-        )
+        new TooManyRequestsError("Quá nhiều yêu cầu. Vui lòng thử lại sau.")
       );
     },
   });
