@@ -1,5 +1,5 @@
 import mongoose, { type Types } from "mongoose";
-import type { ExamKind, IBandConversion } from "../exams/exam.model.js";
+import type { ExamKind, IBandConversion, RichDocValue } from "../exams/exam.model.js";
 
 const { Schema, model } = mongoose;
 
@@ -29,6 +29,8 @@ export interface IAttemptResultDetail {
   isCorrect: boolean;
   explanation: string | null;
   prompt?: string;
+  promptDoc?: RichDocValue | null;
+  mediaIds?: Types.ObjectId[];
   /** Maximum points of the question at snapshot time. */
   points?: number;
 }
@@ -53,6 +55,7 @@ export interface IAttempt extends mongoose.Document {
   expiresAt: Date;
   submittedAt?: Date;
   status: AttemptStatus;
+  isSubmitting?: boolean;
   answers: IAttemptAnswer[];
   scores: IAttemptScores;
   suspicious: boolean;
@@ -94,6 +97,8 @@ const AttemptResultDetailSchema = new Schema<IAttemptResultDetail>(
     isCorrect: { type: Boolean, default: false },
     explanation: { type: String, default: null },
     prompt: { type: String },
+    promptDoc: { type: Schema.Types.Mixed },
+    mediaIds: { type: [Schema.Types.ObjectId], default: undefined },
     points: { type: Number },
   },
   { _id: false }
@@ -112,6 +117,7 @@ const AttemptSchema = new Schema<IAttempt>(
       enum: ["in_progress", "submitted", "expired"],
       default: "in_progress",
     },
+    isSubmitting: { type: Boolean, default: false },
     answers: [AttemptAnswerSchema],
     scores: {
       listeningRaw: { type: Number },
@@ -151,7 +157,6 @@ AttemptSchema.index({ examId: 1, status: 1 });
 AttemptSchema.index({ examId: 1, status: 1, submittedAt: -1 });
 AttemptSchema.index({ assignmentId: 1 });
 AttemptSchema.index({ status: 1, expiresAt: 1 });
-AttemptSchema.index({ studentId: 1, status: 1, submittedAt: 1 });
 AttemptSchema.index({ studentId: 1, status: 1, submittedAt: -1 });
 AttemptSchema.index({ studentId: 1, examKind: 1, status: 1, submittedAt: 1 });
 AttemptSchema.index({ suspicious: 1, updatedAt: -1 });

@@ -39,6 +39,37 @@ describe("CreateQuestionSchema", () => {
     ).toBe(false);
     expect(CreateQuestionSchema.safeParse({ body: { ...validBody, part: 5 } }).success).toBe(false);
   });
+
+  it("rejects an unknown groupType and strips unknown config keys", () => {
+    expect(
+      CreateQuestionSchema.safeParse({
+        body: { ...validBody, groupType: "not_a_valid_group_type" },
+      }).success
+    ).toBe(false);
+
+    const parsed = CreateQuestionSchema.safeParse({
+      body: {
+        ...validBody,
+        config: { maxWords: 2, unexpectedKey: "should-be-stripped" },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.body.config).toEqual({ maxWords: 2 });
+      expect((parsed.data.body.config as Record<string, unknown>).unexpectedKey).toBeUndefined();
+    }
+  });
+
+  it("rejects non-24-hex mediaIds in BankQuestionItemSchema", () => {
+    expect(
+      CreateQuestionSchema.safeParse({
+        body: {
+          ...validBody,
+          questions: [{ prompt: "Q1", acceptedAnswers: ["a"], mediaIds: ["not-an-id"] }],
+        },
+      }).success
+    ).toBe(false);
+  });
 });
 
 describe("UpdateQuestionSchema", () => {
@@ -63,6 +94,22 @@ describe("UpdateQuestionSchema", () => {
       expect(result.data.body.config).toBeUndefined();
       expect(result.data.body.questions).toBeUndefined();
     }
+  });
+
+  it("rejects unknown groupType and invalid params.id in UpdateQuestionSchema", () => {
+    expect(
+      UpdateQuestionSchema.safeParse({
+        params: { id: "66e8621c262f3b9200000003" },
+        body: { groupType: "bogus_type" },
+      }).success
+    ).toBe(false);
+
+    expect(
+      UpdateQuestionSchema.safeParse({
+        params: { id: "bad-id" },
+        body: { instructions: "Valid" },
+      }).success
+    ).toBe(false);
   });
 });
 

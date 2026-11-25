@@ -1,11 +1,19 @@
 import mongoose from "mongoose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "../../config/env.js";
-import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
+import * as minioConfig from "../../config/minio.js";
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+} from "../../common/errors/AppError.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
+import { ClassModel } from "../classes/class.model.js";
 import { CollectionModel } from "../collections/collection.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
+import { MediaModel } from "../media/media.model.js";
 import { UserModel } from "../users/user.model.js";
 import { AttemptModel } from "./attempt.model.js";
 import {
@@ -23,8 +31,12 @@ import {
   getAttemptResult,
   getAttemptReview,
   getAttemptRevision,
+  getMyAttempts,
   gradeGroupedQuestions,
   gradeGroupedQuestionsDetailed,
+  listSubmissions,
+  loadPopulatedExam,
+  presignMediaMap,
   shuffleQuestionIds,
   startAttempt,
   stripGroupConfig,
@@ -457,7 +469,7 @@ describe("getAttemptResult permissions", () => {
     ).rejects.toThrow("Bài thi chưa được nộp.");
   });
 
-  it("denies a teacher who owns neither the exam nor the assignment", async () => {
+  it("denies a teacher who owns neither the exam nor the assignment nor the student's class", async () => {
     const mockAttempt = {
       _id: attemptId,
       studentId: studentOwnerId,
@@ -468,6 +480,7 @@ describe("getAttemptResult permissions", () => {
     vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
       populate: vi.fn().mockResolvedValue(mockAttempt),
     } as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null as never);
 
     await expect(
       getAttemptResult(attemptId.toString(), { id: teacherId.toString(), role: "teacher" })
@@ -578,12 +591,14 @@ describe("auto-finalize when expired", () => {
           }),
         }),
     } as never);
-    vi.spyOn(AttemptModel, "findOneAndUpdate").mockResolvedValueOnce({
-      _id: attemptId,
-      status: "expired",
-      submittedAt: expiredAt,
-      scores: {},
-    } as never);
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({ ...mockAttempt, isSubmitting: true } as never)
+      .mockResolvedValueOnce({
+        _id: attemptId,
+        status: "expired",
+        submittedAt: expiredAt,
+        scores: {},
+      } as never);
 
     const result = await submitAttempt(attemptId, studentId);
     expect(result.status).toBe("expired");
@@ -611,12 +626,14 @@ describe("auto-finalize when expired", () => {
           }),
         }),
     } as never);
-    vi.spyOn(AttemptModel, "findOneAndUpdate").mockResolvedValueOnce({
-      _id: attemptId,
-      status: "expired",
-      submittedAt: expiredAt,
-      scores: {},
-    } as never);
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({ ...mockAttempt, isSubmitting: true } as never)
+      .mockResolvedValueOnce({
+        _id: attemptId,
+        status: "expired",
+        submittedAt: expiredAt,
+        scores: {},
+      } as never);
 
     const result = await getAttemptForRecovery(attemptId, studentId);
     expect(result.status).toBe("expired");
@@ -1441,14 +1458,16 @@ describe("Practice start, scoring, and resources", () => {
     } as never);
 
     let savedScores: unknown;
-    vi.spyOn(AttemptModel, "findOneAndUpdate").mockImplementationOnce((_filter: unknown, update: unknown) => {
-      savedScores = (update as { $set: { scores: unknown } }).$set.scores;
-      return {
-        _id: attempt._id,
-        status: "submitted",
-        scores: savedScores,
-      } as never;
-    });
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({ ...attempt, isSubmitting: true } as never)
+      .mockImplementationOnce((_filter: unknown, update: unknown) => {
+        savedScores = (update as { $set: { scores: unknown } }).$set.scores;
+        return {
+          _id: attempt._id,
+          status: "submitted",
+          scores: savedScores,
+        } as never;
+      });
 
     const result = await finalizeAttempt(attempt as never, new Date());
     expect(result.status).toBe("submitted");
@@ -1502,14 +1521,16 @@ describe("Practice start, scoring, and resources", () => {
     } as never);
 
     let savedScores: unknown;
-    vi.spyOn(AttemptModel, "findOneAndUpdate").mockImplementationOnce((_filter: unknown, update: unknown) => {
-      savedScores = (update as { $set: { scores: unknown } }).$set.scores;
-      return {
-        _id: attempt._id,
-        status: "submitted",
-        scores: savedScores,
-      } as never;
-    });
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({ ...attempt, isSubmitting: true } as never)
+      .mockImplementationOnce((_filter: unknown, update: unknown) => {
+        savedScores = (update as { $set: { scores: unknown } }).$set.scores;
+        return {
+          _id: attempt._id,
+          status: "submitted",
+          scores: savedScores,
+        } as never;
+      });
 
     const result = await finalizeAttempt(attempt as never, new Date());
     expect(result.status).toBe("submitted");
@@ -1698,6 +1719,7 @@ describe("result snapshots", () => {
     expect(snapshot.totalPoints).toBe(1);
     const writing = snapshot.details.find((d) => d.skill === "writing");
     expect(writing?.studentAnswer).toBe("My essay about the chart.");
+    expect(writing?.mediaIds).toEqual([]);
     expect(writing?.points).toBe(1);
   });
 
@@ -1723,19 +1745,21 @@ describe("result snapshots", () => {
     } as never);
 
     let savedSet: Record<string, unknown> = {};
-    vi.spyOn(AttemptModel, "findOneAndUpdate").mockImplementationOnce(
-      (_filter: unknown, update: unknown) => {
-        savedSet = (update as { $set: Record<string, unknown> }).$set;
-        return {
-          _id: attempt._id,
-          status: "submitted",
-          scores: savedSet.scores,
-          resultDetails: savedSet.resultDetails,
-          questionCount: savedSet.questionCount,
-          totalPoints: savedSet.totalPoints,
-        } as never;
-      }
-    );
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({ ...attempt, isSubmitting: true } as never)
+      .mockImplementationOnce(
+        (_filter: unknown, update: unknown) => {
+          savedSet = (update as { $set: Record<string, unknown> }).$set;
+          return {
+            _id: attempt._id,
+            status: "submitted",
+            scores: savedSet.scores,
+            resultDetails: savedSet.resultDetails,
+            questionCount: savedSet.questionCount,
+            totalPoints: savedSet.totalPoints,
+          } as never;
+        }
+      );
 
     await finalizeAttempt(attempt as never, new Date());
 
@@ -2176,5 +2200,651 @@ describe("YouPass Free vs Premium practice gating & resources locking (Item 7)",
     });
     expect(freeResultWhenDisabled.resourcesLocked).toBe(false);
     expect(freeResultWhenDisabled.postSubmissionResources).toEqual(resources);
+  });
+});
+
+describe("M1-BE-2 fixes: concurrency claim/rollback, class access, BE-HIGH-03/05/10/11 & my attempts", () => {
+  const studentId = new mongoose.Types.ObjectId().toString();
+  const examId = new mongoose.Types.ObjectId().toString();
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("finalizeAttempt grades fresh answers from atomic claim and rolls back isSubmitting on error (BE-CRIT-01)", async () => {
+    const qId = new mongoose.Types.ObjectId();
+    const staleAttempt = {
+      _id: new mongoose.Types.ObjectId(),
+      studentId: new mongoose.Types.ObjectId(studentId),
+      examId: new mongoose.Types.ObjectId(examId),
+      status: "in_progress",
+      answers: [], // stale in-memory answers
+      scores: {},
+    };
+
+    const examObj = {
+      _id: staleAttempt.examId,
+      kind: "practice",
+      scoringMode: "raw",
+      toObject: () => ({
+        _id: staleAttempt.examId,
+        sections: [
+          {
+            skill: "reading",
+            questionGroups: [
+              {
+                groupType: "short_answer",
+                questions: [
+                  { _id: qId, questionNumber: 1, acceptedAnswers: ["fresh"], points: 1 },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    };
+
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(examObj),
+    } as never);
+
+    // Atomic claim returns the newly autosaved answer from DB
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({
+        ...staleAttempt,
+        isSubmitting: true,
+        answers: [{ questionId: qId, value: "fresh", savedAt: new Date() }],
+      } as never)
+      .mockImplementationOnce((_filter: unknown, update: unknown) => {
+        const set = (update as { $set: Record<string, unknown> }).$set;
+        return Promise.resolve({
+          _id: staleAttempt._id,
+          status: set.status,
+          scores: set.scores,
+          resultDetails: set.resultDetails,
+          questionCount: set.questionCount,
+          totalPoints: set.totalPoints,
+        }) as never;
+      });
+
+    const result = await finalizeAttempt(staleAttempt as never, new Date());
+    expect(result.scores.readingRaw).toBe(1);
+
+    // Rollback on failure after claim
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(examObj),
+    } as never);
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({ ...staleAttempt, isSubmitting: true } as never)
+      .mockRejectedValueOnce(new Error("DB write failed"));
+    const rollbackSpy = vi
+      .spyOn(AttemptModel, "updateOne")
+      .mockResolvedValueOnce({ acknowledged: true } as never);
+
+    await expect(
+      finalizeAttempt(staleAttempt as never, new Date())
+    ).rejects.toThrow("DB write failed");
+    expect(rollbackSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: staleAttempt._id, isSubmitting: true }),
+      { $set: { isSubmitting: false } }
+    );
+  });
+
+  it("allows teacher of student's class to view getAttemptResult on unowned exam (BE-HIGH-02)", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toString();
+    const attemptId = new mongoose.Types.ObjectId().toString();
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId: new mongoose.Types.ObjectId(studentId),
+        status: "submitted",
+        examId: { _id: new mongoose.Types.ObjectId(examId), createdBy: new mongoose.Types.ObjectId() },
+        assignmentId: null,
+        answers: [],
+        scores: { listeningRaw: 10 },
+        questionCount: 10,
+        totalPoints: 10,
+        resultDetails: [],
+      }),
+    } as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: examId,
+          title: "Unowned Exam",
+          kind: "practice",
+          status: "published",
+          toObject: () => ({ _id: examId, sections: [] }),
+        }),
+      }),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+
+    const res = await getAttemptResult(attemptId, { id: teacherId, role: "teacher" });
+    expect(res.attemptId).toBe(attemptId);
+  });
+
+  it("excludes writing from startAttempt questionCount/totalPoints and preserves 0 in getAttemptResult (BE-HIGH-10)", async () => {
+    const readingQ = { _id: new mongoose.Types.ObjectId(), questionNumber: 1, points: 2 };
+    const writingQ = { _id: new mongoose.Types.ObjectId(), questionNumber: 1, points: 1 };
+
+    vi.spyOn(ExamModel, "findById")
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "practice",
+        durationMinutes: 60,
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Mixed",
+          kind: "practice",
+          durationMinutes: 60,
+          sections: [
+            { skill: "reading", part: 1, questionGroups: [{ groupType: "short_answer", questions: [readingQ] }] },
+            { skill: "writing", part: 1, questionGroups: [{ groupType: "writing_task_1", questions: [writingQ] }] },
+          ],
+          toObject: () => ({
+            _id: new mongoose.Types.ObjectId(examId),
+            title: "Mixed",
+            sections: [],
+          }),
+        }),
+      } as never);
+
+    vi.spyOn(AttemptModel, "findOne").mockResolvedValueOnce(null as never);
+    let createdDoc: Record<string, unknown> | undefined;
+    vi.spyOn(AttemptModel, "create").mockImplementationOnce((doc: unknown) => {
+      createdDoc = doc as Record<string, unknown>;
+      return Promise.resolve({
+        _id: new mongoose.Types.ObjectId(),
+        examId: new mongoose.Types.ObjectId(examId),
+        startedAt: new Date(),
+        expiresAt: new Date(Date.now() + 60_000),
+        status: "in_progress",
+        questionOrder: [],
+      }) as never;
+    });
+
+    await startAttempt(studentId, examId);
+    expect(createdDoc?.questionCount).toBe(1);
+    expect(createdDoc?.totalPoints).toBe(2);
+
+    // Writing-only getAttemptResult preserves 0/0
+    const attemptId = new mongoose.Types.ObjectId().toString();
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId: new mongoose.Types.ObjectId(studentId),
+        status: "submitted",
+        examId: new mongoose.Types.ObjectId(examId),
+        assignmentId: null,
+        answers: [],
+        scores: {},
+        questionCount: 0,
+        totalPoints: 0,
+        resultDetails: [
+          {
+            questionId: writingQ._id,
+            groupType: "writing_task_1",
+            skill: "writing",
+            studentAnswer: "Essay",
+            acceptedAnswers: [],
+            isCorrect: false,
+            explanation: null,
+            points: 1,
+          },
+        ],
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: examId,
+          title: "Writing Only",
+          kind: "practice",
+          status: "published",
+        }),
+      }),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(1 as never);
+
+    const writingResult = await getAttemptResult(attemptId, {
+      id: studentId,
+      role: "student",
+    });
+    expect(writingResult.questionCount).toBe(0);
+    expect(writingResult.totalPoints).toBe(0);
+  });
+
+  it("enforces isPremium for mock exams, auto-finalizes expired active attempts, and rejects assignment conflicts (BE-HIGH-03)", async () => {
+    const prevPremium = env.ENABLE_PREMIUM_TIERS;
+    env.ENABLE_PREMIUM_TIERS = true;
+    try {
+      vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "mock",
+        isPremium: true,
+        durationMinutes: 60,
+      } as never);
+
+      await expect(
+        startAttempt(studentId, examId, undefined, undefined, {
+          role: "student",
+          accountTier: "free",
+        })
+      ).rejects.toThrow(ForbiddenError);
+    } finally {
+      env.ENABLE_PREMIUM_TIERS = prevPremium;
+    }
+
+    // Active attempt with different assignmentId throws ConflictError
+    const assignA = new mongoose.Types.ObjectId().toString();
+    const assignB = new mongoose.Types.ObjectId().toString();
+    vi.spyOn(ExamModel, "findById")
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "mock",
+        durationMinutes: 60,
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Mock",
+          durationMinutes: 60,
+          sections: [],
+          toObject: () => ({ _id: examId, title: "Mock", sections: [] }),
+        }),
+      } as never);
+    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(assignB),
+      status: "active",
+      examId,
+      maxAttempts: 2,
+    } as never);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(AttemptModel, "findOne")
+      .mockResolvedValueOnce(null as never) // no in_progress for assignB
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(),
+        examId: new mongoose.Types.ObjectId(examId),
+        assignmentId: new mongoose.Types.ObjectId(assignA),
+        status: "in_progress",
+        expiresAt: new Date(Date.now() + 60_000),
+      } as never);
+
+    await expect(startAttempt(studentId, examId, assignB)).rejects.toThrow(ConflictError);
+
+    // Expired in_progress attempt auto-finalizes and triggers maxAttempts re-check
+    const expiredAttempt = {
+      _id: new mongoose.Types.ObjectId(),
+      studentId: new mongoose.Types.ObjectId(studentId),
+      examId: new mongoose.Types.ObjectId(examId),
+      assignmentId: new mongoose.Types.ObjectId(assignA),
+      status: "in_progress",
+      expiresAt: new Date(Date.now() - 120_000),
+      answers: [],
+      scores: {},
+    };
+    vi.spyOn(ExamModel, "findById")
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "mock",
+        durationMinutes: 60,
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Mock",
+          durationMinutes: 60,
+          sections: [],
+          toObject: () => ({ _id: examId, title: "Mock", sections: [] }),
+        }),
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Mock",
+          durationMinutes: 60,
+          sections: [],
+          toObject: () => ({ _id: examId, title: "Mock", sections: [] }),
+        }),
+      } as never);
+    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(assignA),
+      status: "active",
+      examId,
+      maxAttempts: 1,
+    } as never);
+    vi.spyOn(AttemptModel, "countDocuments")
+      .mockResolvedValueOnce(0 as never) // before auto-finalize
+      .mockResolvedValueOnce(1 as never); // after auto-finalize
+    vi.spyOn(AttemptModel, "findOne").mockResolvedValueOnce(expiredAttempt as never);
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({ ...expiredAttempt, isSubmitting: true } as never)
+      .mockResolvedValueOnce({
+        ...expiredAttempt,
+        status: "expired",
+        submittedAt: expiredAttempt.expiresAt,
+        scores: {},
+      } as never);
+
+    await expect(startAttempt(studentId, examId, assignA)).rejects.toMatchObject({
+      errorCode: "ASSIGNMENT_MAX_ATTEMPTS_REACHED",
+    });
+  });
+
+  it("supports multi-status in getMyAttempts and rejects invalid ObjectIds in getMyAttempts & listSubmissions", async () => {
+    let capturedFilter: Record<string, unknown> | undefined;
+    vi.spyOn(AttemptModel, "countDocuments").mockImplementationOnce((f: unknown) => {
+      capturedFilter = f as Record<string, unknown>;
+      return Promise.resolve(0) as never;
+    });
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      skip: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([]),
+    } as never);
+
+    await getMyAttempts(studentId, {
+      page: 1,
+      limit: 10,
+      status: "submitted,expired",
+    });
+    expect(capturedFilter?.status).toEqual({ $in: ["submitted", "expired"] });
+
+    await expect(
+      getMyAttempts(studentId, { page: 1, limit: 10, examId: "bad-id" })
+    ).rejects.toMatchObject({ errorCode: "VALIDATION_ERROR" });
+
+    await expect(
+      listSubmissions({ id: "admin-1", role: "admin" }, { page: 1, limit: 20, classId: "bad-id" })
+    ).rejects.toMatchObject({ errorCode: "VALIDATION_ERROR" });
+
+    await expect(
+      listSubmissions({ id: "admin-1", role: "admin" }, { page: 1, limit: 20, studentId: "bad-id" })
+    ).rejects.toMatchObject({ errorCode: "VALIDATION_ERROR" });
+
+    await expect(
+      listSubmissions({ id: "admin-1", role: "admin" }, { page: 1, limit: 20, examId: "bad-id" })
+    ).rejects.toMatchObject({ errorCode: "VALIDATION_ERROR" });
+  });
+
+  it("populates question-level mediaIds with originalName via loadPopulatedExam & presignMediaMap (BE-HIGH-05)", async () => {
+    const qMediaId = new mongoose.Types.ObjectId();
+    const qMediaDoc = {
+      _id: qMediaId,
+      key: "images/q-chart.png",
+      type: "image" as const,
+      originalName: "q-chart.png",
+    };
+
+    const populateMock = vi.fn().mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(examId),
+      title: "Populated Exam",
+      durationMinutes: 60,
+      sections: [
+        {
+          _id: new mongoose.Types.ObjectId(),
+          skill: "writing",
+          part: 1,
+          title: "Task 1",
+          mediaIds: [],
+          questionGroups: [
+            {
+              _id: new mongoose.Types.ObjectId(),
+              groupType: "writing_task_1",
+              instructions: "Write",
+              config: {},
+              questions: [
+                {
+                  _id: new mongoose.Types.ObjectId(),
+                  questionNumber: 1,
+                  prompt: "Prompt",
+                  points: 1,
+                  mediaIds: [qMediaDoc],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: populateMock,
+    } as never);
+    vi.spyOn(MediaModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([qMediaDoc]),
+    } as never);
+    vi.spyOn(minioConfig, "presignGetObject").mockResolvedValueOnce(
+      "https://cdn.example.com/presigned/q-chart.png"
+    );
+
+    const populated = await loadPopulatedExam(examId);
+    expect(populateMock).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        { path: "sections.questionGroups.questions.mediaIds", model: "Media" },
+      ])
+    );
+    const urlMap = await presignMediaMap(populated, 3600);
+    const candidate = buildCandidateExam(populated, urlMap);
+    expect(candidate.sections[0].questionGroups[0].questions[0].media).toEqual([
+      {
+        id: qMediaId.toString(),
+        url: "https://cdn.example.com/presigned/q-chart.png",
+        type: "image",
+        originalName: "q-chart.png",
+      },
+    ]);
+  });
+
+  it("rejects with ATTEMPT_ASSIGNMENT_CONFLICT when duplicate-key recovery finds another assignment's attempt", async () => {
+    const assignA = new mongoose.Types.ObjectId();
+    const assignB = new mongoose.Types.ObjectId().toString();
+
+    vi.spyOn(ExamModel, "findById")
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "mock",
+        durationMinutes: 60,
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Mock",
+          durationMinutes: 60,
+          sections: [],
+          toObject: () => ({ _id: examId, title: "Mock", sections: [] }),
+        }),
+      } as never);
+    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(assignB),
+      status: "active",
+      examId,
+      maxAttempts: 2,
+    } as never);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(AttemptModel, "findOne")
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(),
+        examId: new mongoose.Types.ObjectId(examId),
+        assignmentId: assignA,
+        status: "in_progress",
+        expiresAt: new Date(Date.now() + 60_000),
+      } as never);
+    vi.spyOn(AttemptModel, "create").mockRejectedValueOnce({ code: 11000 });
+
+    await expect(startAttempt(studentId, examId, assignB)).rejects.toMatchObject({
+      errorCode: "ATTEMPT_ASSIGNMENT_CONFLICT",
+    });
+  });
+
+  it("finalizeAttempt handles undefined scores safely on synthetic/lean objects", async () => {
+    const qId = new mongoose.Types.ObjectId();
+    const syntheticAttempt = {
+      _id: new mongoose.Types.ObjectId(),
+      studentId: new mongoose.Types.ObjectId(studentId),
+      examId: new mongoose.Types.ObjectId(examId),
+      status: "in_progress" as const,
+      answers: [{ questionId: qId, value: "london", savedAt: new Date() }],
+    };
+
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(examId),
+        title: "Practice",
+        kind: "practice",
+        durationMinutes: 30,
+        sections: [
+          {
+            skill: "reading",
+            part: 1,
+            questionGroups: [
+              {
+                groupType: "short_answer",
+                config: {},
+                questions: [
+                  {
+                    _id: qId,
+                    questionNumber: 1,
+                    prompt: "City?",
+                    acceptedAnswers: ["london"],
+                    points: 1,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        toObject() {
+          return this;
+        },
+      }),
+    } as never);
+
+    vi.spyOn(AttemptModel, "findOneAndUpdate")
+      .mockResolvedValueOnce({
+        ...syntheticAttempt,
+        isSubmitting: true,
+      } as never)
+      .mockResolvedValueOnce({
+        ...syntheticAttempt,
+        status: "submitted",
+        submittedAt: new Date(),
+        scores: { readingRaw: 1 },
+      } as never);
+
+    const res = await finalizeAttempt(syntheticAttempt as never, new Date());
+    expect(res.status).toBe("submitted");
+    expect(res.scores.readingRaw).toBe(1);
+  });
+
+  it("attaches assignmentDoc._id and saves concurrent free attempt during E11000 recovery (T2-2D)", async () => {
+    const assignmentObjId = new mongoose.Types.ObjectId();
+    const concurrentSave = vi.fn().mockResolvedValue(undefined);
+    const concurrentAttempt = {
+      _id: new mongoose.Types.ObjectId(),
+      examId: new mongoose.Types.ObjectId(examId),
+      assignmentId: undefined as mongoose.Types.ObjectId | undefined,
+      status: "in_progress",
+      expiresAt: new Date(Date.now() + 60_000),
+      questionOrder: [],
+      save: concurrentSave,
+    };
+
+    vi.spyOn(ExamModel, "findById")
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(examId),
+        status: "published",
+        kind: "mock",
+        durationMinutes: 60,
+      } as never)
+      .mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(examId),
+          title: "Mock",
+          durationMinutes: 60,
+          contentRevision: 2,
+          sections: [],
+          toObject: () => ({ _id: examId, title: "Mock", sections: [] }),
+        }),
+      } as never);
+    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce({
+      _id: assignmentObjId,
+      status: "active",
+      examId,
+      maxAttempts: 2,
+    } as never);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(AttemptModel, "findOne")
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce(concurrentAttempt as never);
+    vi.spyOn(AttemptModel, "create").mockRejectedValueOnce({ code: 11000 });
+
+    const result = await startAttempt(studentId, examId, assignmentObjId.toString());
+
+    expect(result.attemptId).toBe(concurrentAttempt._id.toString());
+    expect(concurrentAttempt.assignmentId).toEqual(assignmentObjId);
+    expect(concurrentSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles undefined current.scores safely in finalizeAttempt idempotent already-submitted branch (T4-4B)", async () => {
+    const attemptObjId = new mongoose.Types.ObjectId();
+    const submittedAt = new Date("2026-11-25T10:00:00.000Z");
+    const inProgressAttempt = {
+      _id: attemptObjId,
+      studentId: new mongoose.Types.ObjectId(studentId),
+      examId: new mongoose.Types.ObjectId(examId),
+      status: "in_progress" as const,
+      answers: [],
+    };
+
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(examId),
+        title: "Mock",
+        durationMinutes: 60,
+        sections: [],
+        toObject: () => ({ _id: examId, title: "Mock", sections: [] }),
+      }),
+    } as never);
+    vi.spyOn(AttemptModel, "findOneAndUpdate").mockResolvedValueOnce(null as never);
+    vi.spyOn(AttemptModel, "findById").mockResolvedValueOnce({
+      _id: attemptObjId,
+      status: "submitted",
+      submittedAt,
+      scores: undefined,
+    } as never);
+
+    const res = await finalizeAttempt(inProgressAttempt as never, new Date());
+    expect(res).toEqual({
+      attemptId: attemptObjId.toString(),
+      status: "submitted",
+      submittedAt,
+      scores: {
+        listeningRaw: undefined,
+        listeningBand: undefined,
+        readingRaw: undefined,
+        readingBand: undefined,
+        writingTask1Band: undefined,
+        writingTask2Band: undefined,
+        writingBand: undefined,
+        overallBand: undefined,
+      },
+    });
   });
 });

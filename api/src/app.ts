@@ -47,14 +47,11 @@ app.get("/api/health", (_req, res) => {
   sendSuccess(res, { status: "ok", timestamp: new Date() });
 });
 
-// ⚠️ RATE LIMITING ĐÃ ĐƯỢC GỠ theo yêu cầu chủ dự án (2026-10-14):
-// không còn giới hạn tần suất cho /api/auth/login, /api/auth/register,
-// /api/auth/refresh và toàn bộ /api. Hệ quả: không còn lớp chống brute-force
-// mật khẩu và DoS nhẹ ở tầng ứng dụng.
-// Middleware `common/middlewares/rateLimiter.ts` (+ test) vẫn được giữ nguyên;
-// để bật lại, chỉ cần import và mount như cũ:
-//   app.use("/api/auth/login", createRateLimiter(10, 60_000, { skipSuccessfulRequests: true }));
-//   app.use("/api", createRateLimiter(1200, 60_000));
+// Rate limiting policy:
+// Global `/api`, `/api/auth/register`, and `/api/auth/refresh` rate limiting are
+// disabled at the application layer (delegated to WAF/reverse proxy), while
+// `POST /api/auth/login` keeps `authLimiter` mounted in `auth.routes.ts`
+// (20 failed attempts/min/IP with `skipSuccessfulRequests: true`).
 
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);

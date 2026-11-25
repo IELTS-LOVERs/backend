@@ -1,11 +1,13 @@
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BadRequestError, ForbiddenError } from "../../common/errors/AppError.js";
 import { ExamEventModel } from "../anti-cheat/exam-event.model.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
+import { MediaModel } from "../media/media.model.js";
+import * as minioConfig from "../../config/minio.js";
 import { ExamModel } from "./exam.model.js";
 import { canStudentAccessExam } from "./exam.access.js";
 import {
@@ -1258,6 +1260,7 @@ describe("editing live exams", () => {
   it("updates published content, keeps the status and bumps the revision", async () => {
     const mockExam = buildLiveExam();
     vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce(null as never);
 
     await update(
       examId.toString(),
@@ -1277,6 +1280,7 @@ describe("editing live exams", () => {
   it("updates a closed exam and keeps it closed", async () => {
     const mockExam = buildLiveExam({ status: "closed" });
     vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce(null as never);
 
     await update(
       examId.toString(),
@@ -1340,6 +1344,7 @@ describe("editing live exams", () => {
   it("starts the revision at 1 when the exam has no revision yet", async () => {
     const mockExam = buildLiveExam({ contentRevision: undefined });
     vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce(null as never);
 
     await update(
       examId.toString(),
@@ -1405,6 +1410,397 @@ describe("editing live exams", () => {
 
     expect(mockExam.contentRevision).toBe(5);
     expect(mockExam.save).not.toHaveBeenCalled();
+  });
+
+  it("blocks sections/content edits on a published exam when attempts exist (BE-HIGH-04)", async () => {
+    const mockExam = buildLiveExam();
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+
+    await expect(
+      update(
+        examId.toString(),
+        { sections: inputSections("Q1 edited key") },
+        teacherId.toString(),
+        "teacher"
+      )
+    ).rejects.toMatchObject({ errorCode: "EXAM_CANNOT_EDIT_PUBLISHED" });
+
+    expect(mockExam.save).not.toHaveBeenCalled();
+    expect(mockExam.contentRevision).toBe(5);
+  });
+
+  it("blocks durationMinutes edits on published or closed exams (BE-HIGH-04)", async () => {
+    const mockExam = buildLiveExam({ status: "published", durationMinutes: 60 });
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+
+    await expect(
+      update(
+        examId.toString(),
+        { durationMinutes: 45 },
+        teacherId.toString(),
+        "teacher"
+      )
+    ).rejects.toMatchObject({ errorCode: "EXAM_CANNOT_EDIT_PUBLISHED" });
+
+    expect(mockExam.save).not.toHaveBeenCalled();
+  });
+
+  it("blocks listeningAudioMediaId changes via updateMetadata when published exam has attempts (BE-HIGH-04)", async () => {
+    const oldAudioId = new mongoose.Types.ObjectId();
+    const newAudioId = new mongoose.Types.ObjectId();
+    const mockExam = buildLiveExam({
+      status: "published",
+      listeningAudioMediaId: oldAudioId,
+      contentRevision: 3,
+    });
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+
+    await expect(
+      updateMetadata(
+        examId.toString(),
+        { listeningAudioMediaId: newAudioId.toString() },
+        teacherId.toString(),
+        "teacher"
+      )
+    ).rejects.toMatchObject({ errorCode: "EXAM_CANNOT_EDIT_PUBLISHED" });
+
+    expect(mockExam.listeningAudioMediaId).toBe(oldAudioId);
+    expect(mockExam.contentRevision).toBe(3);
+    expect(mockExam.save).not.toHaveBeenCalled();
+  });
+
+  it("updates listeningAudioMediaId and bumps contentRevision via updateMetadata when published exam has 0 attempts (BE-HIGH-04)", async () => {
+    const newAudioId = new mongoose.Types.ObjectId();
+    const mockExam = buildLiveExam({
+      status: "published",
+      listeningAudioMediaId: undefined,
+      contentRevision: 3,
+    });
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce(null as never);
+
+    await updateMetadata(
+      examId.toString(),
+      { listeningAudioMediaId: newAudioId.toString() },
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(mockExam.listeningAudioMediaId?.toString()).toBe(newAudioId.toString());
+    expect(mockExam.contentRevision).toBe(4);
+    expect(mockExam.save).toHaveBeenCalled();
+  });
+
+  it("does not query attempts or bump contentRevision when updateMetadata passes the same listeningAudioMediaId", async () => {
+    const sameAudioId = new mongoose.Types.ObjectId();
+    const mockExam = buildLiveExam({
+      status: "published",
+      listeningAudioMediaId: sameAudioId,
+      contentRevision: 3,
+    });
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+    const existsSpy = vi.spyOn(AttemptModel, "exists");
+
+    await updateMetadata(
+      examId.toString(),
+      { listeningAudioMediaId: sameAudioId.toString(), title: "Renamed" },
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(existsSpy).not.toHaveBeenCalled();
+    expect(mockExam.contentRevision).toBe(3);
+    expect(mockExam.title).toBe("Renamed");
+    expect(mockExam.save).toHaveBeenCalled();
+  });
+});
+
+describe("BE-HIGH-04 kindChanged, clone, BE-MED-02, BE-MED-09, BE-HIGH-05", () => {
+  const teacherId = new mongoose.Types.ObjectId();
+  const examId = new mongoose.Types.ObjectId();
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("blocks kind change in update() when exam is not draft", async () => {
+    const mockExam = {
+      _id: examId,
+      createdBy: teacherId,
+      kind: "mock",
+      status: "published",
+      sections: [],
+      save: vi.fn(),
+    };
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+
+    await expect(
+      update(examId.toString(), { kind: "practice" }, teacherId.toString(), "teacher")
+    ).rejects.toMatchObject({ errorCode: "EXAM_KIND_IMMUTABLE" });
+  });
+
+  it("recomputes scoringMode and bandConversion when kind changes in update() and updateMetadata()", async () => {
+    const draftMock = {
+      _id: examId,
+      createdBy: teacherId,
+      kind: "mock",
+      status: "draft",
+      scoringMode: "band",
+      bandConversion: { mode: "auto", readingType: "academic" },
+      sections: [],
+      save: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(draftMock as never);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce(null as never);
+
+    await update(examId.toString(), { kind: "practice" }, teacherId.toString(), "teacher");
+    expect(draftMock.kind).toBe("practice");
+    expect(draftMock.scoringMode).toBe("raw");
+    expect(draftMock.bandConversion).toBeUndefined();
+
+    const draftPractice = {
+      _id: examId,
+      createdBy: teacherId,
+      kind: "practice",
+      status: "draft",
+      scoringMode: "raw",
+      bandConversion: undefined,
+      sections: [],
+      save: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(draftPractice as never);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null as never);
+    vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce(null as never);
+
+    await updateMetadata(
+      examId.toString(),
+      { kind: "mock" },
+      teacherId.toString(),
+      "teacher"
+    );
+    expect(draftPractice.kind).toBe("mock");
+    expect(draftPractice.scoringMode).toBe("band");
+    expect(draftPractice.bandConversion).toBeDefined();
+  });
+
+  it("clone copies bannerUrl and strips _id from questionGroups, questions, and vocabularyItems", async () => {
+    const oldGroupId = new mongoose.Types.ObjectId();
+    const oldQuestionId = new mongoose.Types.ObjectId();
+    const oldVocabId = new mongoose.Types.ObjectId();
+
+    const original = {
+      _id: examId,
+      title: "Original",
+      bannerUrl: "https://example.com/banner.png",
+      kind: "mock",
+      scoringMode: "band",
+      durationMinutes: 60,
+      sections: [
+        {
+          _id: new mongoose.Types.ObjectId(),
+          skill: "reading",
+          part: 1,
+          title: "Passage 1",
+          mediaIds: [],
+          questionGroups: [
+            {
+              _id: oldGroupId,
+              groupType: "short_answer",
+              instructions: "Answer",
+              config: {},
+              questions: [
+                {
+                  _id: oldQuestionId,
+                  questionNumber: 1,
+                  prompt: "Q1",
+                  acceptedAnswers: ["yes"],
+                  points: 1,
+                  mediaIds: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      postSubmissionResources: {
+        vocabularyItems: [
+          { _id: oldVocabId, word: "lucid", meaning: "rõ ràng" },
+        ],
+      },
+      createdBy: teacherId,
+    };
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(original as never);
+
+    let createdPayload: Record<string, unknown> | undefined;
+    vi.spyOn(ExamModel, "create").mockImplementationOnce((payload: unknown) => {
+      createdPayload = payload as Record<string, unknown>;
+      return {
+        _id: new mongoose.Types.ObjectId(),
+        title: (payload as { title: string }).title,
+        status: "draft",
+      } as never;
+    });
+
+    await clone(examId.toString(), teacherId.toString(), "teacher");
+
+    expect(createdPayload?.bannerUrl).toBe("https://example.com/banner.png");
+    const sections = createdPayload?.sections as Array<{
+      questionGroups: Array<{ _id?: unknown; questions: Array<{ _id?: unknown }> }>;
+    }>;
+    expect(sections[0].questionGroups[0]._id).toBeUndefined();
+    expect(sections[0].questionGroups[0].questions[0]._id).toBeUndefined();
+    const resources = createdPayload?.postSubmissionResources as {
+      vocabularyItems: Array<{ _id?: unknown; word: string }>;
+    };
+    expect(resources.vocabularyItems[0]._id).toBeUndefined();
+    expect(resources.vocabularyItems[0].word).toBe("lucid");
+  });
+
+  it("rejects publishing a multi-section exam with an empty questionGroups section (BE-MED-02)", async () => {
+    const mockExam = {
+      _id: examId,
+      createdBy: teacherId,
+      status: "draft",
+      kind: "mock",
+      durationMinutes: 60,
+      sections: [
+        {
+          skill: "listening",
+          part: 1,
+          title: "Part 1",
+          questionGroups: [
+            {
+              groupType: "short_answer",
+              config: {},
+              questions: [{ questionNumber: 1, acceptedAnswers: ["a"], points: 1 }],
+            },
+          ],
+        },
+        {
+          skill: "reading",
+          part: 1,
+          title: "Passage 1",
+          questionGroups: [],
+        },
+      ],
+      save: vi.fn(),
+    };
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
+
+    await expect(
+      publish(examId.toString(), teacherId.toString(), "teacher")
+    ).rejects.toMatchObject({ errorCode: "EXAM_SECTION_EMPTY" });
+  });
+
+  it("returns totalPages: 1 when exam list total is 0 (BE-MED-09)", async () => {
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        sort: vi.fn().mockReturnValueOnce({
+          skip: vi.fn().mockReturnValueOnce({
+            limit: vi.fn().mockResolvedValue([]),
+          }),
+        }),
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "countDocuments").mockResolvedValueOnce(0 as never);
+
+    const res = await list(teacherId.toString(), "teacher", { page: 1, limit: 20 });
+    expect(res.total).toBe(0);
+    expect(res.totalPages).toBe(1);
+  });
+
+  it("populates question-level media with originalName and keeps TeacherQuestionItem.mediaIds as 24-hex strings (BE-HIGH-05)", async () => {
+    const qMediaId = new mongoose.Types.ObjectId();
+    const qId = new mongoose.Types.ObjectId();
+    const gId = new mongoose.Types.ObjectId();
+    const sId = new mongoose.Types.ObjectId();
+
+    const populatedDoc = {
+      _id: qMediaId,
+      key: "images/chart-1.png",
+      type: "image",
+      originalName: "chart-1.png",
+    };
+
+    const examDoc = {
+      _id: examId,
+      title: "Media Exam",
+      durationMinutes: 60,
+      status: "published",
+      kind: "mock",
+      scoringMode: "band",
+      createdBy: teacherId,
+      sections: [
+        {
+          _id: sId,
+          skill: "writing",
+          part: 1,
+          title: "Task 1",
+          mediaIds: [],
+          questionGroups: [
+            {
+              _id: gId,
+              groupType: "writing_task_1",
+              instructions: "Describe the chart",
+              config: {},
+              questions: [
+                {
+                  _id: qId,
+                  questionNumber: 1,
+                  prompt: "Write 150 words",
+                  acceptedAnswers: [],
+                  points: 1,
+                  mediaIds: [populatedDoc],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      toObject() {
+        return this;
+      },
+    };
+
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(examDoc),
+    } as never);
+    vi.spyOn(MediaModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([populatedDoc]),
+    } as never);
+    vi.spyOn(minioConfig, "presignGetObject").mockResolvedValueOnce(
+      "https://cdn.example.com/presigned/chart-1.png"
+    );
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValue(0 as never);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null as never);
+
+    const detail = (await getById(
+      examId.toString(),
+      teacherId.toString(),
+      "teacher"
+    )) as {
+      sections: Array<{
+        questionGroups: Array<{
+          questions: Array<{ mediaIds: string[]; media?: Array<{ originalName: string; url: string }> }>;
+        }>;
+      }>;
+    };
+
+    const q = detail.sections[0].questionGroups[0].questions[0];
+    expect(q.mediaIds).toEqual([qMediaId.toString()]);
+    expect(q.media).toHaveLength(1);
+    expect(q.media?.[0]).toMatchObject({
+      id: qMediaId.toString(),
+      originalName: "chart-1.png",
+      url: "https://cdn.example.com/presigned/chart-1.png",
+    });
   });
 });
 

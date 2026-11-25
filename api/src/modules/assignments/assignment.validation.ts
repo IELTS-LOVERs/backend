@@ -1,11 +1,17 @@
 import { z } from "zod";
 
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
+function objectIdSchema(message: string) {
+  return z.string().regex(OBJECT_ID_REGEX, message);
+}
+
 export const CreateAssignmentSchema = z.object({
   body: z
     .object({
-      examId: z.string().min(1, "Thiếu ID đề thi"),
-      classId: z.string().min(1).optional(),
-      studentId: z.string().min(1).optional(),
+      examId: objectIdSchema("ID đề thi không hợp lệ"),
+      classId: objectIdSchema("ID lớp học không hợp lệ").optional(),
+      studentId: objectIdSchema("ID học sinh không hợp lệ").optional(),
       deadline: z.iso.datetime().optional(),
       maxAttempts: z.coerce.number().int().min(1).max(10).optional().default(1),
       shuffleQuestions: z.boolean().optional().default(false),
@@ -13,14 +19,17 @@ export const CreateAssignmentSchema = z.object({
     })
     .refine((data) => Boolean(data.classId || data.studentId), {
       message: "Cần chọn giao cho lớp (classId) hoặc học sinh (studentId)",
+    })
+    .refine((data) => !(data.classId && data.studentId), {
+      message: "Không thể giao đồng thời cho cả lớp và học sinh cụ thể",
     }),
 });
 
 export const UpdateAssignmentSchema = z.object({
-  params: z.object({ id: z.string().min(1, "Thiếu ID bài tập") }),
+  params: z.object({ id: objectIdSchema("ID bài tập không hợp lệ") }),
   body: z
     .object({
-      deadline: z.iso.datetime().optional(),
+      deadline: z.iso.datetime().nullable().optional(),
       status: z.enum(["active", "archived"]).optional(),
       maxAttempts: z.coerce.number().int().min(1).max(10).optional(),
       shuffleQuestions: z.boolean().optional(),
@@ -44,8 +53,9 @@ export type UpdateAssignmentBody = z.infer<typeof UpdateAssignmentSchema>["body"
 
 export const ListAssignmentsQuerySchema = z.object({
   query: z.object({
-    classId: z.string().optional(),
-    examId: z.string().optional(),
+    classId: objectIdSchema("ID lớp học không hợp lệ").optional(),
+    examId: objectIdSchema("ID đề thi không hợp lệ").optional(),
+    status: z.enum(["active", "archived"]).optional(),
     kind: z.enum(["practice", "mock"]).optional(),
     type: z.enum(["practice", "exam", "mock"]).optional(),
     page: z.coerce.number().int().min(1).default(1),
@@ -58,7 +68,7 @@ export type ListAssignmentsQuery = z.infer<typeof ListAssignmentsQuerySchema>["q
 // REQ-001: học sinh lọc bài tập của mình theo lớp, trạng thái nộp, và loại bài (luyện tập / đề thi).
 export const MyAssignmentsQuerySchema = z.object({
   query: z.object({
-    classId: z.string().min(1).optional(),
+    classId: objectIdSchema("ID lớp học không hợp lệ").optional(),
     status: z
       .enum(["all", "not_started", "in_progress", "submitted", "expired"])
       .optional(),

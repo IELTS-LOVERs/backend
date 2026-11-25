@@ -1,11 +1,15 @@
 import { z } from "zod";
 
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
 export const CatalogQuerySchema = z.object({
   query: z.object({
     collectionName: z.string().max(120).optional(),
     skill: z.enum(["listening", "reading", "writing"]).optional(),
     part: z.coerce.number().int().min(1).max(4).optional(),
     search: z.string().max(200).optional(),
+    page: z.coerce.number().int().min(1).optional(),
+    limit: z.coerce.number().int().min(1).max(200).optional(),
   }),
 });
 
@@ -22,7 +26,7 @@ export const HeatmapQuerySchema = z.object({
 
 export const WeeklyReportQuerySchema = z.object({
   params: z.object({
-    classId: z.string().min(1, "Thiếu ID lớp học"),
+    classId: z.string().regex(OBJECT_ID_REGEX, "Mã lớp học không hợp lệ"),
   }),
   query: z.object({
     weekStart: z.iso.date().optional(),

@@ -5,17 +5,16 @@ import {
   NotFoundError,
 } from "../../common/errors/AppError.js";
 import {
+  assertTeacherCanViewAttempt,
+  getTeacherAttemptScope,
+} from "../../common/utils/attempt-access.util.js";
+import {
   ANTI_CHEAT_FULLSCREEN_EXIT_THRESHOLD,
   ANTI_CHEAT_PASTE_THRESHOLD,
   ANTI_CHEAT_TAB_SWITCH_THRESHOLD,
+  EXAM_GRACE_PERIOD_SECONDS,
 } from "../../config/constants.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
-import { ExamModel } from "../exams/exam.model.js";
-import { AssignmentModel } from "../assignments/assignment.model.js";
-import {
-  assertTeacherOwnsAttempt,
-  canTeacherGradeAttempt,
-} from "../grading/grading.service.js";
 import { ExamEventModel } from "./exam-event.model.js";
 import type { LogExamEventBody } from "./anti-cheat.validation.js";
 
@@ -64,11 +63,15 @@ export async function logEvent(
     );
   }
 
-  if (attempt.status === "submitted") {
+  if (attempt.status === "submitted" || attempt.isSubmitting) {
     throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
   }
 
-  if (attempt.status === "expired") {
+  if (
+    attempt.status === "expired" ||
+    (attempt.expiresAt &&
+      Date.now() > attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000)
+  ) {
     throw new ForbiddenError(
       "EXAM_EXPIRED",
       "Thời gian làm bài thi đã kết thúc. Không thể ghi nhận sự kiện."
@@ -237,7 +240,7 @@ export async function getAttemptEvents(
       );
     }
   } else {
-    assertTeacherOwnsAttempt(attempt, user.id, user.role);
+    await assertTeacherCanViewAttempt(attempt, user.id, user.role);
   }
 
   const rawEvents = await ExamEventModel.find({ attemptId: attempt._id }).sort({
@@ -282,39 +285,23 @@ export async function getSuspiciousAttempts(
 ): Promise<SuspiciousReportResult> {
   const query: Record<string, unknown> = { suspicious: true };
 
-  if (role !== "admin" && mongoose.connection.readyState === 1) {
-    try {
-      const [teacherExams, teacherAssignments] = await Promise.all([
-        ExamModel.find({ createdBy: userId }).select("_id").lean(),
-        AssignmentModel.find({ teacherId: userId }).select("_id").lean(),
-      ]);
-
-      const teacherExamIds = (teacherExams ?? []).map((e) => e._id);
-      const teacherAssignmentIds = (teacherAssignments ?? []).map((a) => a._id);
-
-      query.$or = [
-        { examId: { $in: teacherExamIds } },
-        { assignmentId: { $in: teacherAssignmentIds } },
-      ];
-    } catch {
-      // Fallback to post-query filter
+  if (role !== "admin") {
+    const { scopeOr } = await getTeacherAttemptScope(userId);
+    if (scopeOr.length === 0) {
+      return { items: [], total: 0 };
     }
+    query.$or = scopeOr;
   }
 
-  const attemptsQuery = AttemptModel.find(query)
+  const attempts = await AttemptModel.find(query)
+    .select("_id examId studentId assignmentId submittedAt updatedAt")
     .populate("examId", "title createdBy")
     .populate("studentId", "fullName email")
     .populate("assignmentId", "teacherId")
     .sort({ updatedAt: -1 })
     .limit(limit);
 
-  const attempts = await attemptsQuery;
-
-  const visible = attempts.filter((attempt) =>
-    canTeacherGradeAttempt(attempt, userId, role)
-  );
-
-  const attemptIds = visible.map((attempt) => attempt._id);
+  const attemptIds = attempts.map((attempt) => attempt._id);
 
   const eventCounts =
     attemptIds.length > 0
@@ -341,7 +328,7 @@ export async function getSuspiciousAttempts(
     countsByAttempt.set(key, bucket);
   }
 
-  const items: SuspiciousAttemptReport[] = visible
+  const items: SuspiciousAttemptReport[] = attempts
     .map((attempt) => {
       const exam = attempt.examId as unknown as { title?: string } | null;
       const student = attempt.studentId as unknown as {

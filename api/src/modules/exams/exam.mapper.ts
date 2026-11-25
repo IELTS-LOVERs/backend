@@ -6,7 +6,11 @@ import {
   normalizeBandConversion,
   validateBandConversion,
 } from "../../common/utils/band-conversion.js";
-import { getGroupConfigImageId } from "../attempts/attempt.service.js";
+import {
+  getGroupConfigImageId,
+  getPresignedMediaMeta,
+  toCandidateMediaItem,
+} from "../attempts/attempt-candidate.builder.js";
 import type { CandidateMediaItem } from "../attempts/attempt.types.js";
 import { mediaKeyFromUrl, publicObjectUrl } from "../../config/minio.js";
 import type { SkillType, QuestionGroupType } from "../questions/question.model.js";
@@ -131,11 +135,6 @@ export function getDefaultSectionTitle(skill: SkillType, part: number): string {
   return `Part ${part}`;
 }
 
-/** Check if a section uses the new questionGroups format */
-export function sectionUsesGroups(section: IExamSection): boolean {
-  return Array.isArray(section.questionGroups) && section.questionGroups.length > 0;
-}
-
 export function toSafeObjectId(id: unknown): Types.ObjectId | undefined {
   if (!id) return undefined;
   const str = String(id).trim();
@@ -256,7 +255,15 @@ export function examContentSignature(sections: IExamSection[] | undefined): stri
   );
 }
 
-export function serializeQuestionItem(item: IQuestionItem): SerializedQuestionItem {
+export function serializeQuestionItem(
+  item: IQuestionItem,
+  mediaUrlMap?: Map<string, string>
+): SerializedQuestionItem {
+  const mediaIds = (item.mediaIds ?? []).map(extractMediaId).filter(Boolean);
+  const media = (item.mediaIds ?? [])
+    .map((m) => toCandidateMediaItem(m, mediaUrlMap))
+    .filter((m): m is CandidateMediaItem => m !== null);
+
   return {
     id: item._id?.toString() ?? "",
     questionNumber: item.questionNumber,
@@ -265,7 +272,8 @@ export function serializeQuestionItem(item: IQuestionItem): SerializedQuestionIt
     acceptedAnswers: item.acceptedAnswers ?? [],
     points: item.points ?? 1,
     explanation: item.explanation ?? null,
-    mediaIds: (item.mediaIds ?? []).map((id) => id?.toString() ?? "").filter(Boolean),
+    mediaIds,
+    media,
   };
 }
 
@@ -275,9 +283,19 @@ export function serializeQuestionGroup(
 ): SerializedQuestionGroup {
   const imageId = getGroupConfigImageId(group);
   const imageUrl = imageId ? mediaUrlMap?.get(imageId) : undefined;
+  const imageMeta = imageId
+    ? getPresignedMediaMeta(mediaUrlMap, imageId)
+    : undefined;
   const media: CandidateMediaItem[] =
     imageId && imageUrl
-      ? [{ id: imageId, url: imageUrl, type: "image", originalName: "" }]
+      ? [
+          {
+            id: imageId,
+            url: imageUrl,
+            type: imageMeta?.type ?? "image",
+            originalName: imageMeta?.originalName ?? "",
+          },
+        ]
       : [];
 
   return {
@@ -287,7 +305,9 @@ export function serializeQuestionGroup(
     ...(group.instructionsDoc ? { instructionsDoc: group.instructionsDoc } : {}),
     config: group.config ?? {},
     media,
-    questions: (group.questions ?? []).map(serializeQuestionItem),
+    questions: (group.questions ?? []).map((item) =>
+      serializeQuestionItem(item, mediaUrlMap)
+    ),
   };
 }
 

@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
-import { ForbiddenError } from "../../common/errors/AppError.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { BadRequestError, ForbiddenError } from "../../common/errors/AppError.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
@@ -11,6 +11,10 @@ import {
   getExamAnalytics,
   getStudentProgress,
 } from "./analytics.service.js";
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("getExamAnalytics", () => {
   const teacherId = new mongoose.Types.ObjectId();
@@ -98,6 +102,160 @@ describe("getExamAnalytics", () => {
     ]);
     expect(result.averageOverallBand).toBe(6.8);
   });
+
+  it("rejects invalid examId with BadRequestError", async () => {
+    await expect(
+      getExamAnalytics("not-an-id", teacherId.toString(), "teacher")
+    ).rejects.toThrow(BadRequestError);
+  });
+
+  it("streams resultDetails via cursor, excludes writing from sections & hardestQuestions, respects wordLimit, and preserves removed question prompts", async () => {
+    const wq1 = new mongoose.Types.ObjectId();
+    const removedQ = new mongoose.Types.ObjectId();
+    const group1Id = new mongoose.Types.ObjectId();
+
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: examId,
+          title: "Full Mock",
+          status: "published",
+          createdBy: teacherId,
+          sections: [
+            {
+              skill: "listening",
+              part: 1,
+              title: "Part 1",
+              questionGroups: [
+                {
+                  _id: group1Id,
+                  groupType: "form_completion",
+                  config: { maxWords: 1 },
+                  questions: [
+                    {
+                      _id: q1,
+                      questionNumber: 1,
+                      prompt: "Q1",
+                      acceptedAnswers: ["London"],
+                      points: 1,
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              skill: "writing",
+              part: 2,
+              title: "Task 2",
+              questionGroups: [
+                {
+                  groupType: "writing_task_2",
+                  config: {},
+                  questions: [
+                    {
+                      _id: wq1,
+                      questionNumber: 1,
+                      prompt: "Write essay",
+                      acceptedAnswers: [],
+                      points: 1,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    } as never);
+
+    async function* attemptCursor() {
+      // Snapshot attempt: q1 wrong (wordLimit rejected), writing detail excluded, removedQ preserved
+      yield {
+        _id: new mongoose.Types.ObjectId(),
+        scores: { overallBand: 7.0 },
+        resultDetails: [
+          {
+            questionId: q1,
+            questionNumber: 1,
+            groupType: "form_completion",
+            skill: "listening",
+            studentAnswer: "London",
+            acceptedAnswers: ["London"],
+            isCorrect: true,
+            prompt: "Q1",
+          },
+          {
+            questionId: removedQ,
+            questionNumber: 2,
+            groupType: "form_completion",
+            skill: "listening",
+            studentAnswer: "Wrong",
+            acceptedAnswers: ["Right"],
+            isCorrect: false,
+            prompt: "Legacy Removed Question",
+          },
+          {
+            questionId: wq1,
+            questionNumber: 1,
+            groupType: "writing_task_2",
+            skill: "writing",
+            studentAnswer: "My essay...",
+            acceptedAnswers: [],
+            isCorrect: false,
+            prompt: "Write essay",
+          },
+        ],
+      };
+      // Legacy attempt without resultDetails: falls back to buildResultDetails with maxWords=1 enforced!
+      yield {
+        _id: new mongoose.Types.ObjectId(),
+        scores: { overallBand: 6.0 },
+        answers: [
+          { questionId: q1, value: "London city" }, // exceeds maxWords: 1 -> wrong!
+          { questionId: wq1, value: "Essay 2" },
+        ],
+      };
+    }
+
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockReturnValue({
+          cursor: () => attemptCursor(),
+        }),
+      }),
+    } as never);
+
+    const result = await getExamAnalytics(
+      examId.toString(),
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(result.totalAttempts).toBe(2);
+    expect(result.averageOverallBand).toBe(6.5);
+    // Writing section must NOT appear in objective sections
+    expect(result.sections).toHaveLength(1);
+    expect(result.sections[0].skill).toBe("listening");
+    // q1 answered twice (1 right, 1 wordLimit-rejected), removedQ answered once (wrong) -> 1/3
+    expect(result.sections[0].answered).toBe(3);
+    expect(result.sections[0].correct).toBe(1);
+    expect(result.sections[0].accuracy).toBeCloseTo(1 / 3);
+    // Writing question must NOT appear in hardestQuestions; removedQ keeps snapshot prompt
+    expect(result.hardestQuestions.map((q) => q.questionId)).not.toContain(
+      wq1.toString()
+    );
+    const removedEntry = result.hardestQuestions.find(
+      (q) => q.questionId === removedQ.toString()
+    );
+    expect(removedEntry?.prompt).toBe("Legacy Removed Question");
+    expect(removedEntry?.accuracy).toBe(0);
+
+    const q1Entry = result.hardestQuestions.find(
+      (q) => q.questionId === q1.toString()
+    );
+    expect(q1Entry?.answered).toBe(2);
+    expect(q1Entry?.correct).toBe(1);
+  });
 });
 
 describe("getClassAnalytics", () => {
@@ -149,6 +307,93 @@ describe("getClassAnalytics", () => {
     expect(result.students[0].overall).toBe(6.5);
     expect(result.classAverages.listening).toBe(7);
     expect(result.classAverages.overall).toBe(6.5);
+  });
+
+  it("rejects invalid classId and early-returns for empty classes", async () => {
+    await expect(
+      getClassAnalytics("bad-class-id", teacherId.toString(), "teacher")
+    ).rejects.toThrow(BadRequestError);
+
+    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
+      _id: classId,
+      name: "Empty Class",
+      code: "EMPTY",
+      teacherId,
+      students: [],
+    } as never);
+    const userFindSpy = vi.spyOn(UserModel, "find");
+    const attemptFindSpy = vi.spyOn(AttemptModel, "find");
+
+    const result = await getClassAnalytics(
+      classId.toString(),
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(result).toEqual({
+      class: { id: classId.toString(), name: "Empty Class", code: "EMPTY" },
+      totalStudents: 0,
+      classAverages: { listening: null, reading: null, writing: null, overall: null },
+      students: [],
+    });
+    expect(userFindSpy).not.toHaveBeenCalled();
+    expect(attemptFindSpy).not.toHaveBeenCalled();
+  });
+
+  it("streams class attempts via cursor and preserves ClassStudentRow[]", async () => {
+    const s2 = new mongoose.Types.ObjectId();
+    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
+      _id: classId,
+      name: "IELTS 10B",
+      code: "XYZ",
+      teacherId,
+      students: [studentId, s2],
+    } as never);
+    vi.spyOn(UserModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([
+          { _id: studentId, fullName: "One", email: "1@test.com" },
+          { _id: s2, fullName: "Two", email: "2@test.com" },
+        ]),
+      }),
+    } as never);
+
+    async function* attemptCursor() {
+      yield { studentId, scores: { writingBand: 6.5, overallBand: 6.5 } };
+    }
+
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockReturnValue({
+          cursor: () => attemptCursor(),
+        }),
+      }),
+    } as never);
+
+    const result = await getClassAnalytics(
+      classId.toString(),
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(result.students).toEqual([
+      {
+        student: { id: studentId.toString(), fullName: "One", email: "1@test.com" },
+        attempts: 1,
+        listening: null,
+        reading: null,
+        writing: 6.5,
+        overall: 6.5,
+      },
+      {
+        student: { id: s2.toString(), fullName: "Two", email: "2@test.com" },
+        attempts: 0,
+        listening: null,
+        reading: null,
+        writing: null,
+        overall: null,
+      },
+    ]);
   });
 });
 
@@ -326,5 +571,39 @@ describe("getStudentProgress", () => {
       percentage: 92,
     });
     expect(result.latest.overall).toBe(6.5);
+  });
+
+  it("throws 400 STUDENT_ID_REQUIRED when teacher or admin omits studentId", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toString();
+
+    await expect(
+      getStudentProgress({ id: teacherId, role: "teacher" }, {})
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      errorCode: "STUDENT_ID_REQUIRED",
+    });
+
+    await expect(
+      getStudentProgress({ id: teacherId, role: "admin" }, { studentId: "   " })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      errorCode: "STUDENT_ID_REQUIRED",
+    });
+  });
+
+  it("throws 400 INVALID_STUDENT_ID before checking teacher scope when studentId is malformed", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toString();
+    const classExistsSpy = vi.spyOn(ClassModel, "exists");
+
+    await expect(
+      getStudentProgress(
+        { id: teacherId, role: "teacher" },
+        { studentId: "not-an-object-id" }
+      )
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      errorCode: "INVALID_STUDENT_ID",
+    });
+    expect(classExistsSpy).not.toHaveBeenCalled();
   });
 });

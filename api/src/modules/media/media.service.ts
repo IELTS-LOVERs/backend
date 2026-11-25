@@ -13,8 +13,11 @@ import {
   publicObjectUrl,
 } from "../../config/minio.js";
 import { logger } from "../../common/utils/logger.js";
+import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { CollectionModel } from "../collections/collection.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { QuestionModel } from "../questions/question.model.js";
+import { UserModel } from "../users/user.model.js";
 import { MediaModel, type MediaType } from "./media.model.js";
 import type {
   ListMediaQuery,
@@ -23,6 +26,9 @@ import type {
 } from "./media.validation.js";
 
 export const PRESIGN_EXPIRES_IN_SECONDS = 15 * 60;
+export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
+const MAGIC_HEADER_BYTES = 64;
 
 /** TTL for media-library preview URLs, used only when the bucket is private. */
 const MEDIA_GET_URL_EXPIRES_IN_SECONDS = 15 * 60;
@@ -31,12 +37,14 @@ export interface PresignedUploadResult {
   mediaId: string;
   uploadUrl: string;
   publicUrl: string;
+  previewUrl: string;
   expiresInSeconds: number;
 }
 
 export interface ConfirmUploadResult {
   id: string;
   status: "confirmed";
+  previewUrl: string;
 }
 
 export interface MediaListItem {
@@ -94,7 +102,7 @@ async function signAndCreateMediaRecord(params: {
 }): Promise<PresignedUploadResult> {
   // The DB insert and URL signing are independent. Running them together saves
   // one round-trip before the browser can start the actual file upload.
-  const [media, uploadUrl] = await Promise.all([
+  const [media, uploadUrl, previewUrl] = await Promise.all([
     MediaModel.create({
       bucket: env.MINIO_BUCKET,
       key: params.key,
@@ -111,6 +119,7 @@ async function signAndCreateMediaRecord(params: {
       params.key,
       PRESIGN_EXPIRES_IN_SECONDS
     ),
+    resolveMediaKeyUrl(params.key),
   ]);
 
   logger.info("media.presigned", {
@@ -125,6 +134,7 @@ async function signAndCreateMediaRecord(params: {
     // Permanent public URL: this value gets persisted (exam.bannerUrl, …), so it
     // must not be a presigned URL that expires minutes after upload.
     publicUrl: publicObjectUrl(params.key)!,
+    previewUrl,
     expiresInSeconds: PRESIGN_EXPIRES_IN_SECONDS,
   };
 }
@@ -197,6 +207,148 @@ export async function resolveMediaUrlsByIds(
   return urlMap;
 }
 
+export function normalizeUploadedContentType(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const base = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!base || base === "application/octet-stream" || base === "binary/octet-stream") {
+    return null;
+  }
+  switch (base) {
+    case "audio/mp3":
+    case "audio/x-mpeg":
+      return "audio/mpeg";
+    case "audio/x-wav":
+    case "audio/wave":
+    case "audio/vnd.wave":
+      return "audio/wav";
+    case "image/jpg":
+    case "image/pjpeg":
+      return "image/jpeg";
+    default:
+      return base;
+  }
+}
+
+export function matchesMagicBytes(mimeType: string, buf: Buffer): boolean {
+  switch (mimeType) {
+    case "image/png":
+      return (
+        buf.length >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    case "image/jpeg":
+      return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case "image/webp":
+      return (
+        buf.length >= 12 &&
+        buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+        buf.subarray(8, 12).toString("ascii") === "WEBP"
+      );
+    case "audio/wav":
+      return (
+        buf.length >= 12 &&
+        buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+        buf.subarray(8, 12).toString("ascii") === "WAVE"
+      );
+    case "audio/mpeg": {
+      if (buf.length < 2) return false;
+      // ID3v2 header: "ID3" + 2-byte version (< 0xff) + flags (lower 4 bits 0) + 4 synchsafe size bytes (< 0x80)
+      if (
+        buf.length >= 10 &&
+        buf[0] === 0x49 &&
+        buf[1] === 0x44 &&
+        buf[2] === 0x33 &&
+        buf[3] < 0xff &&
+        buf[4] < 0xff &&
+        (buf[5] & 0x0f) === 0 &&
+        buf[6] < 0x80 &&
+        buf[7] < 0x80 &&
+        buf[8] < 0x80 &&
+        buf[9] < 0x80
+      ) {
+        return true;
+      }
+      // Allow leading NUL padding before raw MPEG Layer II/III frame sync (rejects UTF-16 LE BOM 0xff 0xfe)
+      let offset = 0;
+      while (offset < buf.length && buf[offset] === 0x00) {
+        offset += 1;
+      }
+      if (offset + 1 >= buf.length) return false;
+      const b0 = buf[offset];
+      const b1 = buf[offset + 1];
+      const layerBits = b1 & 0x06;
+      return (
+        b0 === 0xff &&
+        (b1 & 0xe0) === 0xe0 &&
+        (layerBits === 0x02 || layerBits === 0x04) &&
+        (b1 & 0x18) !== 0x08
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+async function readPartialObjectHeader(key: string, length: number): Promise<Buffer> {
+  const stream = await minioClient.getPartialObject(env.MINIO_BUCKET, key, 0, length);
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener("data", onData);
+      stream.removeListener("end", onEnd);
+      stream.removeListener("close", onEnd);
+      stream.removeListener("error", onError);
+      if (typeof stream.destroy === "function") {
+        stream.destroy();
+      }
+      if (err) {
+        reject(err);
+      } else {
+        resolve(Buffer.concat(chunks, total).subarray(0, length));
+      }
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      chunks.push(buf);
+      total += buf.length;
+      if (total >= length) {
+        finish();
+      }
+    };
+
+    const onEnd = () => finish();
+    const onError = (err: unknown) => finish(err);
+
+    stream.on("data", onData);
+    stream.once("end", onEnd);
+    stream.once("close", onEnd);
+    stream.once("error", onError);
+  });
+}
+
+async function removeInvalidObjectAndThrow(key: string, message: string): Promise<never> {
+  await minioClient.removeObject(env.MINIO_BUCKET, key).catch((err: unknown) => {
+    logger.warn("media.invalid_cleanup_failed", {
+      key,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  });
+  throw new BadRequestError("MEDIA_INVALID_FILE", message);
+}
+
 export async function confirmUpload(
   mediaId: string,
   userId: string
@@ -214,8 +366,9 @@ export async function confirmUpload(
     );
   }
 
+  let stat: { size?: number; metaData?: Record<string, unknown> };
   try {
-    await minioClient.statObject(env.MINIO_BUCKET, media.key);
+    stat = await minioClient.statObject(env.MINIO_BUCKET, media.key);
   } catch {
     throw new BadRequestError(
       "MEDIA_NOT_UPLOADED",
@@ -223,12 +376,56 @@ export async function confirmUpload(
     );
   }
 
+  const maxBytes = media.key.startsWith("avatars/")
+    ? MAX_AVATAR_BYTES
+    : MAX_MEDIA_BYTES;
+
+  if (
+    typeof stat.size !== "number" ||
+    !Number.isFinite(stat.size) ||
+    stat.size <= 0 ||
+    stat.size > maxBytes
+  ) {
+    await removeInvalidObjectAndThrow(
+      media.key,
+      `Kích thước file không hợp lệ (tối đa ${Math.round(maxBytes / (1024 * 1024))}MB).`
+    );
+  }
+
+  const uploadedMime = normalizeUploadedContentType(stat.metaData?.["content-type"]);
+  if (uploadedMime !== null && uploadedMime !== media.mimeType) {
+    await removeInvalidObjectAndThrow(
+      media.key,
+      "Định dạng Content-Type của file không khớp với thông tin đã đăng ký."
+    );
+  }
+
+  let headerBytes: Buffer;
+  try {
+    headerBytes = await readPartialObjectHeader(media.key, MAGIC_HEADER_BYTES);
+  } catch {
+    return removeInvalidObjectAndThrow(
+      media.key,
+      "Không thể kiểm tra nội dung file đã tải lên."
+    );
+  }
+
+  if (!matchesMagicBytes(media.mimeType, headerBytes)) {
+    await removeInvalidObjectAndThrow(
+      media.key,
+      "Nội dung file không khớp với định dạng media cho phép."
+    );
+  }
+
+  media.size = stat.size as number;
   media.status = "confirmed";
   await media.save();
 
-  logger.info("media.confirmed", { mediaId, userId, key: media.key });
+  const previewUrl = await resolveMediaKeyUrl(media.key);
 
-  return { id: mediaId, status: "confirmed" };
+  logger.info("media.confirmed", { mediaId, userId, key: media.key, size: media.size });
+
+  return { id: mediaId, status: "confirmed", previewUrl };
 }
 
 export async function listMedia(
@@ -307,7 +504,9 @@ export async function deleteMedia(
     );
   }
 
-  const [usedByQuestion, usedByExam] = await Promise.all([
+  const keyRegex = new RegExp(`(?:^|/)${escapeRegExp(media.key)}(?:\\?|$)`);
+
+  const [usedByQuestion, usedByExam, usedByUserAvatar, usedByCollection] = await Promise.all([
     QuestionModel.exists({
       $or: [
         { "questions.mediaIds": media._id },
@@ -321,21 +520,29 @@ export async function deleteMedia(
         { "sections.mediaIds": media._id },
         { "sections.questionGroups.questions.mediaIds": media._id },
         { "sections.questionGroups.config.imageMediaId": media._id.toString() },
+        { bannerUrl: keyRegex },
+        { "postSubmissionResources.solutionVideoUrl": keyRegex },
+        { "postSubmissionResources.solutionDocumentUrl": keyRegex },
       ],
     }),
+    UserModel.exists({ avatarMediaId: media._id }),
+    CollectionModel.exists({ bannerUrl: keyRegex }),
   ]);
 
-  if (usedByQuestion || usedByExam) {
+  if (usedByQuestion || usedByExam || usedByUserAvatar || usedByCollection) {
     throw new BadRequestError(
       "MEDIA_IN_USE",
-      "Không thể xóa media đang được câu hỏi hoặc đề thi sử dụng."
+      "Không thể xóa media đang được sử dụng bởi câu hỏi, đề thi, bộ đề hoặc ảnh đại diện."
     );
   }
 
   try {
     await minioClient.removeObject(env.MINIO_BUCKET, media.key);
-  } catch {
-    // MinIO object might already be gone
+  } catch (err) {
+    logger.warn("media.remove_object_failed", {
+      key: media.key,
+      message: err instanceof Error ? err.message : String(err),
+    });
   }
 
   await MediaModel.findByIdAndDelete(id);

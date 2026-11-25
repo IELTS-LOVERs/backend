@@ -1,7 +1,11 @@
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { assertOwnership } from "../../common/utils/ownership.util.js";
 import mongoose, { type Types } from "mongoose";
 import { BadRequestError, ConflictError, NotFoundError } from "../../common/errors/AppError.js";
+import { env } from "../../config/env.js";
+import { mediaKeyFromUrl, normalizeBannerUrl, toStoredBannerUrl } from "../../config/minio.js";
 import { ExamModel } from "../exams/exam.model.js";
+import { resolveMediaKeyUrl } from "../media/media.service.js";
 import {
   CollectionModel,
   type ICollection,
@@ -87,6 +91,88 @@ export interface CollectionDetailResponse {
   }>;
 }
 
+function collectionNameExactRegex(name: string): RegExp {
+  return new RegExp(`^${escapeRegExp(name.trim())}$`, "i");
+}
+
+interface CollectionExamStats {
+  totalExams: number;
+  readingCount: number;
+  listeningCount: number;
+  writingCount: number;
+}
+
+function buildCollectionStatsMap(
+  examStats: Array<{
+    _id?: unknown;
+    totalExams?: number;
+    readingCount?: number;
+    listeningCount?: number;
+    writingCount?: number;
+  }>
+): Map<string, CollectionExamStats> {
+  const statsMap = new Map<string, CollectionExamStats>();
+  for (const stat of examStats) {
+    if (!stat._id) continue;
+    const key = String(stat._id).trim().toLowerCase();
+    if (!key) continue;
+
+    const existing = statsMap.get(key) ?? {
+      totalExams: 0,
+      readingCount: 0,
+      listeningCount: 0,
+      writingCount: 0,
+    };
+    existing.totalExams += stat.totalExams || 0;
+    existing.readingCount += stat.readingCount || 0;
+    existing.listeningCount += stat.listeningCount || 0;
+    existing.writingCount += stat.writingCount || 0;
+    statsMap.set(key, existing);
+  }
+  return statsMap;
+}
+
+async function resolveBannerUrl(url: string | null | undefined): Promise<string | undefined> {
+  if (!url) return undefined;
+  if (env.MINIO_BUCKET_POLICY === "private") {
+    const key = mediaKeyFromUrl(url);
+    if (key) {
+      return await resolveMediaKeyUrl(key);
+    }
+  }
+  return normalizeBannerUrl(url) ?? undefined;
+}
+
+async function assertOwnedExams(
+  examIds: string[],
+  userId: string,
+  role: string
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(examIds));
+  if (uniqueIds.length === 0) return;
+
+  for (const id of uniqueIds) {
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      throw new BadRequestError("INVALID_EXAM_ID", "ID bài thi không hợp lệ.");
+    }
+  }
+
+  const exams = await ExamModel.find({
+    _id: { $in: uniqueIds.map((id) => new mongoose.Types.ObjectId(id)) },
+  })
+    .select("_id createdBy")
+    .lean()
+    .exec();
+
+  if (exams.length !== uniqueIds.length) {
+    throw new NotFoundError("Không tìm thấy bài thi.");
+  }
+
+  for (const exam of exams) {
+    assertOwnership(exam, userId, role);
+  }
+}
+
 export async function listCollections(
   _userId: string,
   _role: string,
@@ -121,106 +207,108 @@ export async function listCollections(
       "_id name parentId description bannerUrl orderIndex isPremium createdAt updatedAt"
     );
   }
+  if (typeof (findQuery as { collation?: unknown }).collation === "function") {
+    findQuery = (
+      findQuery as {
+        collation: (opts: { locale: string; numericOrdering: boolean }) => typeof findQuery;
+      }
+    ).collation({ locale: "vi", numericOrdering: true });
+  }
 
-  const [rawDocs, total] = await Promise.all([
+  const [pagedDocs, total] = await Promise.all([
     findQuery
-      .sort({ orderIndex: 1, createdAt: -1 })
+      .sort({ orderIndex: 1, name: 1, createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
       .lean()
       .exec(),
 
     CollectionModel.countDocuments(filter).exec(),
   ]);
 
-  // Natural sort by name if orderIndex is same
-  const collator = new Intl.Collator("vi", { numeric: true, sensitivity: "base" });
-  rawDocs.sort((a, b) => {
-    if (a.orderIndex !== b.orderIndex) {
-      return a.orderIndex - b.orderIndex;
-    }
-    return collator.compare(a.name, b.name);
-  });
+  if (pagedDocs.length === 0) {
+    return {
+      collections: [],
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit) || 1,
+    };
+  }
 
-  const pagedDocs = rawDocs.slice(skip, skip + limit);
-
-  // Aggregate children count for each doc
+  // Aggregate children count and exam stats for current page
   const docIds = pagedDocs.map((doc) => doc._id);
-  const childCounts = await CollectionModel.aggregate([
-    { $match: { parentId: { $in: docIds } } },
-    { $group: { _id: "$parentId", count: { $sum: 1 } } },
+  const collectionRegexes = pagedDocs.map((doc) => collectionNameExactRegex(doc.name));
+
+  const [childCounts, examStats] = await Promise.all([
+    CollectionModel.aggregate([
+      { $match: { parentId: { $in: docIds } } },
+      { $group: { _id: "$parentId", count: { $sum: 1 } } },
+    ]),
+    ExamModel.aggregate([
+      {
+        $match: {
+          "curriculum.collectionName": { $in: collectionRegexes },
+        },
+      },
+      {
+        $project: {
+          collectionName: "$curriculum.collectionName",
+          skills: "$sections.skill",
+        },
+      },
+      {
+        $group: {
+          _id: "$collectionName",
+          totalExams: { $sum: 1 },
+          readingCount: {
+            $sum: { $cond: [{ $in: ["reading", "$skills"] }, 1, 0] },
+          },
+          listeningCount: {
+            $sum: { $cond: [{ $in: ["listening", "$skills"] }, 1, 0] },
+          },
+          writingCount: {
+            $sum: { $cond: [{ $in: ["writing", "$skills"] }, 1, 0] },
+          },
+        },
+      },
+    ]),
   ]);
+
   const childCountMap = new Map<string, number>();
   for (const item of childCounts) {
     childCountMap.set(String(item._id), item.count);
   }
 
-  // Aggregate exam counts per collection
-  const collectionNames = pagedDocs.map((doc) => doc.name);
-  const examStats = await ExamModel.aggregate([
-    {
-      $match: {
-        "curriculum.collectionName": { $in: collectionNames },
-      },
-    },
-    {
-      $project: {
-        collectionName: "$curriculum.collectionName",
-        skills: "$sections.skill",
-      },
-    },
-    {
-      $group: {
-        _id: "$collectionName",
-        totalExams: { $sum: 1 },
-        readingCount: {
-          $sum: { $cond: [{ $in: ["reading", "$skills"] }, 1, 0] },
-        },
-        listeningCount: {
-          $sum: { $cond: [{ $in: ["listening", "$skills"] }, 1, 0] },
-        },
-        writingCount: {
-          $sum: { $cond: [{ $in: ["writing", "$skills"] }, 1, 0] },
-        },
-      },
-    },
-  ]);
+  const statsMap = buildCollectionStatsMap(examStats);
 
-  const statsMap = new Map<string, { totalExams: number; readingCount: number; listeningCount: number; writingCount: number }>();
-  for (const stat of examStats) {
-    if (stat._id) {
-      statsMap.set(String(stat._id).toLowerCase(), {
-        totalExams: stat.totalExams || 0,
-        readingCount: stat.readingCount || 0,
-        listeningCount: stat.listeningCount || 0,
-        writingCount: stat.writingCount || 0,
-      });
-    }
-  }
+  const collections: CollectionWithStats[] = await Promise.all(
+    pagedDocs.map(async (doc) => {
+      const stats = statsMap.get(doc.name.trim().toLowerCase()) || {
+        totalExams: 0,
+        readingCount: 0,
+        listeningCount: 0,
+        writingCount: 0,
+      };
 
-  const collections: CollectionWithStats[] = pagedDocs.map((doc) => {
-    const stats = statsMap.get(doc.name.toLowerCase()) || {
-      totalExams: 0,
-      readingCount: 0,
-      listeningCount: 0,
-      writingCount: 0,
-    };
-
-    return {
-      _id: String(doc._id),
-      name: doc.name,
-      parentId: doc.parentId ? String(doc.parentId) : null,
-      description: doc.description,
-      bannerUrl: doc.bannerUrl,
-      orderIndex: doc.orderIndex,
-      isPremium: Boolean(doc.isPremium),
-      childCount: childCountMap.get(String(doc._id)) || 0,
-      examCount: stats.totalExams,
-      readingCount: stats.readingCount,
-      listeningCount: stats.listeningCount,
-      writingCount: stats.writingCount,
-      createdAt: doc.createdAt,
-      updatedAt: doc.updatedAt,
-    };
-  });
+      return {
+        _id: String(doc._id),
+        name: doc.name,
+        parentId: doc.parentId ? String(doc.parentId) : null,
+        description: doc.description,
+        bannerUrl: await resolveBannerUrl(doc.bannerUrl),
+        orderIndex: doc.orderIndex,
+        isPremium: Boolean(doc.isPremium),
+        childCount: childCountMap.get(String(doc._id)) || 0,
+        examCount: stats.totalExams,
+        readingCount: stats.readingCount,
+        listeningCount: stats.listeningCount,
+        writingCount: stats.writingCount,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+      };
+    })
+  );
 
   return {
     collections,
@@ -280,17 +368,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
     },
   ]);
 
-  const statsMap = new Map<string, { totalExams: number; readingCount: number; listeningCount: number; writingCount: number }>();
-  for (const stat of examStats) {
-    if (stat._id) {
-      statsMap.set(String(stat._id).toLowerCase(), {
-        totalExams: stat.totalExams || 0,
-        readingCount: stat.readingCount || 0,
-        listeningCount: stat.listeningCount || 0,
-        writingCount: stat.writingCount || 0,
-      });
-    }
-  }
+  const statsMap = buildCollectionStatsMap(examStats);
 
   const roots: CollectionTreeNode[] = [];
   const childrenByParent = new Map<string, typeof allCollections>();
@@ -306,7 +384,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
   for (const root of allCollections) {
     if (!root.parentId) {
       const rootId = String(root._id);
-      const rootStats = statsMap.get(root.name.toLowerCase()) || {
+      const rootStats = statsMap.get(root.name.trim().toLowerCase()) || {
         totalExams: 0,
         readingCount: 0,
         listeningCount: 0,
@@ -314,27 +392,29 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
       };
 
       const childDocs = childrenByParent.get(rootId) || [];
-      const formattedChildren = childDocs.map((c) => {
-        const cStats = statsMap.get(c.name.toLowerCase()) || {
-          totalExams: 0,
-          readingCount: 0,
-          listeningCount: 0,
-          writingCount: 0,
-        };
-        return {
-          _id: String(c._id),
-          name: c.name,
-          parentId: rootId,
-          description: c.description,
-          bannerUrl: c.bannerUrl,
-          orderIndex: c.orderIndex,
-          isPremium: Boolean(c.isPremium),
-          examCount: cStats.totalExams,
-          readingCount: cStats.readingCount,
-          listeningCount: cStats.listeningCount,
-          writingCount: cStats.writingCount,
-        };
-      });
+      const formattedChildren = await Promise.all(
+        childDocs.map(async (c) => {
+          const cStats = statsMap.get(c.name.trim().toLowerCase()) || {
+            totalExams: 0,
+            readingCount: 0,
+            listeningCount: 0,
+            writingCount: 0,
+          };
+          return {
+            _id: String(c._id),
+            name: c.name,
+            parentId: rootId,
+            description: c.description,
+            bannerUrl: await resolveBannerUrl(c.bannerUrl),
+            orderIndex: c.orderIndex,
+            isPremium: Boolean(c.isPremium),
+            examCount: cStats.totalExams,
+            readingCount: cStats.readingCount,
+            listeningCount: cStats.listeningCount,
+            writingCount: cStats.writingCount,
+          };
+        })
+      );
 
       // Sum stats for root = direct + children
       const totalExamCount = rootStats.totalExams + formattedChildren.reduce((acc, c) => acc + c.examCount, 0);
@@ -346,7 +426,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
         _id: rootId,
         name: root.name,
         description: root.description,
-        bannerUrl: root.bannerUrl,
+        bannerUrl: await resolveBannerUrl(root.bannerUrl),
         orderIndex: root.orderIndex,
         isPremium: Boolean(root.isPremium),
         examCount: totalExamCount,
@@ -365,16 +445,25 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
 export async function getCollectionDetail(
   id: string,
   _userId: string,
-  _role: string
+  role: string
 ): Promise<CollectionDetailResponse> {
   const collection = await CollectionModel.findById(id).exec();
   if (!collection) {
     throw new NotFoundError("Không tìm thấy nhóm bộ đề.");
   }
 
-  const exams = await ExamModel.find({
-    "curriculum.collectionName": collection.name,
-  })
+  if (collection.bannerUrl) {
+    collection.bannerUrl = await resolveBannerUrl(collection.bannerUrl);
+  }
+
+  const examFilter: Record<string, unknown> = {
+    "curriculum.collectionName": collectionNameExactRegex(collection.name),
+  };
+  if (role === "student") {
+    examFilter.status = "published";
+  }
+
+  const exams = await ExamModel.find(examFilter)
     .select(
       "_id title kind scoringMode status durationMinutes sections._id sections.skill sections.part sections.title curriculum createdAt updatedAt"
     )
@@ -426,7 +515,8 @@ export async function getCollectionDetail(
 
 export async function createCollection(
   data: CreateCollectionBody,
-  userId: string
+  userId: string,
+  role = "teacher"
 ): Promise<ICollection> {
   const existing = await CollectionModel.findOne({
     name: { $regex: new RegExp(`^${escapeRegExp(data.name.trim())}$`, "i") },
@@ -442,6 +532,7 @@ export async function createCollection(
     if (!parent) {
       throw new NotFoundError("Không tìm thấy bộ đề cha.");
     }
+    assertOwnership(parent, userId, role);
     // Max 2 levels: parent must be root
     if (parent.parentId) {
       throw new BadRequestError("INVALID_PARENT", "Hệ thống chỉ hỗ trợ tối đa 2 cấp bộ đề (Gốc -> Bộ con).");
@@ -462,7 +553,7 @@ export async function createCollection(
     name: data.name.trim(),
     parentId: parentObjectId,
     description: data.description,
-    bannerUrl: data.bannerUrl,
+    bannerUrl: toStoredBannerUrl(data.bannerUrl),
     orderIndex,
     isPremium: data.isPremium ?? false,
     createdBy: userId,
@@ -474,13 +565,14 @@ export async function createCollection(
 export async function updateCollection(
   id: string,
   data: UpdateCollectionBody,
-  _userId: string,
-  _role: string
+  userId: string,
+  role: string
 ): Promise<ICollection> {
   const collection = await CollectionModel.findById(id).exec();
   if (!collection) {
     throw new NotFoundError("Không tìm thấy nhóm bộ đề.");
   }
+  assertOwnership(collection, userId, role);
 
   if (data.name && data.name.trim().toLowerCase() !== collection.name.toLowerCase()) {
     const existing = await CollectionModel.findOne({
@@ -497,7 +589,7 @@ export async function updateCollection(
 
     // Cascade rename to linked exams
     await ExamModel.updateMany(
-      { "curriculum.collectionName": oldName },
+      { "curriculum.collectionName": collectionNameExactRegex(oldName) },
       { $set: { "curriculum.collectionName": newName } }
     ).exec();
 
@@ -522,6 +614,7 @@ export async function updateCollection(
       if (!targetParent) {
         throw new NotFoundError("Không tìm thấy bộ đề cha.");
       }
+      assertOwnership(targetParent, userId, role);
       if (targetParent.parentId) {
         throw new BadRequestError("INVALID_PARENT", "Hệ thống chỉ hỗ trợ tối đa 2 cấp bộ đề (Gốc -> Bộ con).");
       }
@@ -534,7 +627,7 @@ export async function updateCollection(
     collection.description = data.description ?? undefined;
   }
   if (data.bannerUrl !== undefined) {
-    collection.bannerUrl = data.bannerUrl ?? undefined;
+    collection.bannerUrl = toStoredBannerUrl(data.bannerUrl);
   }
   if (data.orderIndex !== undefined) {
     collection.orderIndex = data.orderIndex;
@@ -549,13 +642,14 @@ export async function updateCollection(
 
 export async function deleteCollection(
   id: string,
-  _userId: string,
-  _role: string
+  userId: string,
+  role: string
 ): Promise<{ id: string; message: string }> {
   const collection = await CollectionModel.findById(id).exec();
   if (!collection) {
     throw new NotFoundError("Không tìm thấy nhóm bộ đề.");
   }
+  assertOwnership(collection, userId, role);
 
   // Rule 6: Promote children to root if this collection has children
   await CollectionModel.updateMany(
@@ -565,7 +659,7 @@ export async function deleteCollection(
 
   // Unlink associated exams of this collection
   await ExamModel.updateMany(
-    { "curriculum.collectionName": collection.name },
+    { "curriculum.collectionName": collectionNameExactRegex(collection.name) },
     { $set: { "curriculum.collectionName": null } }
   ).exec();
 
@@ -577,13 +671,14 @@ export async function deleteCollection(
 export async function addExamsToCollection(
   collectionId: string,
   body: AddExamsToCollectionBody,
-  _userId: string,
-  _role: string
+  userId: string,
+  role: string
 ): Promise<{ count: number; message: string }> {
   const collection = await CollectionModel.findById(collectionId).exec();
   if (!collection) {
     throw new NotFoundError("Không tìm thấy nhóm bộ đề.");
   }
+  assertOwnership(collection, userId, role);
 
   // Rule 3: Do not add exams directly to parent if parent already has children
   const hasChildren = await CollectionModel.exists({ parentId: collection._id }).exec();
@@ -613,6 +708,12 @@ export async function addExamsToCollection(
   if (items.length === 0) {
     return { count: 0, message: "Không có đề thi nào để cập nhật." };
   }
+
+  await assertOwnedExams(
+    items.map((item) => item.examId),
+    userId,
+    role
+  );
 
   const bulkOps = items.map((item) => {
     const setFields: Record<string, unknown> = {
@@ -647,18 +748,20 @@ export async function addExamsToCollection(
 export async function removeExamFromCollection(
   collectionId: string,
   examId: string,
-  _userId: string,
-  _role: string
+  userId: string,
+  role: string
 ): Promise<{ examId: string; message: string }> {
   const collection = await CollectionModel.findById(collectionId).exec();
   if (!collection) {
     throw new NotFoundError("Không tìm thấy nhóm bộ đề.");
   }
+  assertOwnership(collection, userId, role);
 
   const exam = await ExamModel.findById(examId).exec();
   if (!exam) {
     throw new NotFoundError("Không tìm thấy bài thi.");
   }
+  assertOwnership(exam, userId, role);
 
   await ExamModel.updateOne(
     { _id: exam._id },
@@ -672,18 +775,20 @@ export async function updateExamInCollection(
   collectionId: string,
   examId: string,
   data: UpdateExamInCollectionBody,
-  _userId: string,
-  _role: string
+  userId: string,
+  role: string
 ): Promise<{ examId: string; message: string }> {
   const collection = await CollectionModel.findById(collectionId).exec();
   if (!collection) {
     throw new NotFoundError("Không tìm thấy nhóm bộ đề.");
   }
+  assertOwnership(collection, userId, role);
 
   const exam = await ExamModel.findById(examId).exec();
   if (!exam) {
     throw new NotFoundError("Không tìm thấy bài thi.");
   }
+  assertOwnership(exam, userId, role);
 
   const setFields: Record<string, unknown> = {};
   if (data.testNumber !== undefined) {
@@ -706,23 +811,31 @@ export async function updateExamInCollection(
 export async function reorderExamsInCollection(
   collectionId: string,
   body: ReorderExamsInCollectionBody,
-  _userId: string,
-  _role: string
+  userId: string,
+  role: string
 ): Promise<{ count: number; message: string }> {
   const collection = await CollectionModel.findById(collectionId).exec();
   if (!collection) {
     throw new NotFoundError("Không tìm thấy nhóm bộ đề.");
   }
+  assertOwnership(collection, userId, role);
 
   if (body.items.length === 0) {
     return { count: 0, message: "Không có đề thi nào để cập nhật." };
   }
 
+  await assertOwnedExams(
+    body.items.map((item) => item.examId),
+    userId,
+    role
+  );
+
+  const collectionRegex = collectionNameExactRegex(collection.name);
   const bulkOps = body.items.map((item) => ({
     updateOne: {
       filter: {
         _id: item.examId,
-        "curriculum.collectionName": collection.name,
+        "curriculum.collectionName": collectionRegex,
       },
       update: {
         $set: {
@@ -744,8 +857,8 @@ export async function reorderExamsInCollection(
 export async function moveExamsToCollection(
   sourceCollectionId: string,
   body: MoveExamsBetweenCollectionsBody,
-  _userId: string,
-  _role: string
+  userId: string,
+  role: string
 ): Promise<{ count: number; message: string }> {
   if (sourceCollectionId === body.targetCollectionId) {
     throw new BadRequestError("SAME_COLLECTION", "Bộ đề đích phải khác bộ đề nguồn.");
@@ -762,6 +875,8 @@ export async function moveExamsToCollection(
   if (!target) {
     throw new NotFoundError("Không tìm thấy bộ đề đích.");
   }
+  assertOwnership(source, userId, role);
+  assertOwnership(target, userId, role);
 
   const targetHasChildren = await CollectionModel.exists({ parentId: target._id }).exec();
   if (targetHasChildren) {
@@ -778,10 +893,16 @@ export async function moveExamsToCollection(
     return { count: 0, message: "Không có đề thi hợp lệ để chuyển." };
   }
 
+  await assertOwnedExams(
+    examIds.map((id) => id.toString()),
+    userId,
+    role
+  );
+
   const result = await ExamModel.updateMany(
     {
       _id: { $in: examIds },
-      "curriculum.collectionName": source.name,
+      "curriculum.collectionName": collectionNameExactRegex(source.name),
     },
     {
       $set: { "curriculum.collectionName": target.name },

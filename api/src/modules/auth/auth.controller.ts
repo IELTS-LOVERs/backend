@@ -21,7 +21,12 @@ function setRefreshCookie(res: Response, token: string): void {
 }
 
 function clearRefreshCookie(res: Response): void {
-  res.clearCookie(REFRESH_COOKIE_NAME, { path: REFRESH_COOKIE_PATH });
+  res.clearCookie(REFRESH_COOKIE_NAME, {
+    httpOnly: true,
+    secure: env.NODE_ENV === "production",
+    sameSite: "strict",
+    path: REFRESH_COOKIE_PATH,
+  });
 }
 
 export async function register(req: Request, res: Response): Promise<void> {
@@ -89,7 +94,8 @@ export async function logout(req: Request, res: Response): Promise<void> {
   // FIX-04: revoke the session server-side (idempotent) before clearing cookie.
   await authService.logout(token);
   clearRefreshCookie(res);
-  res.setHeader("Clear-Site-Data", '"cookies", "storage", "cache"');
+  // Only clear cookies so offline exam drafts in IndexedDB remain intact.
+  res.setHeader("Clear-Site-Data", '"cookies"');
   sendSuccess(res, { message: "Đăng xuất thành công" });
 }
 

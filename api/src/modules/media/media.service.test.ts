@@ -1,17 +1,39 @@
+import { Readable } from "node:stream";
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BadRequestError, ForbiddenError } from "../../common/errors/AppError.js";
-import { minioClient } from "../../config/minio.js";
+import { env } from "../../config/env.js";
+import {
+  clearPresignCache,
+  minioClient,
+  minioPresignClient,
+} from "../../config/minio.js";
+import { CollectionModel } from "../collections/collection.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { QuestionModel } from "../questions/question.model.js";
+import { UserModel } from "../users/user.model.js";
 import { MediaModel } from "./media.model.js";
 import {
   buildMediaObjectKey,
   confirmUpload,
+  createAvatarPresignedUpload,
+  createPresignedUpload,
   deleteMedia,
   listMedia,
+  matchesMagicBytes,
+  MAX_AVATAR_BYTES,
+  MAX_MEDIA_BYTES,
   sanitizeFilename,
 } from "./media.service.js";
+
+function streamFromBytes(bytes: Buffer): Readable {
+  return Readable.from([bytes]);
+}
+
+afterEach(() => {
+  clearPresignCache();
+  vi.restoreAllMocks();
+});
 
 describe("sanitizeFilename", () => {
   it("replaces spaces and special characters with a dash", () => {
@@ -53,10 +75,60 @@ describe("buildMediaObjectKey", () => {
   });
 });
 
+describe("presignUpload & previewUrl contract", () => {
+  const userId = new mongoose.Types.ObjectId().toString();
+
+  it("returns presigned previewUrl when MINIO_BUCKET_POLICY is private and publicUrl when public-read", async () => {
+    const originalPolicy = env.MINIO_BUCKET_POLICY;
+    try {
+      vi.spyOn(MediaModel, "create").mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(),
+      } as never);
+      vi.spyOn(minioPresignClient, "presignedPutObject").mockResolvedValue(
+        "https://minio.example.com/put-signed"
+      );
+      vi.spyOn(minioPresignClient, "presignedGetObject").mockResolvedValue(
+        "https://minio.example.com/get-signed?X-Amz-Signature=123"
+      );
+
+      (env as { MINIO_BUCKET_POLICY: "private" | "public-read" }).MINIO_BUCKET_POLICY = "private";
+      const privateResult = await createPresignedUpload(
+        {
+          filename: "track.mp3",
+          mimeType: "audio/mpeg",
+          type: "audio",
+          size: 1024,
+        },
+        userId
+      );
+      expect(privateResult.previewUrl).toBe(
+        "https://minio.example.com/get-signed?X-Amz-Signature=123"
+      );
+      expect(privateResult.publicUrl).toContain("uploads/audio/");
+
+      (env as { MINIO_BUCKET_POLICY: "private" | "public-read" }).MINIO_BUCKET_POLICY =
+        "public-read";
+      const publicResult = await createAvatarPresignedUpload(
+        {
+          filename: "avatar.png",
+          mimeType: "image/png",
+          size: 512,
+        },
+        userId
+      );
+      expect(publicResult.previewUrl).toBe(publicResult.publicUrl);
+      expect(publicResult.publicUrl).toContain(`avatars/${userId}/`);
+    } finally {
+      (env as { MINIO_BUCKET_POLICY: "private" | "public-read" }).MINIO_BUCKET_POLICY =
+        originalPolicy;
+    }
+  });
+});
+
 describe("listMedia", () => {
   const teacherId = new mongoose.Types.ObjectId().toString();
 
-  it("filters by uploadedBy for teacher and includes public url", async () => {
+  it("filters by uploadedBy for teacher and includes url", async () => {
     const mockMediaDoc = {
       _id: new mongoose.Types.ObjectId(),
       bucket: "ielts-media",
@@ -82,6 +154,9 @@ describe("listMedia", () => {
       } as never;
     });
     vi.spyOn(MediaModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    vi.spyOn(minioPresignClient, "presignedGetObject").mockResolvedValueOnce(
+      "https://minio.example.com/ielts-media/uploads/audio/test.mp3?X-Amz-Signature=abc"
+    );
 
     const result = await listMedia(teacherId, "teacher", { page: 1, limit: 20 });
     expect((capturedQuery as Record<string, unknown>).uploadedBy).toBeDefined();
@@ -109,26 +184,231 @@ describe("listMedia", () => {
   });
 });
 
-describe("confirmUpload", () => {
+describe("confirmUpload (BE-CRIT-02)", () => {
   const userId = new mongoose.Types.ObjectId().toString();
   const mediaId = new mongoose.Types.ObjectId().toString();
 
-  it("marks a pending media record as confirmed after statObject succeeds", async () => {
+  const validSamples: Array<{
+    mimeType: string;
+    key: string;
+    header: Buffer;
+    metaContentType?: string;
+  }> = [
+    {
+      mimeType: "image/png",
+      key: "uploads/image/2026/10/a.png",
+      header: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
+    },
+    {
+      mimeType: "image/jpeg",
+      key: "uploads/image/2026/10/a.jpg",
+      header: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+      metaContentType: "image/jpg",
+    },
+    {
+      mimeType: "image/webp",
+      key: `avatars/${userId}/a.webp`,
+      header: Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1"),
+    },
+    {
+      mimeType: "audio/wav",
+      key: "uploads/audio/2026/10/a.wav",
+      header: Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "latin1"),
+      metaContentType: "audio/x-wav",
+    },
+    {
+      mimeType: "audio/mpeg",
+      key: "uploads/audio/2026/10/a.mp3",
+      header: Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21]),
+      metaContentType: "audio/mp3",
+    },
+    {
+      mimeType: "audio/mpeg",
+      key: "uploads/audio/2026/10/raw.mp3",
+      header: Buffer.from([0x00, 0x00, 0xff, 0xfb, 0x90, 0x64]),
+      metaContentType: "application/octet-stream",
+    },
+  ];
+
+  it.each(validSamples)(
+    "confirms valid $mimeType upload ($key) and updates media.size + previewUrl",
+    async ({ mimeType, key, header, metaContentType }) => {
+      const media = {
+        _id: mediaId,
+        uploadedBy: new mongoose.Types.ObjectId(userId),
+        key,
+        mimeType,
+        size: 10,
+        status: "pending" as const,
+        save: vi.fn().mockResolvedValue(undefined),
+      };
+      vi.spyOn(MediaModel, "findById").mockResolvedValueOnce(media as never);
+      vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({
+        size: 4096,
+        metaData: metaContentType ? { "content-type": metaContentType } : {},
+      } as never);
+      vi.spyOn(minioClient, "getPartialObject").mockResolvedValueOnce(
+        streamFromBytes(header) as never
+      );
+      vi.spyOn(minioPresignClient, "presignedGetObject").mockResolvedValueOnce(
+        `https://minio.example.com/ielts-media/${key}?X-Amz-Signature=ok`
+      );
+
+      const result = await confirmUpload(mediaId, userId);
+
+      expect(result.status).toBe("confirmed");
+      expect(result.previewUrl).toContain(key);
+      expect(media.status).toBe("confirmed");
+      expect(media.size).toBe(4096);
+      expect(media.save).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("rejects 0-byte objects and removes them from MinIO", async () => {
     const media = {
       _id: mediaId,
       uploadedBy: new mongoose.Types.ObjectId(userId),
-      key: "uploads/audio/test.mp3",
+      key: "uploads/image/2026/10/empty.png",
+      mimeType: "image/png",
       status: "pending" as const,
-      save: vi.fn().mockResolvedValue(undefined),
+      save: vi.fn(),
     };
     vi.spyOn(MediaModel, "findById").mockResolvedValueOnce(media as never);
-    vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({} as never);
+    vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({ size: 0 } as never);
+    const removeSpy = vi
+      .spyOn(minioClient, "removeObject")
+      .mockResolvedValueOnce(undefined as never);
 
-    const result = await confirmUpload(mediaId, userId);
+    await expect(confirmUpload(mediaId, userId)).rejects.toThrow(BadRequestError);
+    expect(removeSpy).toHaveBeenCalledWith(env.MINIO_BUCKET, media.key);
+    expect(media.save).not.toHaveBeenCalled();
+  });
 
-    expect(result.status).toBe("confirmed");
-    expect(media.status).toBe("confirmed");
-    expect(media.save).toHaveBeenCalledTimes(1);
+  it("rejects avatars exceeding 2MB and uploads exceeding 100MB", async () => {
+    const avatar = {
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(userId),
+      key: `avatars/${userId}/huge.png`,
+      mimeType: "image/png",
+      status: "pending" as const,
+      save: vi.fn(),
+    };
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce(avatar as never);
+    vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({
+      size: MAX_AVATAR_BYTES + 1,
+    } as never);
+    const removeSpy = vi
+      .spyOn(minioClient, "removeObject")
+      .mockResolvedValue(undefined as never);
+
+    await expect(confirmUpload(mediaId, userId)).rejects.toThrow(BadRequestError);
+    expect(removeSpy).toHaveBeenCalledWith(env.MINIO_BUCKET, avatar.key);
+
+    const media = {
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(userId),
+      key: "uploads/audio/2026/10/huge.mp3",
+      mimeType: "audio/mpeg",
+      status: "pending" as const,
+      save: vi.fn(),
+    };
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce(media as never);
+    vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({
+      size: MAX_MEDIA_BYTES + 1,
+    } as never);
+
+    await expect(confirmUpload(mediaId, userId)).rejects.toThrow(BadRequestError);
+    expect(removeSpy).toHaveBeenCalledWith(env.MINIO_BUCKET, media.key);
+  });
+
+  it("rejects mismatched stat content-type header and removes object", async () => {
+    const media = {
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(userId),
+      key: "uploads/image/2026/10/fake.png",
+      mimeType: "image/png",
+      status: "pending" as const,
+      save: vi.fn(),
+    };
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce(media as never);
+    vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({
+      size: 512,
+      metaData: { "content-type": "text/html; charset=utf-8" },
+    } as never);
+    const removeSpy = vi
+      .spyOn(minioClient, "removeObject")
+      .mockResolvedValueOnce(undefined as never);
+
+    await expect(confirmUpload(mediaId, userId)).rejects.toThrow(BadRequestError);
+    expect(removeSpy).toHaveBeenCalledWith(env.MINIO_BUCKET, media.key);
+    expect(media.save).not.toHaveBeenCalled();
+  });
+
+  it("rejects spoofed HTML/SVG payload masquerading as PNG or MP3 and removes object", async () => {
+    const media = {
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(userId),
+      key: `avatars/${userId}/xss.png`,
+      mimeType: "image/png",
+      status: "pending" as const,
+      save: vi.fn(),
+    };
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce(media as never);
+    vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({
+      size: 128,
+      metaData: { "content-type": "image/png" },
+    } as never);
+    vi.spyOn(minioClient, "getPartialObject").mockResolvedValueOnce(
+      streamFromBytes(Buffer.from("<svg onload=alert(1)>")) as never
+    );
+    const removeSpy = vi
+      .spyOn(minioClient, "removeObject")
+      .mockResolvedValueOnce(undefined as never);
+
+    await expect(confirmUpload(mediaId, userId)).rejects.toThrow(BadRequestError);
+    expect(removeSpy).toHaveBeenCalledWith(env.MINIO_BUCKET, media.key);
+    expect(media.save).not.toHaveBeenCalled();
+  });
+
+  it("rejects spoofed ID3 prefix and UTF-16 LE BOM for audio/mpeg uploads", async () => {
+    expect(matchesMagicBytes("audio/mpeg", Buffer.from("ID3<svg onload=alert(1)>"))).toBe(false);
+    expect(
+      matchesMagicBytes(
+        "audio/mpeg",
+        Buffer.from([0xff, 0xfe, 0x3c, 0x00, 0x73, 0x00, 0x63, 0x00, 0x72, 0x00])
+      )
+    ).toBe(false);
+    expect(
+      matchesMagicBytes(
+        "audio/mpeg",
+        Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10])
+      )
+    ).toBe(true);
+    expect(matchesMagicBytes("audio/mpeg", Buffer.from([0xff, 0xfb, 0x90, 0x64]))).toBe(true);
+
+    const media = {
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(userId),
+      key: "uploads/audio/2026/10/spoof.mp3",
+      mimeType: "audio/mpeg",
+      status: "pending" as const,
+      save: vi.fn(),
+    };
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce(media as never);
+    vi.spyOn(minioClient, "statObject").mockResolvedValueOnce({
+      size: 64,
+      metaData: { "content-type": "audio/mpeg" },
+    } as never);
+    vi.spyOn(minioClient, "getPartialObject").mockResolvedValueOnce(
+      streamFromBytes(Buffer.from("ID3<svg onload=alert(1)>")) as never
+    );
+    const removeSpy = vi
+      .spyOn(minioClient, "removeObject")
+      .mockResolvedValueOnce(undefined as never);
+
+    await expect(confirmUpload(mediaId, userId)).rejects.toThrow(BadRequestError);
+    expect(removeSpy).toHaveBeenCalledWith(env.MINIO_BUCKET, media.key);
+    expect(media.save).not.toHaveBeenCalled();
   });
 });
 
@@ -155,6 +435,8 @@ describe("deleteMedia", () => {
     } as never);
     vi.spyOn(QuestionModel, "exists").mockResolvedValue(null);
     vi.spyOn(ExamModel, "exists").mockResolvedValue(null);
+    vi.spyOn(UserModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue(null);
     vi.spyOn(minioClient, "removeObject").mockResolvedValueOnce(undefined as never);
     const deleteSpy = vi.spyOn(MediaModel, "findByIdAndDelete").mockResolvedValueOnce({} as never);
 
@@ -173,6 +455,8 @@ describe("deleteMedia", () => {
       _id: new mongoose.Types.ObjectId(),
     });
     vi.spyOn(ExamModel, "exists").mockResolvedValue(null);
+    vi.spyOn(UserModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue(null);
     const removeSpy = vi.spyOn(minioClient, "removeObject");
     const deleteSpy = vi.spyOn(MediaModel, "findByIdAndDelete");
 
@@ -181,18 +465,49 @@ describe("deleteMedia", () => {
     expect(deleteSpy).not.toHaveBeenCalled();
   });
 
-  it("blocks deletion when the media is referenced by an exam section", async () => {
+  it("blocks deletion when the media is referenced by an exam section or banner", async () => {
     vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
       _id: mediaId,
       uploadedBy: new mongoose.Types.ObjectId(teacherId),
-      key: "test.mp3",
+      key: "uploads/image/2026/10/banner.png",
     } as never);
     vi.spyOn(QuestionModel, "exists").mockResolvedValue(null);
-    vi.spyOn(ExamModel, "exists").mockResolvedValue({
+    const examExists = vi.spyOn(ExamModel, "exists").mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    vi.spyOn(UserModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue(null);
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toThrow(/đang được/);
+    expect(JSON.stringify(examExists.mock.calls.at(-1)?.[0])).toContain("bannerUrl");
+  });
+
+  it("blocks deletion when the media is used as a user avatar or collection banner (BE-HIGH-08)", async () => {
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: `avatars/${teacherId}/avatar.png`,
+    } as never);
+    vi.spyOn(QuestionModel, "exists").mockResolvedValue(null);
+    vi.spyOn(ExamModel, "exists").mockResolvedValue(null);
+    vi.spyOn(UserModel, "exists").mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue(null);
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toThrow(BadRequestError);
+
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/image/2026/10/col.png",
+    } as never);
+    vi.spyOn(UserModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue({
       _id: new mongoose.Types.ObjectId(),
     });
 
-    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toThrow(/đang được/);
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toThrow(BadRequestError);
   });
 
   it("includes group-level config.imageMediaId in the in-use check", async () => {
@@ -203,6 +518,8 @@ describe("deleteMedia", () => {
     } as never);
     const questionExists = vi.spyOn(QuestionModel, "exists").mockResolvedValue(null);
     const examExists = vi.spyOn(ExamModel, "exists").mockResolvedValue(null);
+    vi.spyOn(UserModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue(null);
     vi.spyOn(minioClient, "removeObject").mockResolvedValueOnce(undefined as never);
     vi.spyOn(MediaModel, "findByIdAndDelete").mockResolvedValueOnce({} as never);
 
@@ -214,5 +531,26 @@ describe("deleteMedia", () => {
     expect(JSON.stringify(examExists.mock.calls.at(-1)?.[0])).toContain(
       "sections.questionGroups.config.imageMediaId"
     );
+  });
+
+  it("blocks deletion when media is referenced by Exam.postSubmissionResources", async () => {
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/image/2026/10/solution-doc.png",
+    } as never);
+    vi.spyOn(QuestionModel, "exists").mockResolvedValue(null);
+    const examExists = vi.spyOn(ExamModel, "exists").mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    vi.spyOn(UserModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue(null);
+    const removeSpy = vi.spyOn(minioClient, "removeObject");
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toThrow(BadRequestError);
+    expect(removeSpy).not.toHaveBeenCalled();
+    const queryStr = JSON.stringify(examExists.mock.calls.at(-1)?.[0]);
+    expect(queryStr).toContain("postSubmissionResources.solutionVideoUrl");
+    expect(queryStr).toContain("postSubmissionResources.solutionDocumentUrl");
   });
 });

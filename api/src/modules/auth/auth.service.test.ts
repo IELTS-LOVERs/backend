@@ -8,6 +8,7 @@ import {
   UnauthorizedError,
 } from "../../common/errors/AppError.js";
 import { env } from "../../config/env.js";
+import { ClassModel } from "../classes/class.model.js";
 import { UserModel, type IRefreshSession, type IUser } from "../users/user.model.js";
 import {
   generateTokens,
@@ -555,5 +556,85 @@ describe("approval workflow & status gating (Item 6)", () => {
     await expect(
       login({ email: "student@example.com", password: "correct" })
     ).rejects.toThrow(ForbiddenError);
+  });
+});
+
+describe("BE-MED-04 & BE-MED-05 (atomic multi-session refresh & auto-enroll)", () => {
+  it("rotates multi-session (teacher) refresh tokens atomically and prunes expired siblings", async () => {
+    const teacher = buildStudent({
+      role: "teacher",
+      activeSessionId: undefined,
+    });
+    const token = signRefreshToken(teacher, SID);
+    teacher.refreshSessions = [
+      buildSession(token, { sessionId: SID }),
+      buildSession("expired-other", {
+        sessionId: "expired-sid",
+        expiresAt: new Date(Date.now() - 60_000),
+      }),
+    ];
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce(teacher as never);
+    const updateSpy = mockUpdateMatched();
+
+    const result = await refresh(token);
+
+    expect(result.accessToken).toBeDefined();
+    expect(teacher.save).not.toHaveBeenCalled();
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+    expect(updateSpy.mock.calls[0][0]).toEqual({
+      _id: teacher._id,
+      "refreshSessions.sessionId": SID,
+    });
+    expect(updateSpy.mock.calls[1][1]).toMatchObject({
+      $pull: { refreshSessions: { expiresAt: { $lte: expect.any(Date) } } },
+    });
+  });
+
+  it("auto-enrolls student into matching classCode when REQUIRE_ACCOUNT_APPROVAL is false", async () => {
+    const originalRequireApproval = env.REQUIRE_ACCOUNT_APPROVAL;
+    try {
+      (env as { REQUIRE_ACCOUNT_APPROVAL: boolean }).REQUIRE_ACCOUNT_APPROVAL = false;
+
+      const userId = new mongoose.Types.ObjectId();
+      const classId = new mongoose.Types.ObjectId();
+      const createdUser = buildStudent({
+        _id: userId,
+        email: "auto@example.com",
+        pendingClassCode: "FOUND1",
+      });
+
+      vi.spyOn(UserModel, "findOne").mockResolvedValueOnce(null);
+      vi.spyOn(UserModel, "create").mockResolvedValueOnce(createdUser as never);
+      vi.spyOn(ClassModel, "findOne").mockResolvedValueOnce({
+        _id: classId,
+        code: "FOUND1",
+      } as never);
+      const classUpdateSpy = vi
+        .spyOn(ClassModel, "updateOne")
+        .mockResolvedValueOnce({ modifiedCount: 1 } as never);
+      const userUpdateSpy = mockUpdateMatched();
+
+      const res = await register({
+        email: "auto@example.com",
+        password: "Password@1",
+        fullName: "Auto Enroll Student",
+        classCode: "found1",
+      });
+
+      expect(res.pendingApproval).toBe(false);
+      expect(res.accessToken).toBeDefined();
+      expect(createdUser.pendingClassCode).toBeUndefined();
+      expect(classUpdateSpy).toHaveBeenCalledWith(
+        { _id: classId },
+        { $addToSet: { students: userId } }
+      );
+      expect(userUpdateSpy).toHaveBeenCalledWith(
+        { _id: userId },
+        { $unset: { pendingClassCode: 1 } }
+      );
+    } finally {
+      (env as { REQUIRE_ACCOUNT_APPROVAL: boolean }).REQUIRE_ACCOUNT_APPROVAL =
+        originalRequireApproval;
+    }
   });
 });

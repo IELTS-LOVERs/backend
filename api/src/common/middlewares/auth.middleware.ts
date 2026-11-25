@@ -43,7 +43,12 @@ export interface CachedAuthUser {
 }
 
 const AUTH_USER_CACHE_TTL_MS = 15_000;
+export const AUTH_USER_CACHE_MAX_SIZE = 5000;
 const authUserCache = new Map<string, CachedAuthUser>();
+
+export function getAuthUserCacheSize(): number {
+  return authUserCache.size;
+}
 
 export function invalidateAuthUserCache(userId?: string): void {
   if (userId) {
@@ -51,6 +56,26 @@ export function invalidateAuthUserCache(userId?: string): void {
   } else {
     authUserCache.clear();
   }
+}
+
+function setAuthUserCacheEntry(userId: string, entry: CachedAuthUser, now: number): void {
+  authUserCache.delete(userId);
+
+  if (authUserCache.size >= AUTH_USER_CACHE_MAX_SIZE) {
+    for (const [key, value] of authUserCache) {
+      if (now - value.cachedAt > AUTH_USER_CACHE_TTL_MS) {
+        authUserCache.delete(key);
+      }
+    }
+  }
+
+  while (authUserCache.size >= AUTH_USER_CACHE_MAX_SIZE) {
+    const oldestKey = authUserCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    authUserCache.delete(oldestKey);
+  }
+
+  authUserCache.set(userId, entry);
 }
 
 /**
@@ -104,9 +129,19 @@ export async function authenticate(
 
   try {
     const now = Date.now();
-    let userState = authUserCache.get(payload.sub);
+    const cachedUser = authUserCache.get(payload.sub);
+    let userState: CachedAuthUser | undefined;
 
-    if (!userState || now - userState.cachedAt > AUTH_USER_CACHE_TTL_MS) {
+    if (cachedUser && now - cachedUser.cachedAt <= AUTH_USER_CACHE_TTL_MS) {
+      // Promote to MRU
+      authUserCache.delete(payload.sub);
+      authUserCache.set(payload.sub, cachedUser);
+      userState = cachedUser;
+    } else if (cachedUser) {
+      authUserCache.delete(payload.sub);
+    }
+
+    if (!userState) {
       const user = await UserModel.findById(payload.sub).select(
         "status accountTier tokenVersion role email activeSessionId"
       );
@@ -127,7 +162,7 @@ export async function authenticate(
         activeSessionId: user.activeSessionId,
         cachedAt: now,
       };
-      authUserCache.set(payload.sub, userState);
+      setAuthUserCacheEntry(payload.sub, userState, now);
     }
 
     if (userState.status !== "active") {

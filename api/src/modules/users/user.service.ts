@@ -9,6 +9,12 @@ import {
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { logger } from "../../common/utils/logger.js";
 import { invalidateAuthUserCache } from "../../common/middlewares/auth.middleware.js";
+import {
+  assertTeacherCanManageStudent,
+  canStaffViewStudent,
+  getTeacherStudentScope,
+} from "../../common/utils/student-access.js";
+import { AssignmentModel } from "../assignments/assignment.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { resolveMediaUrlsByIds } from "../media/media.service.js";
@@ -154,7 +160,9 @@ function assertCanManageTargetUser(
 }
 
 export async function getProfile(userId: string): Promise<IUser> {
-  const user = await UserModel.findById(userId).select("-passwordHash");
+  const user = await UserModel.findById(userId).select(
+    "-passwordHash -refreshSessions -activeSessionId"
+  );
 
   if (!user) {
     throw new NotFoundError("Người dùng không tồn tại.");
@@ -207,7 +215,9 @@ export async function updateProfile(
 
   await user.save();
 
-  const updated = await UserModel.findById(userId).select("-passwordHash");
+  const updated = await UserModel.findById(userId).select(
+    "-passwordHash -refreshSessions -activeSessionId"
+  );
   return attachAvatarUrl(updated!);
 }
 
@@ -229,6 +239,22 @@ export async function resetPassword(userId: string, newPassword: string): Promis
   logger.info("auth.admin_password_reset", { userId });
 }
 
+export interface UserSummary {
+  total: number;
+  byRole: {
+    student: number;
+    teacher: number;
+    admin: number;
+  };
+  byStatus: {
+    pending: number;
+    active: number;
+    inactive: number;
+    suspended: number;
+    rejected: number;
+  };
+}
+
 export interface ListUsersResult {
   users: IUser[];
   warningCounts: Map<string, number>;
@@ -236,6 +262,7 @@ export interface ListUsersResult {
   limit: number;
   total: number;
   totalPages: number;
+  summary: UserSummary;
 }
 
 export async function listUsers(filters: ListUsersQuery): Promise<ListUsersResult> {
@@ -252,14 +279,44 @@ export async function listUsers(filters: ListUsersQuery): Promise<ListUsersResul
 
   const { page, limit } = filters;
 
-  const [users, total] = await Promise.all([
+  const [users, total, summaryRows] = await Promise.all([
     UserModel.find(query)
-      .select("-passwordHash")
+      .select("-passwordHash -refreshSessions -activeSessionId")
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit),
     UserModel.countDocuments(query),
+    UserModel.aggregate<{
+      _id: { role?: string; status?: string };
+      count: number;
+    }>([
+      {
+        $group: {
+          _id: { role: "$role", status: "$status" },
+          count: { $sum: 1 },
+        },
+      },
+    ]),
   ]);
+
+  const summary: UserSummary = {
+    total: 0,
+    byRole: { student: 0, teacher: 0, admin: 0 },
+    byStatus: { pending: 0, active: 0, inactive: 0, suspended: 0, rejected: 0 },
+  };
+
+  for (const row of summaryRows) {
+    const count = row.count ?? 0;
+    summary.total += count;
+    const role = row._id?.role as keyof UserSummary["byRole"];
+    if (role && role in summary.byRole) {
+      summary.byRole[role] += count;
+    }
+    const status = row._id?.status as keyof UserSummary["byStatus"];
+    if (status && status in summary.byStatus) {
+      summary.byStatus[status] += count;
+    }
+  }
 
   const [, warningCounts] = await Promise.all([
     attachAvatarUrls(users),
@@ -273,6 +330,7 @@ export async function listUsers(filters: ListUsersQuery): Promise<ListUsersResul
     limit,
     total,
     totalPages: Math.ceil(total / limit) || 1,
+    summary,
   };
 }
 
@@ -301,7 +359,8 @@ export interface ListStudentsResult {
  * Danh sách tài khoản học sinh đã đăng ký, kèm lớp hiện tại và số cảnh cáo.
  */
 export async function listRegisteredStudents(
-  filters: ListStudentsQuery
+  filters: ListStudentsQuery,
+  actor?: ActorContext
 ): Promise<ListStudentsResult> {
   const query: Record<string, unknown> = { role: "student" };
 
@@ -313,7 +372,44 @@ export async function listRegisteredStudents(
     query.$or = [{ email: searchRegex }, { fullName: searchRegex }];
   }
 
-  if (filters.unassigned) {
+  if (actor?.role === "teacher") {
+    const scope = await getTeacherStudentScope(actor.id);
+    const andConditions: Record<string, unknown>[] = [];
+    const excludedIds = [
+      ...scope.allEnrolledStudentIds,
+      ...scope.foreignAssignedStudentIds,
+    ];
+
+    if (filters.unassigned) {
+      if (excludedIds.length > 0) {
+        andConditions.push({ _id: { $nin: excludedIds } });
+      }
+      if (scope.foreignClassCodes.length > 0) {
+        andConditions.push({
+          pendingClassCode: { $nin: scope.foreignClassCodes },
+        });
+      }
+    } else {
+      const unassignedCondition: Record<string, unknown> = {};
+      if (excludedIds.length > 0) {
+        unassignedCondition._id = { $nin: excludedIds };
+      }
+      if (scope.foreignClassCodes.length > 0) {
+        unassignedCondition.pendingClassCode = { $nin: scope.foreignClassCodes };
+      }
+
+      andConditions.push({
+        $or: [
+          { _id: { $in: scope.myStudentIds } },
+          unassignedCondition,
+        ],
+      });
+    }
+
+    if (andConditions.length > 0) {
+      query.$and = andConditions;
+    }
+  } else if (filters.unassigned) {
     // Chỉ lấy học sinh chưa thuộc bất kỳ lớp nào.
     const enrolledStudentIds = await ClassModel.distinct("students");
     query._id = { $nin: enrolledStudentIds };
@@ -323,7 +419,7 @@ export async function listRegisteredStudents(
 
   const [users, total] = await Promise.all([
     UserModel.find(query)
-      .select("-passwordHash")
+      .select("-passwordHash -refreshSessions -activeSessionId")
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit),
@@ -332,7 +428,7 @@ export async function listRegisteredStudents(
 
   const userIds = users.map((user) => user._id.toString());
   const [classesByStudent, , warningCounts] = await Promise.all([
-    getClassesByStudent(userIds),
+    getClassesByStudent(userIds, actor),
     attachAvatarUrls(users),
     getWarningCountsByStudent(userIds),
   ]);
@@ -355,15 +451,21 @@ export async function listRegisteredStudents(
 
 /** Gom lớp của từng học sinh trong một truy vấn (tránh N+1). */
 async function getClassesByStudent(
-  studentIds: string[]
+  studentIds: string[],
+  actor?: ActorContext
 ): Promise<Map<string, StudentClassRef[]>> {
   const result = new Map<string, StudentClassRef[]>();
   const validIds = studentIds.filter((id) => mongoose.isValidObjectId(id));
   if (validIds.length === 0) return result;
 
-  const classes = await ClassModel.find({
+  const classFilter: Record<string, unknown> = {
     students: { $in: validIds.map((id) => new mongoose.Types.ObjectId(id)) },
-  })
+  };
+  if (actor?.role === "teacher" && mongoose.isValidObjectId(actor.id)) {
+    classFilter.teacherId = new mongoose.Types.ObjectId(actor.id);
+  }
+
+  const classes = await ClassModel.find(classFilter)
     .select("name code students")
     .sort({ name: 1 });
 
@@ -425,6 +527,15 @@ export async function approveUser(
 
   assertCanManageTargetUser(user, actor);
 
+  const targetClass = user.pendingClassCode
+    ? await ClassModel.findOne({ code: user.pendingClassCode })
+    : null;
+
+  await assertTeacherCanManageStudent(actor, user, {
+    allowUnassigned: true,
+    pendingClass: targetClass,
+  });
+
   user.status = "active";
   user.accountTier = data.accountTier ?? "free";
   user.approvedBy = OBJECT_ID_REGEX.test(actor.id)
@@ -433,15 +544,12 @@ export async function approveUser(
   user.approvedAt = new Date();
   user.rejectedReason = undefined;
 
-  if (user.pendingClassCode) {
-    const targetClass = await ClassModel.findOne({ code: user.pendingClassCode });
-    if (targetClass) {
-      await ClassModel.updateOne(
-        { _id: targetClass._id },
-        { $addToSet: { students: user._id } }
-      );
-      user.pendingClassCode = undefined;
-    }
+  if (targetClass) {
+    await ClassModel.updateOne(
+      { _id: targetClass._id },
+      { $addToSet: { students: user._id } }
+    );
+    user.pendingClassCode = undefined;
   }
 
   await user.save();
@@ -470,6 +578,7 @@ export async function rejectUser(
     forbidSelf: true,
     selfMessage: "Không thể tự từ chối tài khoản của chính mình.",
   });
+  await assertTeacherCanManageStudent(actor, user, { allowUnassigned: true });
 
   user.status = "rejected";
   user.rejectedReason = reason && reason.trim().length > 0 ? reason.trim() : undefined;
@@ -496,6 +605,7 @@ export async function updateUserTier(
   }
 
   assertCanManageTargetUser(user, actor);
+  await assertTeacherCanManageStudent(actor, user, { allowUnassigned: false });
 
   user.accountTier = accountTier;
   await user.save();
@@ -528,6 +638,10 @@ export async function updateUserStatus(
 
   if (actor && actor.role !== "admin" && user.role === "admin") {
     throw new ForbiddenError("FORBIDDEN", "Không được phép thay đổi trạng thái quản trị viên.");
+  }
+
+  if (actor) {
+    await assertTeacherCanManageStudent(actor, user, { allowUnassigned: false });
   }
 
   user.status = status;
@@ -571,6 +685,10 @@ export async function deleteUser(
   }
 
   assertCanManageTargetUser(user, actor);
+  await assertTeacherCanManageStudent(actor, user, {
+    allowUnassigned: false,
+    forbidSharedClass: true,
+  });
 
   // Keep Attempt records intact (UI handles null student safely) while cleaning up class memberships & warnings.
   await Promise.all([
@@ -595,11 +713,38 @@ export async function issueStudentWarning(
   if (student.role !== "student") {
     throw new BadRequestError("VALIDATION_ERROR", "Chỉ có thể gửi cảnh cáo cho học viên.");
   }
-  if (data.classId && !OBJECT_ID_REGEX.test(data.classId)) {
-    throw new BadRequestError("VALIDATION_ERROR", "ID lớp học không hợp lệ.");
+
+  await assertTeacherCanManageStudent(actor, student, { allowUnassigned: false });
+
+  if (data.classId) {
+    if (!OBJECT_ID_REGEX.test(data.classId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID lớp học không hợp lệ.");
+    }
+    const cls = await ClassModel.findById(data.classId);
+    if (!cls) {
+      throw new NotFoundError("Lớp học không tồn tại.");
+    }
+    if (actor.role === "teacher" && cls.teacherId.toString() !== actor.id) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Không thể gắn lớp học của giáo viên khác vào cảnh cáo."
+      );
+    }
   }
-  if (data.assignmentId && !OBJECT_ID_REGEX.test(data.assignmentId)) {
-    throw new BadRequestError("VALIDATION_ERROR", "ID bài tập không hợp lệ.");
+  if (data.assignmentId) {
+    if (!OBJECT_ID_REGEX.test(data.assignmentId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID bài tập không hợp lệ.");
+    }
+    const assignment = await AssignmentModel.findById(data.assignmentId);
+    if (!assignment) {
+      throw new NotFoundError("Bài tập không tồn tại.");
+    }
+    if (actor.role === "teacher" && assignment.teacherId.toString() !== actor.id) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Không thể gắn bài tập của giáo viên khác vào cảnh cáo."
+      );
+    }
   }
 
   const warning = await StudentWarningModel.create({
@@ -626,11 +771,22 @@ export async function issueStudentWarning(
 }
 
 export async function listStudentWarnings(
-  studentId: string
+  studentId: string,
+  actor?: ActorContext
 ): Promise<SerializedWarning[]> {
   const exists = await UserModel.exists({ _id: studentId });
   if (!exists) {
     throw new NotFoundError("Học viên không tồn tại.");
+  }
+
+  if (actor) {
+    const allowed = await canStaffViewStudent(actor, studentId);
+    if (!allowed) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Giáo viên chỉ có quyền xem cảnh cáo của học viên mình phụ trách."
+      );
+    }
   }
 
   const warnings = await StudentWarningModel.find({ studentId })
@@ -641,23 +797,33 @@ export async function listStudentWarnings(
 }
 
 export async function deleteStudentWarning(
+  studentId: string,
   warningId: string,
   actor: ActorContext
 ): Promise<void> {
   const warning = await StudentWarningModel.findById(warningId);
-  if (!warning) {
+  if (!warning || warning.studentId.toString() !== studentId) {
     throw new NotFoundError("Cảnh cáo không tồn tại.");
   }
 
-  if (actor.role === "teacher" && warning.issuedBy.toString() !== actor.id) {
-    throw new ForbiddenError(
-      "FORBIDDEN",
-      "Giáo viên chỉ có thể xoá cảnh cáo do mình phát hành."
-    );
+  if (actor.role === "teacher") {
+    if (warning.issuedBy.toString() !== actor.id) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Giáo viên chỉ có thể xoá cảnh cáo do mình phát hành."
+      );
+    }
+    const allowed = await canStaffViewStudent(actor, studentId);
+    if (!allowed) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Giáo viên chỉ có quyền xoá cảnh cáo của học viên mình phụ trách."
+      );
+    }
   }
 
   await StudentWarningModel.findByIdAndDelete(warning._id);
-  logger.info("users.warning_deleted", { warningId, deletedBy: actor.id });
+  logger.info("users.warning_deleted", { warningId, studentId, deletedBy: actor.id });
 }
 
 export async function getMyWarnings(

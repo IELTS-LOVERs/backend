@@ -1,9 +1,12 @@
+import mongoose, { type Types } from "mongoose";
+import { extractMediaId } from "../../common/utils/media.util.js";
 import {
   collectMultiSelectKeys,
   gradeMultiSelectAnswer,
 } from "../../common/utils/multi-select.js";
 import { matchAnswer } from "../../common/utils/string-normalizer.js";
 import { normalizeExamSectionNumbering } from "../exams/exam-numbering.js";
+import { getGroupConfigImageId } from "./attempt-candidate.builder.js";
 import type {
   IAttemptAnswer,
   IAttemptResultDetail,
@@ -173,12 +176,19 @@ export function buildResultDetails(
   let totalPoints = 0;
 
   for (const section of sections) {
+    const writingGroupsInSection = (section.questionGroups ?? []).filter(
+      (g) => g.groupType === "writing_task_1" || g.groupType === "writing_task_2"
+    );
+    const singleWritingGroup =
+      section.skill === "writing" && writingGroupsInSection.length === 1;
+
     for (const group of section.questionGroups ?? []) {
       const isMultiSelectGroup = group.groupType === "multiple_choice_multiple";
       const multiSelectKeys = isMultiSelectGroup
         ? collectMultiSelectKeys(group.questions ?? [])
         : null;
       const multiSelectSeen = new Set<string>();
+      const groupImageId = getGroupConfigImageId(group);
 
       for (const question of group.questions ?? []) {
         const studentAnswer =
@@ -207,6 +217,25 @@ export function buildResultDetails(
           totalPoints += question.points ?? 1;
         }
 
+        const rawMediaIds = isWriting
+          ? [
+              groupImageId,
+              ...(question.mediaIds ?? []).map(extractMediaId),
+              ...(singleWritingGroup
+                ? (section.mediaIds ?? []).map(extractMediaId)
+                : []),
+            ]
+          : (question.mediaIds ?? []).map(extractMediaId);
+        const mediaObjectIds: Types.ObjectId[] = [];
+        const seenMediaIds = new Set<string>();
+        for (const rawId of rawMediaIds) {
+          if (!rawId || !/^[0-9a-fA-F]{24}$/.test(rawId) || seenMediaIds.has(rawId)) {
+            continue;
+          }
+          seenMediaIds.add(rawId);
+          mediaObjectIds.push(new mongoose.Types.ObjectId(rawId));
+        }
+
         details.push({
           questionId: question._id,
           questionNumber: question.questionNumber,
@@ -217,6 +246,10 @@ export function buildResultDetails(
           isCorrect,
           explanation: question.explanation ?? null,
           prompt: question.prompt ?? "",
+          ...(question.promptDoc ? { promptDoc: question.promptDoc } : {}),
+          ...(isWriting || mediaObjectIds.length > 0
+            ? { mediaIds: mediaObjectIds }
+            : {}),
           points: question.points ?? 1,
         });
       }
@@ -226,15 +259,16 @@ export function buildResultDetails(
   return { details, questionCount, totalPoints };
 }
 
-export function serializeScores(scores: IAttemptScores): IAttemptScores {
+export function serializeScores(scores: IAttemptScores = {}): IAttemptScores {
+  const safeScores = scores ?? {};
   return {
-    listeningRaw: scores.listeningRaw,
-    listeningBand: scores.listeningBand,
-    readingRaw: scores.readingRaw,
-    readingBand: scores.readingBand,
-    writingTask1Band: scores.writingTask1Band,
-    writingTask2Band: scores.writingTask2Band,
-    writingBand: scores.writingBand,
-    overallBand: scores.overallBand,
+    listeningRaw: safeScores.listeningRaw,
+    listeningBand: safeScores.listeningBand,
+    readingRaw: safeScores.readingRaw,
+    readingBand: safeScores.readingBand,
+    writingTask1Band: safeScores.writingTask1Band,
+    writingTask2Band: safeScores.writingTask2Band,
+    writingBand: safeScores.writingBand,
+    overallBand: safeScores.overallBand,
   };
 }

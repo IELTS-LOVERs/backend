@@ -15,6 +15,7 @@ import {
   type IRefreshSession,
 } from "../users/user.model.js";
 import { invalidateAuthUserCache } from "../../common/middlewares/auth.middleware.js";
+import { ClassModel } from "../classes/class.model.js";
 import { isSingleDeviceRole } from "./auth.policy.js";
 import type { ChangePasswordBody, LoginBody, RegisterBody } from "./auth.validation.js";
 
@@ -136,13 +137,6 @@ function buildConsumedHashes(
     .filter((entry) => now.getTime() - entry.rotatedAt.getTime() < CONSUMED_HASH_RETENTION_MS)
     .slice(-MAX_CONSUMED_HASHES)
     .map((entry) => ({ tokenHash: entry.tokenHash, rotatedAt: entry.rotatedAt }));
-}
-
-/** I-1: rotate a session in memory (used for multi-session roles). */
-function rotateSession(session: IRefreshSession, newRefreshToken: string): void {
-  const now = new Date();
-  session.consumedTokenHashes = buildConsumedHashes(session, now);
-  session.tokenHash = hashRefreshToken(newRefreshToken);
 }
 
 function resolveRefreshExpiry(refreshToken: string): Date {
@@ -306,6 +300,21 @@ export async function register(
       email,
     });
     return { user, pendingApproval: true };
+  }
+
+  if (pendingClassCode) {
+    const targetClass = await ClassModel.findOne({ code: pendingClassCode });
+    if (targetClass) {
+      await ClassModel.updateOne(
+        { _id: targetClass._id },
+        { $addToSet: { students: user._id } }
+      );
+      user.pendingClassCode = undefined;
+      await UserModel.updateOne(
+        { _id: user._id },
+        { $unset: { pendingClassCode: 1 } }
+      );
+    }
   }
 
   const tokens = await issueTokens(user, userAgent);
@@ -517,23 +526,18 @@ export async function refresh(
   if (target.expiresAt.getTime() <= now) {
     // The 7-day remember-me window is over. Prune the session; do NOT revoke
     // the user's other (still valid) sessions.
-    if (enforced) {
-      const pullMatch = target.sessionId
-        ? { sessionId: target.sessionId }
-        : { tokenHash: target.tokenHash };
+    const pullMatch = target.sessionId
+      ? { sessionId: target.sessionId }
+      : { tokenHash: target.tokenHash };
+    await UserModel.updateOne(
+      { _id: user._id },
+      { $pull: { refreshSessions: pullMatch } }
+    );
+    if (enforced && target.sessionId && user.activeSessionId === target.sessionId) {
       await UserModel.updateOne(
-        { _id: user._id },
-        { $pull: { refreshSessions: pullMatch } }
+        { _id: user._id, activeSessionId: target.sessionId },
+        { $unset: { activeSessionId: 1 } }
       );
-      if (target.sessionId && user.activeSessionId === target.sessionId) {
-        await UserModel.updateOne(
-          { _id: user._id, activeSessionId: target.sessionId },
-          { $unset: { activeSessionId: 1 } }
-        );
-      }
-    } else {
-      user.refreshSessions = sessions.filter((entry) => entry !== target);
-      await user.save();
     }
     logger.warn("auth.refresh_failed", { userId: payload.sub, reason: "session_expired" });
     throw new UnauthorizedError("REFRESH_TOKEN_INVALID", "Refresh Token không hợp lệ.");
@@ -572,6 +576,7 @@ export async function refresh(
     return { accessToken: newAccessToken, refreshToken: newRefreshToken };
   }
 
+  const hadSessionId = Boolean(target.sessionId);
   const sessionId = target.sessionId ?? crypto.randomUUID();
   if (!target.sessionId) target.sessionId = sessionId;
   const newAccessToken = signAccessToken(user, sessionId);
@@ -579,11 +584,11 @@ export async function refresh(
 
   // Rotate in place, preserving the original session's createdAt/expiresAt so
   // the 7-day "remember me" window does not slide forward on every refresh.
+  const consumed = buildConsumedHashes(target, new Date(now));
   if (enforced) {
     // Atomic conditional update: if another device logged in between our read
     // and this write, the filter no longer matches and we must NOT overwrite
     // the newer session.
-    const consumed = buildConsumedHashes(target, new Date(now));
     const result = await UserModel.updateOne(
       {
         _id: user._id,
@@ -602,9 +607,29 @@ export async function refresh(
       throw sessionReplacedError();
     }
   } else {
-    rotateSession(target, newRefreshToken);
-    user.refreshSessions = sessions.filter((entry) => entry.expiresAt.getTime() > now);
-    await user.save();
+    const filter = hadSessionId
+      ? { _id: user._id, "refreshSessions.sessionId": sessionId }
+      : { _id: user._id, "refreshSessions.tokenHash": target.tokenHash };
+    const setFields: Record<string, unknown> = {
+      "refreshSessions.$.tokenHash": hashRefreshToken(newRefreshToken),
+      "refreshSessions.$.consumedTokenHashes": consumed,
+    };
+    if (!hadSessionId) {
+      setFields["refreshSessions.$.sessionId"] = sessionId;
+    }
+
+    const result = await UserModel.updateOne(filter, { $set: setFields });
+    if (result.matchedCount === 0) {
+      logger.warn("auth.refresh_failed", { userId: payload.sub, reason: "concurrent_rotation" });
+      throw new UnauthorizedError("REFRESH_TOKEN_INVALID", "Refresh Token không hợp lệ.");
+    }
+
+    if (sessions.some((entry) => entry !== target && entry.expiresAt.getTime() <= now)) {
+      await UserModel.updateOne(
+        { _id: user._id },
+        { $pull: { refreshSessions: { expiresAt: { $lte: new Date(now) } } } }
+      );
+    }
   }
 
   if (benignRace) {

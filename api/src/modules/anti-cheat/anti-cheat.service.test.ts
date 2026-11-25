@@ -1,13 +1,22 @@
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EXAM_GRACE_PERIOD_SECONDS } from "../../config/constants.js";
+import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
+import { ClassModel } from "../classes/class.model.js";
+import { ExamModel } from "../exams/exam.model.js";
 import { ExamEventModel } from "./exam-event.model.js";
 import {
   evaluateSuspicious,
+  getAttemptEvents,
   getSuspiciousAttempts,
   logEvent,
   summarizeEvents,
 } from "./anti-cheat.service.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const thresholds = { tabSwitch: 5, fullscreenExit: 2, paste: 3 };
 
@@ -104,18 +113,39 @@ describe("summarizeEvents", () => {
 describe("getSuspiciousAttempts", () => {
   const teacherId = new mongoose.Types.ObjectId().toString();
 
-  it("only reports attempts owned by the teacher and sorts by total events", async () => {
+  function mockEmptyScope(examIds: mongoose.Types.ObjectId[] = []) {
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    } as never);
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue(examIds.map((_id) => ({ _id }))),
+      }),
+    } as never);
+  }
+
+  it("scopes teacher query in MongoDB with .select() and sorts by total events", async () => {
+    const ownedExamId = new mongoose.Types.ObjectId();
     const ownedAttemptId = new mongoose.Types.ObjectId();
-    const foreignAttemptId = new mongoose.Types.ObjectId();
+
+    mockEmptyScope([ownedExamId]);
 
     const mockFind = {
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
       sort: vi.fn().mockReturnThis(),
       limit: vi.fn().mockResolvedValue([
         {
           _id: ownedAttemptId,
           examId: {
-            _id: new mongoose.Types.ObjectId(),
+            _id: ownedExamId,
             title: "Owned Exam",
             createdBy: new mongoose.Types.ObjectId(teacherId),
           },
@@ -123,21 +153,14 @@ describe("getSuspiciousAttempts", () => {
           assignmentId: null,
           submittedAt: new Date("2026-09-18"),
         },
-        {
-          _id: foreignAttemptId,
-          examId: {
-            _id: new mongoose.Types.ObjectId(),
-            title: "Foreign Exam",
-            createdBy: new mongoose.Types.ObjectId(),
-          },
-          studentId: { fullName: "Student Two", email: "s2@test.com" },
-          assignmentId: null,
-          submittedAt: new Date("2026-09-18"),
-        },
       ]),
     };
 
-    vi.spyOn(AttemptModel, "find").mockReturnValueOnce(mockFind as never);
+    let capturedQuery: Record<string, unknown> | undefined;
+    vi.spyOn(AttemptModel, "find").mockImplementationOnce((q) => {
+      capturedQuery = q as Record<string, unknown>;
+      return mockFind as never;
+    });
     vi.spyOn(ExamEventModel, "aggregate").mockResolvedValueOnce([
       { _id: { attemptId: ownedAttemptId, type: "TAB_SWITCH" }, count: 3 },
       { _id: { attemptId: ownedAttemptId, type: "PASTE" }, count: 1 },
@@ -145,6 +168,10 @@ describe("getSuspiciousAttempts", () => {
 
     const result = await getSuspiciousAttempts(teacherId, "teacher", 50);
 
+    expect(capturedQuery?.$or).toEqual([{ examId: { $in: [ownedExamId] } }]);
+    expect(mockFind.select).toHaveBeenCalledWith(
+      "_id examId studentId assignmentId submittedAt updatedAt"
+    );
     expect(result.total).toBe(1);
     expect(result.items[0].attemptId).toBe(ownedAttemptId.toString());
     expect(result.items[0].examTitle).toBe("Owned Exam");
@@ -152,8 +179,60 @@ describe("getSuspiciousAttempts", () => {
     expect(result.items[0].eventsByType).toEqual({ TAB_SWITCH: 3, PASTE: 1 });
   });
 
+  it("includes suspicious attempts of class students even on unowned exams", async () => {
+    const classStudentId = new mongoose.Types.ObjectId();
+    const attemptId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          { _id: new mongoose.Types.ObjectId(), students: [classStudentId] },
+        ]),
+      }),
+    } as never);
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+
+    const mockFind = {
+      select: vi.fn().mockReturnThis(),
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([
+        {
+          _id: attemptId,
+          examId: { _id: new mongoose.Types.ObjectId(), title: "Other Exam", createdBy: new mongoose.Types.ObjectId() },
+          studentId: { fullName: "Class Student", email: "cs@test.com" },
+          assignmentId: null,
+          submittedAt: null,
+        },
+      ]),
+    };
+
+    let capturedQuery: Record<string, unknown> | undefined;
+    vi.spyOn(AttemptModel, "find").mockImplementationOnce((q) => {
+      capturedQuery = q as Record<string, unknown>;
+      return mockFind as never;
+    });
+    vi.spyOn(ExamEventModel, "aggregate").mockResolvedValueOnce([
+      { _id: { attemptId, type: "TAB_SWITCH" }, count: 6 },
+    ] as never);
+
+    const result = await getSuspiciousAttempts(teacherId, "teacher", 50);
+
+    expect(capturedQuery?.$or).toEqual([{ studentId: { $in: [classStudentId] } }]);
+    expect(result.total).toBe(1);
+    expect(result.items[0].studentName).toBe("Class Student");
+  });
+
   it("returns an empty report when nothing is suspicious", async () => {
+    mockEmptyScope([new mongoose.Types.ObjectId()]);
+
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockReturnThis(),
       sort: vi.fn().mockReturnThis(),
       limit: vi.fn().mockResolvedValue([]),
@@ -164,7 +243,72 @@ describe("getSuspiciousAttempts", () => {
   });
 });
 
-describe("logEvent server timestamp (FIX-16)", () => {
+describe("getAttemptEvents class-teacher access (BE-HIGH-02)", () => {
+  it("allows teacher of student's class to view attempt events", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toString();
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: attemptId,
+          studentId,
+          examId: { _id: new mongoose.Types.ObjectId(), createdBy: new mongoose.Types.ObjectId() },
+          assignmentId: null,
+          suspicious: false,
+        }),
+      }),
+    } as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+    vi.spyOn(ExamEventModel, "find").mockReturnValueOnce({
+      sort: vi.fn().mockResolvedValue([]),
+    } as never);
+
+    const res = await getAttemptEvents(attemptId.toString(), {
+      id: teacherId,
+      role: "teacher",
+    });
+    expect(res.attemptId).toBe(attemptId.toString());
+  });
+});
+
+describe("logEvent server timestamp & status/expiry guards", () => {
+  it("rejects events when attempt isSubmitting or expired past grace period", async () => {
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(AttemptModel, "findById").mockResolvedValueOnce({
+      _id: attemptId,
+      studentId,
+      status: "in_progress",
+      isSubmitting: true,
+    } as never);
+
+    await expect(
+      logEvent(
+        { attemptId: attemptId.toString(), type: "TAB_SWITCH" },
+        studentId.toString()
+      )
+    ).rejects.toMatchObject({ errorCode: "EXAM_ALREADY_SUBMITTED" });
+
+    vi.spyOn(AttemptModel, "findById").mockResolvedValueOnce({
+      _id: attemptId,
+      studentId,
+      status: "in_progress",
+      isSubmitting: false,
+      expiresAt: new Date(Date.now() - (EXAM_GRACE_PERIOD_SECONDS + 10) * 1000),
+    } as never);
+
+    await expect(
+      logEvent(
+        { attemptId: attemptId.toString(), type: "TAB_SWITCH" },
+        studentId.toString()
+      )
+    ).rejects.toMatchObject({ errorCode: "EXAM_EXPIRED" });
+  });
   it("always stores a server timestamp and keeps the client one in metadata", async () => {
     const attemptId = new mongoose.Types.ObjectId();
     const studentId = new mongoose.Types.ObjectId();

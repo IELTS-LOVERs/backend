@@ -1,5 +1,7 @@
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import mongoose, { type Types } from "mongoose";
+import { env } from "../../config/env.js";
+import { mediaKeyFromUrl } from "../../config/minio.js";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
 import { csvEscape } from "../../common/utils/csv.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
@@ -8,12 +10,28 @@ import { AttemptModel, type IAttempt } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
 import { countExamQuestions, countExamPoints, normalizeBannerUrl } from "../exams/exam.service.js";
+import { resolveMediaKeyUrl } from "../media/media.service.js";
 import {
   buildCollectionPremiumMap,
   hasExamPostSubmissionResources,
   isExamPremiumForPractice,
 } from "./exam-tier.js";
 import type { CatalogQuery, HeatmapQuery } from "./practice.validation.js";
+
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+export const DEFAULT_PRACTICE_CATALOG_LIMIT = 200;
+export const MAX_PRACTICE_CATALOG_LIMIT = 200;
+
+async function resolveBannerUrl(url: string | null | undefined): Promise<string | undefined> {
+  if (!url) return undefined;
+  if (env.MINIO_BUCKET_POLICY === "private") {
+    const key = mediaKeyFromUrl(url);
+    if (key) {
+      return await resolveMediaKeyUrl(key);
+    }
+  }
+  return normalizeBannerUrl(url) ?? undefined;
+}
 
 export const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
 
@@ -99,8 +117,16 @@ export interface CatalogItem {
   progress: CatalogItemProgress;
 }
 
+export interface CatalogPagination {
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
+
 export interface CatalogResponse {
   items: CatalogItem[];
+  pagination?: CatalogPagination;
 }
 
 export interface HeatmapDay {
@@ -208,26 +234,55 @@ export async function getPracticeCatalog(
     filter.title = new RegExp(escapeRegExp(query.search.trim()), "i");
   }
 
+  const page = Math.max(1, query.page ?? 1);
+  const limit = Math.min(
+    Math.max(1, query.limit ?? DEFAULT_PRACTICE_CATALOG_LIMIT),
+    MAX_PRACTICE_CATALOG_LIMIT
+  );
+  const skip = (page - 1) * limit;
+
   let examsQuery = ExamModel.find(filter);
   if (typeof (examsQuery as { select?: unknown }).select === "function") {
     examsQuery = (examsQuery as { select: (p: string) => typeof examsQuery }).select(
-      "-sections.passageDoc -sections.instructionsDoc -sections.transcript -sections.mediaIds"
+      "_id title bannerUrl durationMinutes createdAt kind isPremium curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
     );
   }
-  let chainedExams = examsQuery.sort({
+  const sortedQuery = examsQuery.sort({
     "curriculum.collectionName": 1,
     "curriculum.testNumber": 1,
     "curriculum.orderIndex": 1,
     "curriculum.part": 1,
     title: 1,
   });
-  if (typeof (chainedExams as { lean?: unknown }).lean === "function") {
-    chainedExams = (chainedExams as { lean: () => typeof chainedExams }).lean();
+  const hasPaginationChain =
+    typeof (sortedQuery as { skip?: unknown }).skip === "function" &&
+    typeof (sortedQuery as { limit?: unknown }).limit === "function";
+
+  let chainedExams: unknown = sortedQuery;
+  if (hasPaginationChain) {
+    chainedExams = (
+      chainedExams as { skip: (n: number) => { limit: (n: number) => unknown } }
+    )
+      .skip(skip)
+      .limit(limit);
   }
-  const exams = (await chainedExams) as unknown as IExam[];
+  if (typeof (chainedExams as { lean?: unknown }).lean === "function") {
+    chainedExams = (chainedExams as { lean: () => unknown }).lean();
+  }
+  const [exams, total] = await Promise.all([
+    chainedExams as Promise<IExam[]>,
+    hasPaginationChain ? ExamModel.countDocuments(filter) : Promise.resolve(-1),
+  ]);
+  const resolvedTotal = total >= 0 ? total : exams.length;
+  const pagination: CatalogPagination = {
+    total: resolvedTotal,
+    page,
+    limit,
+    totalPages: Math.ceil(resolvedTotal / limit) || 1,
+  };
 
   if (exams.length === 0) {
-    return { items: [] };
+    return { items: [], pagination };
   }
 
   const examIds = exams.map((e) => e._id);
@@ -259,96 +314,102 @@ export async function getPracticeCatalog(
     .filter((name) => name.trim().length > 0);
   const collectionPremiumMap = await buildCollectionPremiumMap(collectionNames);
 
-  const items: CatalogItem[] = exams.map((exam) => {
-    const totalQCount = countExamQuestions(exam);
-    const totalPoints = countExamPoints(exam);
-    const examAttempts = attemptsByExam.get(exam._id.toString()) ?? [];
+  const items: CatalogItem[] = await Promise.all(
+    exams.map(async (exam) => {
+      const totalQCount = countExamQuestions(exam);
+      const totalPoints = countExamPoints(exam);
+      const examAttempts = attemptsByExam.get(exam._id.toString()) ?? [];
 
-    const inProgress = examAttempts.find((a) => a.status === "in_progress");
-    let progress: CatalogItemProgress;
+      const inProgress = examAttempts.find((a) => a.status === "in_progress");
+      let progress: CatalogItemProgress;
 
-    if (inProgress) {
-      progress = {
-        status: "in_progress",
-        attemptId: inProgress._id.toString(),
-      };
-    } else {
-      const submittedAttempts = examAttempts.filter((a) => a.status === "submitted");
-      if (submittedAttempts.length > 0) {
-        submittedAttempts.sort((a, b) => {
-          const tA = (a.submittedAt ?? a.updatedAt ?? a.startedAt).getTime();
-          const tB = (b.submittedAt ?? b.updatedAt ?? b.startedAt).getTime();
-          return tB - tA;
-        });
-
-        const latest = submittedAttempts[0];
-        const rawScore = (latest.scores?.listeningRaw ?? 0) + (latest.scores?.readingRaw ?? 0);
-        const attemptPoints = latest.totalPoints || totalPoints;
-        const percentage = attemptPoints > 0 ? Math.round((rawScore / attemptPoints) * 100) : 0;
-
+      if (inProgress) {
         progress = {
-          status: "completed",
-          attemptId: latest._id.toString(),
-          lastSubmittedAt: latest.submittedAt,
-          rawScore,
-          totalPoints: attemptPoints,
-          percentage,
-          correctCount: latest.correctCount,
-          wrongCount: latest.wrongCount,
-          blankCount: latest.blankCount,
+          status: "in_progress",
+          attemptId: inProgress._id.toString(),
         };
       } else {
-        progress = {
-          status: "not_started",
-        };
-      }
-    }
+        const submittedAttempts = examAttempts.filter(
+          (a) => a.status === "submitted" || a.status === "expired"
+        );
+        if (submittedAttempts.length > 0) {
+          submittedAttempts.sort((a, b) => {
+            const refA = a.submittedAt ?? a.updatedAt ?? a.startedAt;
+            const refB = b.submittedAt ?? b.updatedAt ?? b.startedAt;
+            const tA = refA ? new Date(refA).getTime() : 0;
+            const tB = refB ? new Date(refB).getTime() : 0;
+            return tB - tA;
+          });
 
-    const skills = Array.from(new Set(exam.sections.map((s) => s.skill)));
-    const parts = Array.from(new Set(exam.sections.map((s) => s.part))).sort((a, b) => a - b);
-    const sections = exam.sections.map((s) => ({
-      skill: s.skill,
-      part: s.part,
-      title: s.title,
-    }));
+          const latest = submittedAttempts[0];
+          const rawScore = (latest.scores?.listeningRaw ?? 0) + (latest.scores?.readingRaw ?? 0);
+          const attemptPoints = totalPoints === 0 ? 0 : latest.totalPoints || totalPoints;
+          const percentage = attemptPoints > 0 ? Math.round((rawScore / attemptPoints) * 100) : 0;
 
-    const questionTypes: string[] = [];
-    for (const section of exam.sections) {
-      for (const group of section.questionGroups || []) {
-        if (group.groupType && !questionTypes.includes(group.groupType)) {
-          questionTypes.push(group.groupType);
+          progress = {
+            status: "completed",
+            attemptId: latest._id.toString(),
+            lastSubmittedAt: latest.submittedAt,
+            rawScore,
+            totalPoints: attemptPoints,
+            percentage,
+            correctCount: latest.correctCount,
+            wrongCount: latest.wrongCount,
+            blankCount: latest.blankCount,
+          };
+        } else {
+          progress = {
+            status: "not_started",
+          };
         }
       }
-    }
 
-    return {
-      examId: exam._id.toString(),
-      title: exam.title,
-      bannerUrl: normalizeBannerUrl(exam.bannerUrl) ?? undefined,
-      durationMinutes: exam.durationMinutes,
-      createdAt: exam.createdAt,
-      questionCount: totalQCount,
-      totalPoints,
-      kind: "practice",
-      isPremium: isExamPremiumForPractice(exam, collectionPremiumMap),
-      hasPostSubmissionResources: hasExamPostSubmissionResources(exam),
-      curriculum: exam.curriculum
-        ? {
-            collectionName: exam.curriculum.collectionName,
-            testNumber: exam.curriculum.testNumber,
-            part: exam.curriculum.part,
-            orderIndex: exam.curriculum.orderIndex,
+      const skills = Array.from(new Set(exam.sections.map((s) => s.skill)));
+      const parts = Array.from(new Set(exam.sections.map((s) => s.part))).sort((a, b) => a - b);
+      const sections = exam.sections.map((s) => ({
+        skill: s.skill,
+        part: s.part,
+        title: s.title,
+      }));
+
+      const questionTypes: string[] = [];
+      for (const section of exam.sections) {
+        for (const group of section.questionGroups || []) {
+          if (group.groupType && !questionTypes.includes(group.groupType)) {
+            questionTypes.push(group.groupType);
           }
-        : undefined,
-      skills,
-      parts,
-      sections,
-      questionTypes,
-      progress,
-    };
-  });
+        }
+      }
 
-  return { items };
+      return {
+        examId: exam._id.toString(),
+        title: exam.title,
+        bannerUrl: await resolveBannerUrl(exam.bannerUrl),
+        durationMinutes: exam.durationMinutes,
+        createdAt: exam.createdAt,
+        questionCount: totalQCount,
+        totalPoints,
+        kind: "practice",
+        isPremium: isExamPremiumForPractice(exam, collectionPremiumMap),
+        hasPostSubmissionResources: hasExamPostSubmissionResources(exam),
+        curriculum: exam.curriculum
+          ? {
+              collectionName: exam.curriculum.collectionName,
+              testNumber: exam.curriculum.testNumber,
+              part: exam.curriculum.part,
+              orderIndex: exam.curriculum.orderIndex,
+            }
+          : undefined,
+        skills,
+        parts,
+        sections,
+        questionTypes,
+        progress,
+      };
+    })
+  );
+
+  return { items, pagination };
 }
 
 /**
@@ -414,7 +475,7 @@ export async function getPracticeHeatmap(
 
   let attemptsFind = AttemptModel.find({
     studentId: new mongoose.Types.ObjectId(targetStudentId),
-    status: "submitted",
+    status: { $in: ["submitted", "expired"] },
     suspicious: { $ne: true },
     submittedAt: { $gte: startUtc, $lte: endUtc },
   });
@@ -493,23 +554,26 @@ export async function getPracticeHeatmap(
     cursor = addDays(cursor, 1);
   }
 
-  // Calculate streaks
+  // Calculate streaks (Writing-only practice days count toward activity streaks)
+  const isHeatmapDayActive = (day: HeatmapDay | undefined): boolean =>
+    Boolean(day && day.listening + day.reading + day.writing > 0);
+
   const dayMap = new Map<string, HeatmapDay>(days.map((d) => [d.date, d]));
   const yesterdayKey = addDays(todayKey, -1);
 
   let currentStreak = 0;
   let streakCursor: string | null = null;
 
-  if (dayMap.get(todayKey)?.status !== "none") {
+  if (isHeatmapDayActive(dayMap.get(todayKey))) {
     streakCursor = todayKey;
-  } else if (dayMap.get(yesterdayKey)?.status !== "none") {
+  } else if (isHeatmapDayActive(dayMap.get(yesterdayKey))) {
     streakCursor = yesterdayKey;
   }
 
   if (streakCursor) {
     while (streakCursor) {
       const d = dayMap.get(streakCursor);
-      if (d && d.status !== "none") {
+      if (isHeatmapDayActive(d)) {
         currentStreak += 1;
         streakCursor = addDays(streakCursor, -1);
       } else {
@@ -522,7 +586,7 @@ export async function getPracticeHeatmap(
   let longestStreak = 0;
   let tempStreak = 0;
   for (const day of days) {
-    if (day.status !== "none") {
+    if (isHeatmapDayActive(day)) {
       tempStreak += 1;
       if (tempStreak > longestStreak) longestStreak = tempStreak;
     } else {
@@ -544,6 +608,22 @@ export async function getPracticeHeatmap(
   };
 }
 
+function isObjectivePracticeAttempt(attempt: {
+  skills?: string[];
+  totalPoints?: number;
+  questionCount?: number;
+  examId?: { sections?: Array<{ skill: string }> };
+}): boolean {
+  const skills =
+    attempt.skills && attempt.skills.length > 0
+      ? attempt.skills
+      : (attempt.examId?.sections ?? []).map((s) => s.skill);
+  if (skills.length > 0) {
+    return skills.some((s) => s === "listening" || s === "reading");
+  }
+  return (attempt.totalPoints ?? 0) > 0 || (attempt.questionCount ?? 0) > 0;
+}
+
 /**
  * Class weekly report with CSV export
  */
@@ -553,11 +633,39 @@ export async function getClassWeeklyReport(
   weekStartQuery?: string,
   studentIdFilter?: string
 ): Promise<WeeklyReportResponse> {
-  const cls = await ClassModel.findById(classId)
-    .populate<{
-      students: Array<{ _id: Types.ObjectId; fullName: string; email: string }>;
-    }>("students", "fullName email")
-    .lean();
+  if (!OBJECT_ID_REGEX.test(classId)) {
+    throw new BadRequestError("INVALID_CLASS_ID", "Mã lớp học không hợp lệ.");
+  }
+
+  let clsFind: unknown = ClassModel.findById(classId);
+  if (clsFind && typeof (clsFind as { select?: unknown }).select === "function") {
+    clsFind = (clsFind as { select: (p: string) => unknown }).select(
+      "name code teacherId students"
+    );
+  }
+  const clsPopulated = (clsFind as {
+    populate: (
+      path: string,
+      select: string
+    ) => { lean: () => Promise<{
+      _id: Types.ObjectId;
+      name: string;
+      code?: string;
+      teacherId: Types.ObjectId;
+      students?: Array<{ _id: Types.ObjectId; fullName: string; email: string }>;
+    } | null> };
+  })
+    .populate("students", "fullName email");
+  const cls =
+    typeof (clsPopulated as { lean?: unknown }).lean === "function"
+      ? await clsPopulated.lean()
+      : await (clsPopulated as unknown as Promise<{
+          _id: Types.ObjectId;
+          name: string;
+          code?: string;
+          teacherId: Types.ObjectId;
+          students?: Array<{ _id: Types.ObjectId; fullName: string; email: string }>;
+        } | null>);
 
   if (!cls) {
     throw new NotFoundError("Lớp học không tồn tại.");
@@ -601,7 +709,7 @@ export async function getClassWeeklyReport(
   const attempts = studentIds.length > 0
     ? await AttemptModel.find({
         studentId: { $in: studentIds },
-        status: "submitted",
+        status: { $in: ["submitted", "expired"] },
         $or: [
           { submittedAt: { $gte: startUtc, $lte: endUtc } },
           { assignmentId: { $in: assignmentIds } },
@@ -615,6 +723,13 @@ export async function getClassWeeklyReport(
         .lean()
     : [];
 
+  const attemptsByStudent = new Map<string, typeof attempts>();
+  for (const attempt of attempts) {
+    const sId = attempt.studentId.toString();
+    const list = attemptsByStudent.get(sId) ?? [];
+    list.push(attempt);
+    attemptsByStudent.set(sId, list);
+  }
 
   const weekDayKeys: string[] = [];
   for (let i = 0; i < 7; i++) {
@@ -626,7 +741,7 @@ export async function getClassWeeklyReport(
 
   const studentsReport: WeeklyReportStudentItem[] = studentList.map((st) => {
     const sId = st._id.toString();
-    const studentAttempts = attempts.filter((a) => a.studentId.toString() === sId);
+    const studentAttempts = attemptsByStudent.get(sId) ?? [];
 
     // Assignments due & completed for this student
     const studentAssignments = assignments.filter((assign) => {
@@ -641,7 +756,9 @@ export async function getClassWeeklyReport(
 
     for (const assign of studentAssignments) {
       const hasSubmitted = studentAttempts.some(
-        (a) => a.assignmentId?.toString() === assign._id.toString() && a.status === "submitted"
+        (a) =>
+          a.assignmentId?.toString() === assign._id.toString() &&
+          (a.status === "submitted" || a.status === "expired")
       );
       if (hasSubmitted) assignmentsCompletedCount += 1;
     }
@@ -669,15 +786,22 @@ export async function getClassWeeklyReport(
       return kind === "mock";
     });
 
+    const objectivePracticeAttempts = weekPracticeAttempts.filter(
+      isObjectivePracticeAttempt
+    );
     let practiceAccuracy: number | null = null;
-    if (weekPracticeAttempts.length > 0) {
+    if (objectivePracticeAttempts.length > 0) {
       let totalRaw = 0;
       let totalMax = 0;
-      for (const p of weekPracticeAttempts) {
+      for (const p of objectivePracticeAttempts) {
+        const maxPts = p.totalPoints || p.questionCount || 0;
+        if (maxPts <= 0) continue;
         totalRaw += (p.scores?.listeningRaw ?? 0) + (p.scores?.readingRaw ?? 0);
-        totalMax += p.totalPoints || p.questionCount || 1;
+        totalMax += maxPts;
       }
-      practiceAccuracy = totalMax > 0 ? Math.round((totalRaw / totalMax) * 100) : 0;
+      if (totalMax > 0) {
+        practiceAccuracy = Math.round((totalRaw / totalMax) * 100);
+      }
     }
 
     let mockAverageBand: number | null = null;

@@ -1,5 +1,13 @@
 import { z } from "zod";
-import { RichDocSchema } from "../exams/exam.validation.js";
+import {
+  QuestionGroupConfigObjectSchema,
+  QuestionGroupConfigSchema,
+  QuestionGroupTypeEnum,
+  RichDocSchema,
+} from "../exams/exam.validation.js";
+
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+const objectIdSchema = z.string().regex(OBJECT_ID_REGEX, "ID không hợp lệ");
 
 const SkillEnum = z.enum(["listening", "reading", "writing"]);
 
@@ -10,7 +18,7 @@ const BankQuestionItemSchema = z.object({
   acceptedAnswers: z.array(z.string()).default([]),
   points: z.number().int("Điểm phải là số nguyên").min(1).max(10).default(1),
   explanation: z.string().optional(),
-  mediaIds: z.array(z.string()).default([]),
+  mediaIds: z.array(objectIdSchema).default([]),
 });
 
 /**
@@ -22,10 +30,10 @@ export const CreateQuestionSchema = z.object({
   body: z.object({
     skill: SkillEnum,
     part: z.number().int().min(1).max(4),
-    groupType: z.string().min(1, "Dạng câu hỏi không hợp lệ"),
+    groupType: QuestionGroupTypeEnum,
     instructions: z.string().default(""),
     instructionsDoc: RichDocSchema.optional().nullable(),
-    config: z.record(z.string(), z.any()).default({}),
+    config: QuestionGroupConfigSchema,
     questions: z.array(BankQuestionItemSchema).min(1, "Nhóm câu hỏi phải có ít nhất 1 câu"),
   }),
 });
@@ -43,15 +51,15 @@ export const CreateQuestionSchema = z.object({
  */
 export const UpdateQuestionSchema = z.object({
   params: z.object({
-    id: z.string().min(1, "Thiếu ID nhóm câu hỏi"),
+    id: objectIdSchema,
   }),
   body: z.object({
     skill: SkillEnum.optional(),
     part: z.number().int().min(1).max(4).optional(),
-    groupType: z.string().min(1, "Dạng câu hỏi không hợp lệ").optional(),
+    groupType: QuestionGroupTypeEnum.optional(),
     instructions: z.string().optional(),
     instructionsDoc: RichDocSchema.optional().nullable(),
-    config: z.record(z.string(), z.any()).optional(),
+    config: QuestionGroupConfigObjectSchema.optional(),
     questions: z.array(BankQuestionItemSchema).min(1, "Nhóm câu hỏi phải có ít nhất 1 câu").optional(),
   }),
 });
@@ -61,7 +69,7 @@ export const ListQuestionsSchema = z.object({
     skill: SkillEnum.optional(),
     part: z.coerce.number().int().min(1).max(4).optional(),
     /** Matches the group's `groupType`. */
-    type: z.string().optional(),
+    type: QuestionGroupTypeEnum.optional(),
     createdBy: z.string().optional(),
     scope: z.enum(["own", "all"]).optional(),
     search: z.string().max(100).optional(),

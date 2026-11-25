@@ -1,20 +1,24 @@
-import crypto from "crypto";
 import mongoose, { type Types } from "mongoose";
 import { EXAM_GRACE_PERIOD_SECONDS } from "../../config/constants.js";
 import {
   BadRequestError,
+  ConflictError,
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
+import {
+  assertTeacherCanViewAttempt,
+  getTeacherAttemptScope,
+} from "../../common/utils/attempt-access.util.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { resolveBandScore } from "../../common/utils/band-conversion.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { countExamPoints } from "../../common/utils/exam-points.util.js";
 import { calculateOverallBand } from "../../common/utils/ielts-calculator.js";
 import { logger } from "../../common/utils/logger.js";
 import { AssignmentModel, type IAssignment } from "../assignments/assignment.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
-import { assertTeacherOwnsAttempt } from "../grading/grading.service.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
 import {
   buildCollectionPremiumMap,
@@ -58,6 +62,7 @@ import {
   collectCandidateQuestionIds,
   computeRemainingSeconds,
   examMediaPresignTtl,
+  loadPopulatedExam,
   presignMediaMap,
   shuffleQuestionIds,
 } from "./attempt-candidate.builder.js";
@@ -111,23 +116,6 @@ function serializeStartResult(
   };
 }
 
-async function loadPopulatedExam(examId: Types.ObjectId | string): Promise<IExam> {
-  const query = ExamModel.findById(examId);
-  const exam =
-    typeof (query as { populate?: unknown }).populate === "function"
-      ? await (query as { populate: (opts: unknown) => Promise<IExam | null> }).populate([
-          { path: "sections.mediaIds", model: "Media" },
-          { path: "listeningAudioMediaId", model: "Media" },
-        ])
-      : await (query as unknown as Promise<IExam | null>);
-
-  if (!exam) {
-    throw new NotFoundError("Đề thi không tồn tại.");
-  }
-
-  return exam;
-}
-
 export async function startAttempt(
   studentId: string,
   examId: string,
@@ -135,6 +123,13 @@ export async function startAttempt(
   practiceMode?: "free" | "premium",
   actor?: { role: string; accountTier?: "free" | "premium" }
 ): Promise<StartAttemptResult> {
+  if (!/^[0-9a-fA-F]{24}$/.test(String(examId).trim())) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
+  }
+  if (assignmentId !== undefined && !/^[0-9a-fA-F]{24}$/.test(String(assignmentId).trim())) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID bài tập không hợp lệ.");
+  }
+
   const exam = await ExamModel.findById(examId);
 
   if (!exam) {
@@ -167,16 +162,16 @@ export async function startAttempt(
   }
 
   let effectivePracticeMode: "free" | "premium" | undefined =
-    env.ENABLE_PREMIUM_TIERS ? practiceMode : undefined;
+    env.ENABLE_PREMIUM_TIERS && isPractice ? practiceMode : undefined;
 
-  if (env.ENABLE_PREMIUM_TIERS && !assignmentId && isPractice) {
+  if (env.ENABLE_PREMIUM_TIERS && !assignmentId) {
     let examIsPremium = Boolean(exam.isPremium);
     if (!examIsPremium && exam.curriculum?.collectionName) {
       const colMap = await buildCollectionPremiumMap([exam.curriculum.collectionName]);
       examIsPremium = isExamPremiumForPractice(exam, colMap);
     }
 
-    if (examIsPremium || practiceMode === "premium") {
+    if (examIsPremium || (isPractice && practiceMode === "premium")) {
       let resolvedRole = actor?.role;
       let resolvedTier = actor?.accountTier;
       if (!resolvedRole || !resolvedTier) {
@@ -201,7 +196,7 @@ export async function startAttempt(
       }
     }
 
-    if (!effectivePracticeMode && actor?.role === "student") {
+    if (isPractice && !effectivePracticeMode && actor?.role === "student") {
       effectivePracticeMode = actor.accountTier === "premium" ? "premium" : "free";
     }
   }
@@ -270,7 +265,11 @@ export async function startAttempt(
   // FIX-12: when starting from an assignment, prefer the attempt already bound
   // to that assignment so multi-attempt accounting stays correct.
   let existingAttempt = assignmentId
-    ? await AttemptModel.findOne({ studentId, assignmentId, status: "in_progress" })
+    ? await AttemptModel.findOne({
+        studentId,
+        assignmentId,
+        status: "in_progress",
+      })
     : null;
 
   if (!existingAttempt) {
@@ -279,16 +278,60 @@ export async function startAttempt(
       examId,
       status: "in_progress",
     });
+  }
 
-    // Attach the assignment to a free attempt so this submission counts toward
-    // the assignment's maxAttempts (only when the assignment was validated).
-    if (existingAttempt && assignmentDoc && !existingAttempt.assignmentId) {
-      existingAttempt.assignmentId = assignmentDoc._id;
-      await existingAttempt.save();
+  if (existingAttempt?.isSubmitting) {
+    throw new ConflictError(
+      "SUBMISSION_IN_PROGRESS",
+      "Bài làm trước đang được xử lý nộp, vui lòng thử lại sau giây lát."
+    );
+  }
+
+  if (
+    existingAttempt &&
+    existingAttempt.expiresAt &&
+    existingAttempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000 <=
+      Date.now()
+  ) {
+    await finalizeAttempt(
+      existingAttempt,
+      existingAttempt.expiresAt,
+      "Bài thi đã được tự động nộp do hết thời gian làm bài.",
+      "expired"
+    );
+    existingAttempt = null;
+
+    if (assignmentDoc) {
+      const updatedCompleted = await AttemptModel.countDocuments({
+        studentId,
+        assignmentId: assignmentDoc._id,
+        status: { $in: ["submitted", "expired"] },
+      });
+      if (updatedCompleted >= (assignmentDoc.maxAttempts ?? 1)) {
+        throw new BadRequestError(
+          "ASSIGNMENT_MAX_ATTEMPTS_REACHED",
+          "Bạn đã hoàn thành số lần làm bài tối đa của bài tập này."
+        );
+      }
     }
   }
 
   if (existingAttempt) {
+    const existingAssignmentId = existingAttempt.assignmentId?.toString();
+    if (existingAssignmentId && (!assignmentId || existingAssignmentId !== assignmentId)) {
+      throw new ConflictError(
+        "ATTEMPT_ASSIGNMENT_CONFLICT",
+        "Bạn đang có một bài làm chưa nộp thuộc bài tập khác cho đề thi này."
+      );
+    }
+
+    // Attach the assignment to a free attempt so this submission counts toward
+    // the assignment's maxAttempts (only when the assignment was validated).
+    if (assignmentDoc && !existingAttempt.assignmentId) {
+      existingAttempt.assignmentId = assignmentDoc._id;
+      await existingAttempt.save();
+    }
+
     return serializeStartResult(
       existingAttempt,
       applyQuestionOrder(candidateExam, existingAttempt.questionOrder ?? []),
@@ -304,15 +347,13 @@ export async function startAttempt(
 
   const skills = [...new Set((populatedExam.sections ?? []).map((s) => s.skill))];
   let questionCount = 0;
-  let totalPoints = 0;
   for (const s of populatedExam.sections ?? []) {
+    if (s.skill === "writing") continue;
     for (const g of s.questionGroups ?? []) {
       questionCount += (g.questions ?? []).length;
-      for (const q of g.questions ?? []) {
-        totalPoints += q.points ?? 1;
-      }
     }
   }
+  const totalPoints = countExamPoints(populatedExam);
 
   try {
     const attempt = await AttemptModel.create({
@@ -348,7 +389,32 @@ export async function startAttempt(
         status: "in_progress",
       });
 
+      if (concurrentAttempt?.isSubmitting) {
+        throw new ConflictError(
+          "SUBMISSION_IN_PROGRESS",
+          "Bài làm trước đang được xử lý nộp, vui lòng thử lại sau giây lát."
+        );
+      }
+
       if (concurrentAttempt) {
+        const existingAssignmentId = concurrentAttempt.assignmentId?.toString();
+        if (
+          existingAssignmentId &&
+          (!assignmentId || existingAssignmentId !== assignmentId)
+        ) {
+          throw new ConflictError(
+            "ATTEMPT_ASSIGNMENT_CONFLICT",
+            "Bạn đang có một bài làm chưa nộp thuộc bài tập khác cho đề thi này."
+          );
+        }
+
+        // Attach the assignment to a free attempt so this submission counts toward
+        // the assignment's maxAttempts (only when the assignment was validated).
+        if (assignmentDoc && !concurrentAttempt.assignmentId) {
+          concurrentAttempt.assignmentId = assignmentDoc._id;
+          await concurrentAttempt.save();
+        }
+
         return serializeStartResult(
           concurrentAttempt,
           applyQuestionOrder(candidateExam, concurrentAttempt.questionOrder ?? []),
@@ -368,107 +434,18 @@ export async function finalizeAttempt(
   targetStatus: "submitted" | "expired" = "submitted"
 ): Promise<SubmitAttemptResult> {
   const populatedExam = await loadPopulatedExam(attempt.examId);
-  const examObj = populatedExam.toObject() as unknown as RawExamObject;
-  const {
-    listeningGrouped, readingGrouped,
-    hasListening, hasReading, hasWriting,
-  } = collectExamQuestionBuckets(examObj);
-
-  const scores: IAttemptScores = {
-    listeningRaw: attempt.scores.listeningRaw,
-    listeningBand: attempt.scores.listeningBand,
-    readingRaw: attempt.scores.readingRaw,
-    readingBand: attempt.scores.readingBand,
-    writingTask1Band: attempt.scores.writingTask1Band,
-    writingTask2Band: attempt.scores.writingTask2Band,
-    writingBand: attempt.scores.writingBand,
-    overallBand: attempt.scores.overallBand,
-  };
-
-  const examKind = (populatedExam.kind ?? "mock") as ExamKind;
-  const scoringMode =
-    examKind === "practice"
-      ? "raw"
-      : attempt.scoringMode ??
-        populatedExam.scoringMode ??
-        "band";
-  const rawMode = scoringMode === "raw";
-  const bandConversion =
-    attempt.bandConversionSnapshot ?? populatedExam.bandConversion;
-
-  // Freeze the result now: the live exam may be edited after submission.
-  const snapshot = buildResultDetails(examObj, attempt.answers);
-
-  let correctCount = 0;
-  let wrongCount = 0;
-  let blankCount = 0;
-
-  if (hasListening) {
-    const breakdown = gradeGroupedQuestionsDetailed(
-      attempt.answers,
-      listeningGrouped
-    );
-    scores.listeningRaw = breakdown.rawScore;
-    correctCount += breakdown.correctCount;
-    wrongCount += breakdown.wrongCount;
-    blankCount += breakdown.blankCount;
-    if (!rawMode) {
-      scores.listeningBand = resolveBandScore(
-        breakdown.rawScore,
-        "listening",
-        bandConversion
-      );
-    }
-  }
-
-  if (hasReading) {
-    const breakdown = gradeGroupedQuestionsDetailed(
-      attempt.answers,
-      readingGrouped
-    );
-    scores.readingRaw = breakdown.rawScore;
-    correctCount += breakdown.correctCount;
-    wrongCount += breakdown.wrongCount;
-    blankCount += breakdown.blankCount;
-    if (!rawMode) {
-      scores.readingBand = resolveBandScore(
-        breakdown.rawScore,
-        "reading",
-        bandConversion
-      );
-    }
-  }
-
-  if (rawMode) {
-    scores.listeningBand = undefined;
-    scores.readingBand = undefined;
-    scores.overallBand = undefined;
-  } else if (!hasWriting && (hasListening || hasReading)) {
-    scores.overallBand = calculateOverallBand({
-      listening: scores.listeningBand,
-      reading: scores.readingBand,
-    });
-  }
-
-  const updatedAttempt = await AttemptModel.findOneAndUpdate(
-    { _id: attempt._id, studentId: attempt.studentId, status: "in_progress" },
+  const claimedAttempt = await AttemptModel.findOneAndUpdate(
     {
-      $set: {
-        status: targetStatus,
-        submittedAt,
-        scores,
-        correctCount,
-        wrongCount,
-        blankCount,
-        resultDetails: snapshot.details,
-        questionCount: snapshot.questionCount,
-        totalPoints: snapshot.totalPoints,
-      },
+      _id: attempt._id,
+      studentId: attempt.studentId,
+      status: "in_progress",
+      isSubmitting: { $ne: true },
     },
+    { $set: { isSubmitting: true } },
     { new: true }
   );
 
-  if (!updatedAttempt) {
+  if (!claimedAttempt) {
     const current = await AttemptModel.findById(attempt._id);
     if (current && (current.status === "submitted" || current.status === "expired")) {
       attempt.status = current.status;
@@ -478,34 +455,169 @@ export async function finalizeAttempt(
         attemptId: current._id.toString(),
         status: current.status,
         submittedAt: current.submittedAt ?? submittedAt,
-        scores: serializeScores(current.scores),
+        scores: serializeScores(current.scores ?? {}),
         ...(message ? { message } : {}),
       };
+    }
+    if (current?.isSubmitting) {
+      throw new ConflictError(
+        "SUBMISSION_IN_PROGRESS",
+        "Bài thi đang được xử lý nộp, vui lòng thử lại sau giây lát."
+      );
     }
     throw new BadRequestError("VALIDATION_ERROR", "Không thể nộp bài thi.");
   }
 
-  attempt.status = targetStatus;
-  attempt.submittedAt = submittedAt;
-  attempt.scores = updatedAttempt.scores;
-  attempt.resultDetails = updatedAttempt.resultDetails;
-  attempt.questionCount = updatedAttempt.questionCount;
-  attempt.totalPoints = updatedAttempt.totalPoints;
+  const answersToGrade = claimedAttempt.answers ?? attempt.answers ?? [];
 
-  logger.info("attempt.finalized", {
-    attemptId: updatedAttempt._id.toString(),
-    studentId: attempt.studentId.toString(),
-    status: targetStatus,
-    expired: targetStatus === "expired",
-  });
+  try {
+    const examObj = populatedExam.toObject() as unknown as RawExamObject;
+    const {
+      listeningGrouped,
+      readingGrouped,
+      hasListening,
+      hasReading,
+      hasWriting,
+    } = collectExamQuestionBuckets(examObj);
 
-  return {
-    attemptId: updatedAttempt._id.toString(),
-    status: updatedAttempt.status,
-    submittedAt,
-    scores: serializeScores(updatedAttempt.scores),
-    ...(message ? { message } : {}),
-  };
+    const existingScores = claimedAttempt.scores ?? attempt.scores ?? {};
+    const scores: IAttemptScores = {
+      listeningRaw: existingScores.listeningRaw,
+      listeningBand: existingScores.listeningBand,
+      readingRaw: existingScores.readingRaw,
+      readingBand: existingScores.readingBand,
+      writingTask1Band: existingScores.writingTask1Band,
+      writingTask2Band: existingScores.writingTask2Band,
+      writingBand: existingScores.writingBand,
+      overallBand: existingScores.overallBand,
+    };
+
+    const examKind = (populatedExam.kind ?? "mock") as ExamKind;
+    const scoringMode =
+      examKind === "practice"
+        ? "raw"
+        : attempt.scoringMode ?? populatedExam.scoringMode ?? "band";
+    const rawMode = scoringMode === "raw";
+    const bandConversion =
+      attempt.bandConversionSnapshot ?? populatedExam.bandConversion;
+
+    // Freeze the result now: the live exam may be edited after submission.
+    const snapshot = buildResultDetails(examObj, answersToGrade);
+
+    let correctCount = 0;
+    let wrongCount = 0;
+    let blankCount = 0;
+
+    if (hasListening) {
+      const breakdown = gradeGroupedQuestionsDetailed(
+        answersToGrade,
+        listeningGrouped
+      );
+      scores.listeningRaw = breakdown.rawScore;
+      correctCount += breakdown.correctCount;
+      wrongCount += breakdown.wrongCount;
+      blankCount += breakdown.blankCount;
+      if (!rawMode) {
+        scores.listeningBand = resolveBandScore(
+          breakdown.rawScore,
+          "listening",
+          bandConversion
+        );
+      }
+    }
+
+    if (hasReading) {
+      const breakdown = gradeGroupedQuestionsDetailed(
+        answersToGrade,
+        readingGrouped
+      );
+      scores.readingRaw = breakdown.rawScore;
+      correctCount += breakdown.correctCount;
+      wrongCount += breakdown.wrongCount;
+      blankCount += breakdown.blankCount;
+      if (!rawMode) {
+        scores.readingBand = resolveBandScore(
+          breakdown.rawScore,
+          "reading",
+          bandConversion
+        );
+      }
+    }
+
+    if (rawMode) {
+      scores.listeningBand = undefined;
+      scores.readingBand = undefined;
+      scores.overallBand = undefined;
+    } else if (!hasWriting && (hasListening || hasReading)) {
+      scores.overallBand = calculateOverallBand({
+        listening: scores.listeningBand,
+        reading: scores.readingBand,
+      });
+    }
+
+    const updatedAttempt = await AttemptModel.findOneAndUpdate(
+      {
+        _id: attempt._id,
+        studentId: attempt.studentId,
+        status: "in_progress",
+        isSubmitting: true,
+      },
+      {
+        $set: {
+          status: targetStatus,
+          isSubmitting: false,
+          submittedAt,
+          scores,
+          correctCount,
+          wrongCount,
+          blankCount,
+          resultDetails: snapshot.details,
+          questionCount: snapshot.questionCount,
+          totalPoints: snapshot.totalPoints,
+        },
+      },
+      { new: true }
+    );
+
+    if (!updatedAttempt) {
+      throw new BadRequestError("VALIDATION_ERROR", "Không thể nộp bài thi.");
+    }
+
+    attempt.answers = answersToGrade;
+    attempt.status = targetStatus;
+    attempt.isSubmitting = false;
+    attempt.submittedAt = submittedAt;
+    attempt.scores = updatedAttempt.scores;
+    attempt.resultDetails = updatedAttempt.resultDetails;
+    attempt.questionCount = updatedAttempt.questionCount;
+    attempt.totalPoints = updatedAttempt.totalPoints;
+
+    logger.info("attempt.finalized", {
+      attemptId: updatedAttempt._id.toString(),
+      studentId: attempt.studentId.toString(),
+      status: targetStatus,
+      expired: targetStatus === "expired",
+    });
+
+    return {
+      attemptId: updatedAttempt._id.toString(),
+      status: updatedAttempt.status,
+      submittedAt,
+      scores: serializeScores(updatedAttempt.scores ?? {}),
+      ...(message ? { message } : {}),
+    };
+  } catch (error) {
+    await AttemptModel.updateOne(
+      {
+        _id: attempt._id,
+        studentId: attempt.studentId,
+        status: "in_progress",
+        isSubmitting: true,
+      },
+      { $set: { isSubmitting: false } }
+    ).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function getAttemptForRecovery(
@@ -612,61 +724,102 @@ export async function getAttemptExam(
   };
 }
 
-export function toSafeQuestionObjectId(id: unknown): Types.ObjectId {
-  const str = String(id ?? "").trim();
-  if (mongoose.Types.ObjectId.isValid(str) && /^[0-9a-fA-F]{24}$/.test(str)) {
-    return new mongoose.Types.ObjectId(str);
-  }
-  const hash = crypto.createHash("md5").update(str).digest("hex").slice(0, 24);
-  return new mongoose.Types.ObjectId(hash);
-}
-
 export async function autosaveAnswers(
   attemptId: string,
   studentId: string,
   answers: { questionId: string; value: string }[]
 ): Promise<AutosaveResult> {
-  const attempt = await findOwnedAttempt(attemptId, studentId);
-
-  if (attempt.status !== "in_progress") {
-    throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
-  }
-
-  const graceDeadline = attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
-
-  if (Date.now() > graceDeadline) {
-    throw new ForbiddenError(
-      "EXAM_EXPIRED",
-      "Thời gian làm bài thi đã kết thúc. Không thể gửi thêm đáp án."
-    );
+  if (!/^[0-9a-fA-F]{24}$/.test(String(attemptId).trim())) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID bài làm không hợp lệ.");
   }
 
   const savedAt = new Date();
-
+  const deduped = new Map<string, string>();
   for (const incoming of answers) {
-    if (!incoming.questionId) continue;
-    const qObjectId = toSafeQuestionObjectId(incoming.questionId);
-    const existing = attempt.answers.find(
-      (answer) => answer.questionId.toString() === qObjectId.toString()
-    );
-
-    if (existing) {
-      existing.value = incoming.value ?? "";
-      existing.savedAt = savedAt;
-    } else {
-      attempt.answers.push({
-        questionId: qObjectId,
-        value: incoming.value ?? "",
-        savedAt,
-      });
+    const qId = String(incoming.questionId ?? "").trim();
+    if (!/^[0-9a-fA-F]{24}$/.test(qId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID câu hỏi không hợp lệ.");
     }
+    deduped.set(qId, incoming.value ?? "");
   }
 
-  await attempt.save();
+  if (deduped.size === 0) {
+    const attempt = await findOwnedAttempt(attemptId, studentId);
+    if (attempt.status !== "in_progress" || attempt.isSubmitting) {
+      throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
+    }
+    const graceDeadline =
+      attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
+    if (Date.now() > graceDeadline) {
+      throw new ForbiddenError(
+        "EXAM_EXPIRED",
+        "Thời gian làm bài thi đã kết thúc. Không thể gửi thêm đáp án."
+      );
+    }
+    return {
+      savedCount: 0,
+      serverRemainingSeconds: computeRemainingSeconds(attempt.expiresAt),
+    };
+  }
+
+  const incomingObjectIds = [...deduped.keys()].map(
+    (qId) => new mongoose.Types.ObjectId(qId)
+  );
+  const incomingDocs = [...deduped.entries()].map(([qId, value]) => ({
+    questionId: new mongoose.Types.ObjectId(qId),
+    value,
+    savedAt,
+  }));
+  const graceCutoff = new Date(Date.now() - EXAM_GRACE_PERIOD_SECONDS * 1000);
+
+  const updated = await AttemptModel.findOneAndUpdate(
+    {
+      _id: new mongoose.Types.ObjectId(attemptId),
+      studentId: new mongoose.Types.ObjectId(studentId),
+      status: "in_progress",
+      isSubmitting: { $ne: true },
+      expiresAt: { $gte: graceCutoff },
+    },
+    [
+      {
+        $set: {
+          answers: {
+            $concatArrays: [
+              {
+                $filter: {
+                  input: { $ifNull: ["$answers", []] },
+                  as: "a",
+                  cond: { $not: { $in: ["$$a.questionId", incomingObjectIds] } },
+                },
+              },
+              incomingDocs,
+            ],
+          },
+        },
+      },
+    ],
+    { new: true, updatePipeline: true, select: "expiresAt" }
+  );
+
+  if (!updated) {
+    const attempt = await findOwnedAttempt(attemptId, studentId);
+    if (attempt.status !== "in_progress" || attempt.isSubmitting) {
+      throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
+    }
+    const graceDeadline =
+      attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
+    if (Date.now() > graceDeadline) {
+      throw new ForbiddenError(
+        "EXAM_EXPIRED",
+        "Thời gian làm bài thi đã kết thúc. Không thể gửi thêm đáp án."
+      );
+    }
+    throw new BadRequestError("VALIDATION_ERROR", "Không thể lưu đáp án.");
+  }
 
   return {
-    savedCount: answers.length,
-    serverRemainingSeconds: computeRemainingSeconds(attempt.expiresAt),
+    savedCount: deduped.size,
+    serverRemainingSeconds: computeRemainingSeconds(updated.expiresAt),
   };
 }
 
@@ -745,8 +898,12 @@ async function assertCanViewSubmittedAttempt(
       }
     }
 
-    assertTeacherOwnsAttempt(
-      { examId: examOwnership, assignmentId: attempt.assignmentId },
+    await assertTeacherCanViewAttempt(
+      {
+        studentId: attempt.studentId,
+        examId: examOwnership,
+        assignmentId: attempt.assignmentId,
+      },
       currentUser.id,
       currentUser.role
     );
@@ -862,9 +1019,12 @@ export async function getAttemptResult(
 
   let questionCount = attempt.questionCount;
   let totalPoints = attempt.totalPoints;
-  if (!questionCount || !totalPoints) {
-    questionCount = questionCount || details.length;
-    totalPoints = totalPoints || details.reduce((acc, d) => acc + (d.points ?? 1), 0);
+  if (questionCount === undefined || totalPoints === undefined) {
+    const objective = details.filter((d) => d.skill !== "writing");
+    if (questionCount === undefined) questionCount = objective.length;
+    if (totalPoints === undefined) {
+      totalPoints = objective.reduce((acc, d) => acc + (d.points ?? 1), 0);
+    }
   }
 
 
@@ -1100,10 +1260,21 @@ export async function getMyAttempts(
   };
 
   if (query.status) {
-    filter.status = query.status;
+    const statuses = query.status
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (statuses.length === 1) {
+      filter.status = statuses[0];
+    } else if (statuses.length > 1) {
+      filter.status = { $in: statuses };
+    }
   }
 
-  if (query.examId && mongoose.isValidObjectId(query.examId)) {
+  if (query.examId) {
+    if (!/^[0-9a-fA-F]{24}$/.test(query.examId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
+    }
     filter.examId = new mongoose.Types.ObjectId(query.examId);
   }
 
@@ -1253,35 +1424,7 @@ export async function listSubmissions(
   ];
 
   if (currentUser.role !== "admin") {
-    const [teacherClasses, teacherAssignments, teacherExams] = await Promise.all([
-      ClassModel.find({ teacherId: currentUser.id }).select("_id students").lean(),
-      AssignmentModel.find({ teacherId: currentUser.id }).select("_id").lean(),
-      ExamModel.find({ createdBy: currentUser.id }).select("_id").lean(),
-    ]);
-
-    const studentIds = new Set<string>();
-    for (const cls of teacherClasses) {
-      for (const s of cls.students ?? []) {
-        studentIds.add(String(s));
-      }
-    }
-    const assignmentIds = teacherAssignments.map((a) => a._id);
-    const examIds = teacherExams.map((e) => e._id);
-
-    const scopeOr: Record<string, unknown>[] = [];
-    if (studentIds.size > 0) {
-      scopeOr.push({
-        studentId: {
-          $in: [...studentIds].map((id) => new mongoose.Types.ObjectId(id)),
-        },
-      });
-    }
-    if (assignmentIds.length > 0) {
-      scopeOr.push({ assignmentId: { $in: assignmentIds } });
-    }
-    if (examIds.length > 0) {
-      scopeOr.push({ examId: { $in: examIds } });
-    }
+    const { scopeOr } = await getTeacherAttemptScope(currentUser.id);
 
     if (scopeOr.length === 0) {
       return { items: [], page, limit, total: 0, totalPages: 1 };
@@ -1289,7 +1432,10 @@ export async function listSubmissions(
     andClauses.push({ $or: scopeOr });
   }
 
-  if (query.classId && mongoose.isValidObjectId(query.classId)) {
+  if (query.classId) {
+    if (!/^[0-9a-fA-F]{24}$/.test(query.classId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID lớp học không hợp lệ.");
+    }
     const cls = await ClassModel.findById(query.classId)
       .select("teacherId students")
       .lean();
@@ -1311,10 +1457,16 @@ export async function listSubmissions(
     andClauses.push({ studentId: { $in: classStudentIds } });
   }
 
-  if (query.studentId && mongoose.isValidObjectId(query.studentId)) {
+  if (query.studentId) {
+    if (!/^[0-9a-fA-F]{24}$/.test(query.studentId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID học viên không hợp lệ.");
+    }
     andClauses.push({ studentId: new mongoose.Types.ObjectId(query.studentId) });
   }
-  if (query.examId && mongoose.isValidObjectId(query.examId)) {
+  if (query.examId) {
+    if (!/^[0-9a-fA-F]{24}$/.test(query.examId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
+    }
     andClauses.push({ examId: new mongoose.Types.ObjectId(query.examId) });
   }
   if (query.examKind === "practice") {

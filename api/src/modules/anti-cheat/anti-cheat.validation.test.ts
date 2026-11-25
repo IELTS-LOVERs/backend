@@ -46,11 +46,42 @@ describe("LogExamEventSchema", () => {
     expect(result.success).toBe(false);
   });
 
-  it("rejects a missing attemptId", () => {
+  it("rejects a missing or non-ObjectId attemptId", () => {
     const result = LogExamEventSchema.safeParse({
       body: { type: "TAB_SWITCH" },
     });
 
     expect(result.success).toBe(false);
+    expect(
+      LogExamEventSchema.safeParse({
+        body: { attemptId: "not-object-id", type: "TAB_SWITCH" },
+      }).success
+    ).toBe(false);
+  });
+
+  it("rejects oversized metadata payloads", () => {
+    const tooManyKeys: Record<string, unknown> = {};
+    for (let i = 0; i < 21; i += 1) {
+      tooManyKeys[`k${i}`] = i;
+    }
+    expect(
+      LogExamEventSchema.safeParse({
+        body: {
+          attemptId: "66e8681c262f3b9200000007",
+          type: "TAB_SWITCH",
+          metadata: tooManyKeys,
+        },
+      }).success
+    ).toBe(false);
+
+    expect(
+      LogExamEventSchema.safeParse({
+        body: {
+          attemptId: "66e8681c262f3b9200000007",
+          type: "TAB_SWITCH",
+          metadata: { payload: "x".repeat(5000) },
+        },
+      }).success
+    ).toBe(false);
   });
 });

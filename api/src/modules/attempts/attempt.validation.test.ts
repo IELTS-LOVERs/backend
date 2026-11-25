@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AutosaveAnswersSchema,
   GetMyAttemptsSchema,
+  ListSubmissionsSchema,
   StartAttemptSchema,
 } from "./attempt.validation.js";
 
@@ -25,9 +26,15 @@ describe("StartAttemptSchema", () => {
     expect(result.success).toBe(true);
   });
 
-  it("rejects a missing examId", () => {
+  it("rejects a missing or malformed examId / assignmentId", () => {
     expect(StartAttemptSchema.safeParse({ body: {} }).success).toBe(false);
     expect(StartAttemptSchema.safeParse({ body: { examId: "" } }).success).toBe(false);
+    expect(StartAttemptSchema.safeParse({ body: { examId: "bad-id" } }).success).toBe(false);
+    expect(
+      StartAttemptSchema.safeParse({
+        body: { examId: "66e8641c262f3b9200000004", assignmentId: "bad-id" },
+      }).success
+    ).toBe(false);
   });
 });
 
@@ -63,13 +70,25 @@ describe("AutosaveAnswersSchema", () => {
     expect(result.success).toBe(false);
   });
 
-  it("rejects a missing attempt id in params", () => {
+  it("rejects a missing or non-ObjectId attempt id / questionId", () => {
     const result = AutosaveAnswersSchema.safeParse({
       params: {},
       body: { answers: [] },
     });
 
     expect(result.success).toBe(false);
+    expect(
+      AutosaveAnswersSchema.safeParse({
+        params: { id: "not-object-id" },
+        body: { answers: [] },
+      }).success
+    ).toBe(false);
+    expect(
+      AutosaveAnswersSchema.safeParse({
+        params: { id: "66e8661c262f3b9200000006" },
+        body: { answers: [{ questionId: "q-1", value: "London" }] },
+      }).success
+    ).toBe(false);
   });
 });
 
@@ -100,6 +119,45 @@ describe("GetMyAttemptsSchema", () => {
       query: { status: "invalid_status" },
     });
     expect(result.success).toBe(false);
+    expect(
+      GetMyAttemptsSchema.safeParse({ query: { status: "submitted,bad" } }).success
+    ).toBe(false);
+    expect(GetMyAttemptsSchema.safeParse({ query: { status: "," } }).success).toBe(
+      false
+    );
+  });
+
+  it("supports comma-separated multi-status filter", () => {
+    const result = GetMyAttemptsSchema.safeParse({
+      query: { status: " submitted , expired " },
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.query.status).toBe("submitted,expired");
+    }
+  });
+});
+
+describe("ListSubmissionsSchema", () => {
+  it("rejects non-24-hex classId, studentId, and examId", () => {
+    expect(
+      ListSubmissionsSchema.safeParse({ query: { classId: "bad" } }).success
+    ).toBe(false);
+    expect(
+      ListSubmissionsSchema.safeParse({ query: { studentId: "bad" } }).success
+    ).toBe(false);
+    expect(
+      ListSubmissionsSchema.safeParse({ query: { examId: "bad" } }).success
+    ).toBe(false);
+    expect(
+      ListSubmissionsSchema.safeParse({
+        query: {
+          classId: "66e8641c262f3b9200000004",
+          studentId: "66e8651c262f3b9200000005",
+          examId: "66e8661c262f3b9200000006",
+        },
+      }).success
+    ).toBe(true);
   });
 });
 

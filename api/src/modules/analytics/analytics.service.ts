@@ -1,4 +1,4 @@
-import mongoose, { type Types } from "mongoose";
+import type { Types } from "mongoose";
 import {
   BadRequestError,
   ForbiddenError,
@@ -6,12 +6,13 @@ import {
 } from "../../common/errors/AppError.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
+import { buildResultDetails } from "../attempts/attempt-grading.js";
 import {
-  collectMultiSelectKeys,
-  gradeMultiSelectAnswer,
-} from "../../common/utils/multi-select.js";
-import { matchAnswer } from "../../common/utils/string-normalizer.js";
-import { AttemptModel, type IAttemptScores } from "../attempts/attempt.model.js";
+  AttemptModel,
+  type IAttemptResultDetail,
+  type IAttemptScores,
+} from "../attempts/attempt.model.js";
+import type { RawExamObject } from "../attempts/attempt.types.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { assertOwnership } from "../exams/exam.service.js";
@@ -29,24 +30,31 @@ import type {
   StudentProgressPoint,
 } from "./analytics.model.js";
 
-interface PopulatedAnalyticsSection {
-  skill: SkillType;
-  part: number;
-  title: string;
-  questionGroups?: Array<{
-    groupType?: string;
-    questions?: Array<{
-      _id: Types.ObjectId | string;
-      prompt?: string;
-      acceptedAnswers?: string[];
-    }>;
-  }>;
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
+interface AnalyticsExamAttempt {
+  _id?: Types.ObjectId;
+  answers?: { questionId: Types.ObjectId; value: string }[];
+  resultDetails?: IAttemptResultDetail[];
+  scores?: IAttemptScores;
 }
 
-interface AnalyticsAttempt {
-  _id: Types.ObjectId;
-  answers: { questionId: Types.ObjectId; value: string }[];
-  scores: IAttemptScores;
+interface ClassAttemptDoc {
+  studentId: Types.ObjectId;
+  scores?: IAttemptScores;
+}
+
+interface SkillAccumulator {
+  sum: number;
+  count: number;
+}
+
+interface StudentScoreAccumulator {
+  attempts: number;
+  listening: SkillAccumulator;
+  reading: SkillAccumulator;
+  writing: SkillAccumulator;
+  overall: SkillAccumulator;
 }
 
 export interface StudentProgressQuery {
@@ -56,6 +64,10 @@ export interface StudentProgressQuery {
 
 function roundToOneDecimal(value: number): number {
   return Math.round(value * 10) / 10;
+}
+
+function emptySkillAverages(): ClassSkillAverages {
+  return { listening: null, reading: null, writing: null, overall: null };
 }
 
 function averageBand(values: Array<number | null | undefined>): number | null {
@@ -68,8 +80,36 @@ function averageBand(values: Array<number | null | undefined>): number | null {
   return roundToOneDecimal(valid.reduce((acc, value) => acc + value, 0) / valid.length);
 }
 
-function emptySkillAverages(): ClassSkillAverages {
-  return { listening: null, reading: null, writing: null, overall: null };
+function addBandToAccumulator(
+  acc: SkillAccumulator,
+  value: number | null | undefined
+): void {
+  if (typeof value === "number" && !Number.isNaN(value)) {
+    acc.sum += value;
+    acc.count += 1;
+  }
+}
+
+function averageFromAccumulator(acc: SkillAccumulator | undefined): number | null {
+  if (!acc || acc.count === 0) return null;
+  return roundToOneDecimal(acc.sum / acc.count);
+}
+
+async function iterateQueryCursor<T>(
+  query: unknown,
+  onDoc: (doc: T) => void
+): Promise<void> {
+  const cursorOwner = query as { cursor?: () => AsyncIterable<T> };
+  if (typeof cursorOwner.cursor === "function") {
+    for await (const doc of cursorOwner.cursor()) {
+      onDoc(doc);
+    }
+    return;
+  }
+  const docs = (await (query as Promise<T[]>)) ?? [];
+  for (const doc of docs) {
+    onDoc(doc);
+  }
 }
 
 export async function getExamAnalytics(
@@ -77,126 +117,186 @@ export async function getExamAnalytics(
   userId: string,
   role: string
 ): Promise<ExamAnalytics> {
-  const exam = await ExamModel.findById(examId);
+  if (!OBJECT_ID_REGEX.test(examId)) {
+    throw new BadRequestError("INVALID_EXAM_ID", "Mã đề thi không hợp lệ.");
+  }
+
+  let examQuery: unknown = ExamModel.findById(examId);
+  if (examQuery && typeof (examQuery as { select?: unknown }).select === "function") {
+    examQuery = (examQuery as { select: (p: string) => unknown }).select(
+      "title status createdBy sections.skill sections.part sections.title sections.questionGroups._id sections.questionGroups.groupType sections.questionGroups.config sections.questionGroups.questions._id sections.questionGroups.questions.questionNumber sections.questionGroups.questions.prompt sections.questionGroups.questions.acceptedAnswers sections.questionGroups.questions.points"
+    );
+  }
+  if (examQuery && typeof (examQuery as { lean?: unknown }).lean === "function") {
+    examQuery = (examQuery as { lean: () => unknown }).lean();
+  }
+  const exam = (await examQuery) as
+    | (RawExamObject & {
+        status: string;
+        createdBy: Types.ObjectId | string;
+        toObject?: () => RawExamObject;
+      })
+    | null;
 
   if (!exam) {
     throw new NotFoundError("Đề thi không tồn tại.");
   }
 
-  assertOwnership(exam, userId, role);
+  assertOwnership(exam as unknown as Parameters<typeof assertOwnership>[0], userId, role);
 
-  let attemptsQuery = AttemptModel.find({
+  const examObj: RawExamObject =
+    typeof exam.toObject === "function" ? exam.toObject() : exam;
+
+  const sectionStats = new Map<string, SectionAccuracy>();
+  const questionMetaMap = new Map<
+    string,
+    { skill: SkillType; part: number; sectionKey: string; prompt: string }
+  >();
+  const singleSectionCountBySkill = new Map<SkillType, number>();
+  const singleSectionKeyBySkill = new Map<SkillType, string>();
+  const writingQuestionIds = new Set<string>();
+
+  for (const section of examObj.sections ?? []) {
+    if (section.skill === "writing") {
+      for (const group of section.questionGroups ?? []) {
+        for (const q of group.questions ?? []) {
+          if (q._id) {
+            writingQuestionIds.add(q._id.toString());
+          }
+        }
+      }
+      continue;
+    }
+
+    const sectionKey = `${section.skill}-${section.part}-${section.title}`;
+    if (!sectionStats.has(sectionKey)) {
+      sectionStats.set(sectionKey, {
+        skill: section.skill,
+        part: section.part,
+        title: section.title,
+        totalQuestions: 0,
+        answered: 0,
+        correct: 0,
+        accuracy: 0,
+      });
+      const count = (singleSectionCountBySkill.get(section.skill) ?? 0) + 1;
+      singleSectionCountBySkill.set(section.skill, count);
+      if (count === 1) {
+        singleSectionKeyBySkill.set(section.skill, sectionKey);
+      } else {
+        singleSectionKeyBySkill.delete(section.skill);
+      }
+    }
+
+    for (const group of section.questionGroups ?? []) {
+      for (const q of group.questions ?? []) {
+        if (!q._id) continue;
+        questionMetaMap.set(q._id.toString(), {
+          skill: section.skill,
+          part: section.part,
+          sectionKey,
+          prompt: q.prompt ?? "",
+        });
+      }
+    }
+  }
+
+  let attemptsQuery: unknown = AttemptModel.find({
     examId: exam._id,
     status: { $in: ["submitted", "expired"] },
   });
   if (typeof (attemptsQuery as { select?: unknown }).select === "function") {
-    attemptsQuery = (attemptsQuery as { select: (p: string) => typeof attemptsQuery }).select(
-      "answers scores"
+    attemptsQuery = (attemptsQuery as { select: (p: string) => unknown }).select(
+      "scores resultDetails answers"
     );
   }
   if (typeof (attemptsQuery as { lean?: unknown }).lean === "function") {
-    attemptsQuery = (attemptsQuery as { lean: () => typeof attemptsQuery }).lean();
+    attemptsQuery = (attemptsQuery as { lean: () => unknown }).lean();
   }
-  const attempts = (await attemptsQuery) as unknown as AnalyticsAttempt[];
 
-
-  const sectionStats = new Map<string, SectionAccuracy>();
   const questionStats = new Map<string, HardestQuestion>();
+  const bandCounts = new Map<number, number>();
+  let totalAttempts = 0;
+  let overallBandSum = 0;
+  let overallBandCount = 0;
 
-  for (const attempt of attempts) {
-    for (const section of exam.sections as unknown as PopulatedAnalyticsSection[]) {
-      const key = `${section.skill}-${section.part}-${section.title}`;
-      const sectionEntry =
-        sectionStats.get(key) ??
-        ({
-          skill: section.skill,
-          part: section.part,
-          title: section.title,
-          totalQuestions: 0,
-          answered: 0,
-          correct: 0,
-          accuracy: 0,
-        } satisfies SectionAccuracy);
+  await iterateQueryCursor<AnalyticsExamAttempt>(attemptsQuery, (attempt) => {
+    totalAttempts += 1;
 
-      const itemsToProcess: Array<{
-        _id: Types.ObjectId | string;
-        prompt?: string;
-        skill: SkillType;
-        part: number;
-        acceptedAnswers: string[];
-        multiSelectKeys?: Set<string>;
-        multiSelectSeen?: Set<string>;
-      }> = [];
+    const overall = attempt.scores?.overallBand;
+    if (typeof overall === "number" && !Number.isNaN(overall)) {
+      overallBandSum += overall;
+      overallBandCount += 1;
+      const band = Math.round(overall * 2) / 2;
+      bandCounts.set(band, (bandCounts.get(band) ?? 0) + 1);
+    }
 
-      for (const group of section.questionGroups ?? []) {
-        // Multi-answer groups share their key across questions; grade each box
-        // against the union and keep a per-group set of claimed letters.
-        const multiSelectKeys =
-          group.groupType === "multiple_choice_multiple"
-            ? collectMultiSelectKeys(group.questions ?? [])
-            : undefined;
-        const multiSelectSeen = multiSelectKeys ? new Set<string>() : undefined;
+    const details =
+      Array.isArray(attempt.resultDetails) && attempt.resultDetails.length > 0
+        ? attempt.resultDetails
+        : buildResultDetails(examObj, attempt.answers ?? []).details;
 
-        for (const q of group.questions ?? []) {
-          itemsToProcess.push({
-            _id: q._id,
-            prompt: q.prompt,
-            skill: section.skill,
-            part: section.part,
-            acceptedAnswers: q.acceptedAnswers ?? [],
-            multiSelectKeys,
-            multiSelectSeen,
-          });
+    for (const detail of details) {
+      const qId = detail.questionId ? detail.questionId.toString() : "";
+      if (!qId) continue;
+
+      if (
+        detail.skill === "writing" ||
+        detail.groupType?.startsWith("writing") ||
+        writingQuestionIds.has(qId)
+      ) {
+        continue;
+      }
+
+      const meta = questionMetaMap.get(qId);
+      const skill: SkillType | undefined =
+        meta?.skill ??
+        (detail.skill === "listening" || detail.skill === "reading"
+          ? detail.skill
+          : undefined);
+      if (!skill) continue;
+
+      const answered =
+        detail.studentAnswer !== null &&
+        detail.studentAnswer !== undefined &&
+        detail.studentAnswer.trim() !== "";
+      const isCorrect = Boolean(detail.isCorrect);
+
+      const sectionKey = meta?.sectionKey ?? singleSectionKeyBySkill.get(skill);
+      if (sectionKey) {
+        const sectionEntry = sectionStats.get(sectionKey);
+        if (sectionEntry) {
+          sectionEntry.totalQuestions += 1;
+          if (answered) sectionEntry.answered += 1;
+          if (isCorrect) sectionEntry.correct += 1;
         }
       }
 
-      for (const question of itemsToProcess) {
-        const acceptedAnswers = question.acceptedAnswers ?? [];
-        const answer = attempt.answers.find(
-          (candidate) => candidate.questionId.toString() === question._id.toString()
-        );
-        const isCorrect = Boolean(
-          answer &&
-            (question.multiSelectKeys
-              ? gradeMultiSelectAnswer(
-                  answer.value,
-                  question.multiSelectKeys,
-                  question.multiSelectSeen
-                )
-              : matchAnswer(answer.value, acceptedAnswers))
-        );
+      const existingQuestion =
+        questionStats.get(qId) ??
+        ({
+          questionId: qId,
+          prompt: detail.prompt || meta?.prompt || "",
+          skill,
+          part: meta?.part ?? 1,
+          answered: 0,
+          correct: 0,
+          accuracy: 0,
+        } satisfies HardestQuestion);
 
-        sectionEntry.totalQuestions += 1;
-        if (answer) sectionEntry.answered += 1;
-        if (isCorrect) sectionEntry.correct += 1;
-
-        const questionKey = question._id.toString();
-        const questionEntry =
-          questionStats.get(questionKey) ??
-          ({
-            questionId: questionKey,
-            prompt: question.prompt ?? "",
-            skill: question.skill,
-            part: question.part,
-            answered: 0,
-            correct: 0,
-            accuracy: 0,
-          } satisfies HardestQuestion);
-
-        if (answer) questionEntry.answered += 1;
-        if (isCorrect) questionEntry.correct += 1;
-
-        questionStats.set(questionKey, questionEntry);
-      }
-
-      sectionStats.set(key, sectionEntry);
+      if (answered) existingQuestion.answered += 1;
+      if (isCorrect) existingQuestion.correct += 1;
+      questionStats.set(qId, existingQuestion);
     }
-  }
+  });
 
-  const sections = [...sectionStats.values()].map((section) => ({
-    ...section,
-    accuracy: section.answered > 0 ? section.correct / section.answered : 0,
-  }));
+  const sections =
+    totalAttempts === 0
+      ? []
+      : [...sectionStats.values()].map((section) => ({
+          ...section,
+          accuracy: section.answered > 0 ? section.correct / section.answered : 0,
+        }));
 
   const hardestQuestions = [...questionStats.values()]
     .filter((question) => question.answered > 0)
@@ -206,15 +306,6 @@ export async function getExamAnalytics(
     }))
     .sort((a, b) => a.accuracy - b.accuracy || b.answered - a.answered)
     .slice(0, 10);
-
-  const bandCounts = new Map<number, number>();
-  for (const attempt of attempts) {
-    const overall = attempt.scores?.overallBand;
-    if (typeof overall !== "number" || Number.isNaN(overall)) continue;
-
-    const band = Math.round(overall * 2) / 2;
-    bandCounts.set(band, (bandCounts.get(band) ?? 0) + 1);
-  }
 
   const bandDistribution: BandDistributionBucket[] = [...bandCounts.entries()]
     .map(([band, count]) => ({ band, count }))
@@ -226,10 +317,11 @@ export async function getExamAnalytics(
       title: exam.title,
       status: exam.status,
     },
-    totalAttempts: attempts.length,
-    averageOverallBand: averageBand(
-      attempts.map((attempt) => attempt.scores?.overallBand)
-    ),
+    totalAttempts,
+    averageOverallBand:
+      overallBandCount > 0
+        ? roundToOneDecimal(overallBandSum / overallBandCount)
+        : null,
     sections,
     hardestQuestions,
     bandDistribution,
@@ -241,7 +333,26 @@ export async function getClassAnalytics(
   userId: string,
   role: string
 ): Promise<ClassAnalytics> {
-  const cls = await ClassModel.findById(classId);
+  if (!OBJECT_ID_REGEX.test(classId)) {
+    throw new BadRequestError("INVALID_CLASS_ID", "Mã lớp học không hợp lệ.");
+  }
+
+  let clsQuery: unknown = ClassModel.findById(classId);
+  if (clsQuery && typeof (clsQuery as { select?: unknown }).select === "function") {
+    clsQuery = (clsQuery as { select: (p: string) => unknown }).select(
+      "name code teacherId students"
+    );
+  }
+  if (clsQuery && typeof (clsQuery as { lean?: unknown }).lean === "function") {
+    clsQuery = (clsQuery as { lean: () => unknown }).lean();
+  }
+  const cls = (await clsQuery) as {
+    _id: Types.ObjectId;
+    name: string;
+    code: string;
+    teacherId: Types.ObjectId | string;
+    students?: Array<Types.ObjectId | { _id?: Types.ObjectId }>;
+  } | null;
 
   if (!cls) {
     throw new NotFoundError("Lớp học không tồn tại.");
@@ -256,53 +367,85 @@ export async function getClassAnalytics(
       (student as Types.ObjectId & { _id?: Types.ObjectId })._id ?? (student as Types.ObjectId)
   );
 
-  let studentsQuery = UserModel.find({ _id: { $in: studentIds } });
+  if (studentIds.length === 0) {
+    return {
+      class: {
+        id: cls._id.toString(),
+        name: cls.name,
+        code: cls.code,
+      },
+      totalStudents: 0,
+      classAverages: emptySkillAverages(),
+      students: [],
+    };
+  }
+
+  let studentsQuery: unknown = UserModel.find({ _id: { $in: studentIds } });
   if (typeof (studentsQuery as { select?: unknown }).select === "function") {
-    studentsQuery = (studentsQuery as { select: (p: string) => typeof studentsQuery }).select("fullName email");
+    studentsQuery = (studentsQuery as { select: (p: string) => unknown }).select(
+      "fullName email"
+    );
   }
   if (typeof (studentsQuery as { lean?: unknown }).lean === "function") {
-    studentsQuery = (studentsQuery as { lean: () => typeof studentsQuery }).lean();
+    studentsQuery = (studentsQuery as { lean: () => unknown }).lean();
   }
-  const students = (await studentsQuery) as unknown as Array<{ _id: Types.ObjectId; fullName?: string; email?: string }>;
+  const students = (await studentsQuery) as Array<{
+    _id: Types.ObjectId;
+    fullName?: string;
+    email?: string;
+  }>;
 
-  let attemptsQuery = AttemptModel.find({
+  let attemptsQuery: unknown = AttemptModel.find({
     studentId: { $in: studentIds },
     status: { $in: ["submitted", "expired"] },
   });
   if (typeof (attemptsQuery as { select?: unknown }).select === "function") {
-    attemptsQuery = (attemptsQuery as { select: (p: string) => typeof attemptsQuery }).select("studentId scores");
+    attemptsQuery = (attemptsQuery as { select: (p: string) => unknown }).select(
+      "studentId scores"
+    );
   }
   if (typeof (attemptsQuery as { lean?: unknown }).lean === "function") {
-    attemptsQuery = (attemptsQuery as { lean: () => typeof attemptsQuery }).lean();
+    attemptsQuery = (attemptsQuery as { lean: () => unknown }).lean();
   }
-  const attempts = (await attemptsQuery) as unknown as (AnalyticsAttempt & {
-    studentId: Types.ObjectId;
-  })[];
+
+  const scoreMap = new Map<string, StudentScoreAccumulator>();
+
+  await iterateQueryCursor<ClassAttemptDoc>(attemptsQuery, (attempt) => {
+    if (!attempt.studentId) return;
+    const sId = attempt.studentId.toString();
+    let acc = scoreMap.get(sId);
+    if (!acc) {
+      acc = {
+        attempts: 0,
+        listening: { sum: 0, count: 0 },
+        reading: { sum: 0, count: 0 },
+        writing: { sum: 0, count: 0 },
+        overall: { sum: 0, count: 0 },
+      };
+      scoreMap.set(sId, acc);
+    }
+    acc.attempts += 1;
+    addBandToAccumulator(acc.listening, attempt.scores?.listeningBand);
+    addBandToAccumulator(acc.reading, attempt.scores?.readingBand);
+    addBandToAccumulator(acc.writing, attempt.scores?.writingBand);
+    addBandToAccumulator(acc.overall, attempt.scores?.overallBand);
+  });
 
   const rows: ClassStudentRow[] = students.map((student) => {
-    const studentAttempts = attempts.filter(
-      (attempt) => attempt.studentId.toString() === student._id.toString()
-    );
+    const sId = student._id.toString();
+    const acc = scoreMap.get(sId);
 
     return {
       student: {
-        id: student._id.toString(),
+        id: sId,
         fullName: student.fullName ?? "",
         email: student.email ?? "",
       },
-      attempts: studentAttempts.length,
-      listening: averageBand(
-        studentAttempts.map((attempt) => attempt.scores?.listeningBand)
-      ),
-      reading: averageBand(
-        studentAttempts.map((attempt) => attempt.scores?.readingBand)
-      ),
-      writing: averageBand(
-        studentAttempts.map((attempt) => attempt.scores?.writingBand)
-      ),
-      overall: averageBand(
-        studentAttempts.map((attempt) => attempt.scores?.overallBand)
-      ),
+      attempts: acc?.attempts ?? 0,
+      listening: averageFromAccumulator(acc?.listening),
+      reading: averageFromAccumulator(acc?.reading),
+      writing: averageFromAccumulator(acc?.writing),
+      overall: averageFromAccumulator(acc?.overall),
     };
   });
 
@@ -327,27 +470,37 @@ export async function getStudentProgress(
   currentUser: { id: string; role: string },
   query: StudentProgressQuery
 ): Promise<StudentProgress> {
-  const studentId =
-    currentUser.role === "student" ? currentUser.id : query.studentId ?? currentUser.id;
+  let studentId: string;
+  if (currentUser.role === "student") {
+    studentId = currentUser.id;
+  } else {
+    const requestedStudentId = query.studentId?.trim();
+    if (!requestedStudentId) {
+      throw new BadRequestError(
+        "STUDENT_ID_REQUIRED",
+        "Cần truyền studentId để xem tiến độ học sinh."
+      );
+    }
+    studentId = requestedStudentId;
+  }
+
+  if (!OBJECT_ID_REGEX.test(studentId)) {
+    throw new BadRequestError(
+      "INVALID_STUDENT_ID",
+      "Mã học sinh không hợp lệ."
+    );
+  }
 
   // FIX-15: a teacher may only inspect students they actually teach (own class
   // or an assignment they created). Admin is unrestricted.
   if (
     currentUser.role === "teacher" &&
-    query.studentId &&
-    query.studentId !== currentUser.id &&
-    !(await canStaffViewStudent(currentUser, query.studentId))
+    studentId !== currentUser.id &&
+    !(await canStaffViewStudent(currentUser, studentId))
   ) {
     throw new ForbiddenError(
       "FORBIDDEN",
       "Bạn chỉ có thể xem tiến độ của học sinh thuộc lớp/bài tập do mình phụ trách."
-    );
-  }
-
-  if (!mongoose.isValidObjectId(studentId)) {
-    throw new BadRequestError(
-      "INVALID_STUDENT_ID",
-      "Mã học sinh không hợp lệ."
     );
   }
 

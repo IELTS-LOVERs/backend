@@ -61,6 +61,7 @@ export interface SerializedQuestionItem {
   points: number;
   explanation: string | null;
   mediaIds: string[];
+  media?: CandidateMediaItem[];
 }
 
 export interface SerializedQuestionGroup {

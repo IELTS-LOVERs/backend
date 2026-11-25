@@ -37,7 +37,7 @@ export async function getCollection(req: Request, res: Response): Promise<void> 
 export async function createCollection(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const body = req.body as CreateCollectionBody;
-  const collection = await collectionService.createCollection(body, user.id);
+  const collection = await collectionService.createCollection(body, user.id, user.role);
   sendSuccess(res, collection, 201);
 }
 

@@ -1,19 +1,34 @@
 import mongoose, { type Types } from "mongoose";
 import {
   BadRequestError,
-  ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
+import {
+  assertTeacherOwnsAttempt,
+  canTeacherGradeAttempt,
+} from "../../common/utils/attempt-access.util.js";
 import {
   calculateOverallBand,
   calculateWritingBand,
 } from "../../common/utils/ielts-calculator.js";
 import { logger } from "../../common/utils/logger.js";
+import { extractMediaId } from "../../common/utils/media.util.js";
+import { env } from "../../config/env.js";
+import { presignGetObject } from "../../config/minio.js";
+import {
+  DEFAULT_MEDIA_PRESIGN_TTL_SECONDS,
+  getGroupConfigImageId,
+} from "../attempts/attempt-candidate.builder.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
-import { ExamModel } from "../exams/exam.model.js";
+import type { CandidateMediaItem } from "../attempts/attempt.types.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
+import { ExamModel, type RichDocValue } from "../exams/exam.model.js";
+import { MediaModel } from "../media/media.model.js";
+import { UserModel } from "../users/user.model.js";
 import { WritingReviewModel } from "./writing-review.model.js";
 import type { GradeWritingBody } from "./grading.validation.js";
+
+export { assertTeacherOwnsAttempt, canTeacherGradeAttempt };
 
 export interface PendingWritingSubmission {
   attemptId: string;
@@ -32,6 +47,8 @@ export interface PendingWritingResult {
 export interface GradingWritingTask {
   task: 1 | 2;
   prompt: string;
+  promptDoc?: RichDocValue | null;
+  media: CandidateMediaItem[];
   studentContent: string;
   wordCount: number;
 }
@@ -59,19 +76,18 @@ interface OwnershipExam {
   createdBy?: Types.ObjectId;
 }
 
-interface OwnershipAssignment {
-  _id: Types.ObjectId;
-  teacherId?: Types.ObjectId;
-}
-
 
 interface PopulatedGradingSection {
   skill?: string;
+  mediaIds?: unknown[];
   questionGroups?: Array<{
     groupType?: string;
+    config?: Record<string, unknown>;
     questions?: Array<{
       _id: Types.ObjectId;
       prompt?: string;
+      promptDoc?: RichDocValue | null;
+      mediaIds?: unknown[];
     }>;
   }>;
 }
@@ -92,73 +108,29 @@ export function countWords(text: string): number {
   return text.split(/\s+/).filter(Boolean).length;
 }
 
-/**
- * Admin bypasses ownership. Otherwise the teacher must own the exam that the
- * attempt was taken from, or own the assignment that delivered it.
- */
-export function canTeacherGradeAttempt(
-  attempt: { examId: unknown; assignmentId?: unknown },
-  teacherId: string,
-  role: string
-): boolean {
-  if (role === "admin") return true;
-
-  const exam = attempt.examId as OwnershipExam | null;
-  const assignment = attempt.assignmentId as OwnershipAssignment | null;
-
-  const ownsExam = Boolean(exam?.createdBy && exam.createdBy.toString() === teacherId);
-  const ownsAssignment = Boolean(
-    assignment?.teacherId && assignment.teacherId.toString() === teacherId
-  );
-
-  return ownsExam || ownsAssignment;
-}
-
-export function assertTeacherOwnsAttempt(
-  attempt: { examId: unknown; assignmentId?: unknown },
-  teacherId: string,
-  role: string
-): void {
-  if (!canTeacherGradeAttempt(attempt, teacherId, role)) {
-    throw new ForbiddenError(
-      "FORBIDDEN",
-      "Người dùng không đủ quyền thực hiện hành động."
-    );
-  }
-}
-
 interface WritingExamRef {
   _id: Types.ObjectId;
   title?: string;
   createdBy?: Types.ObjectId;
 }
 
-interface PendingAttemptRef {
-  _id: Types.ObjectId;
-  examId: Types.ObjectId;
-  studentId?: Types.ObjectId | { fullName?: string; email?: string } | null;
-  submittedAt?: Date | null;
-  suspicious?: boolean;
-}
-
-/** Pull the display fields out of a populated (or raw) student reference. */
-function readStudent(
-  ref: PendingAttemptRef["studentId"]
-): { fullName: string; email: string } {
-  if (ref && typeof ref === "object" && ("fullName" in ref || "email" in ref)) {
-    const student = ref as { fullName?: string; email?: string };
-    return { fullName: student.fullName ?? "", email: student.email ?? "" };
+function collectUniqueMediaIds(rawIds: Array<unknown>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of rawIds) {
+    const id = extractMediaId(raw);
+    if (!id || !/^[0-9a-fA-F]{24}$/.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
   }
-  return { fullName: "", email: "" };
+  return result;
 }
 
 /**
  * Pending Writing submissions for the grading queue.
  *
- * Everything is narrowed in the database: reviewed attempts are excluded with
- * `$nin`, only the columns the queue renders are selected, the student is
- * populated in the same query, and pagination uses `skip`/`limit`. The heavy
- * `answers` / `resultDetails` arrays are never loaded.
+ * Uses `$lookup` + `$facet` in `AttemptModel.aggregate` so reviewed attempts are
+ * excluded in-database without unbounded `distinct("attemptId")` / `$nin` arrays.
  */
 export async function getPendingWritingSubmissions(
   teacherId: string,
@@ -172,72 +144,112 @@ export async function getPendingWritingSubmissions(
   const writingExamMap = new Map(
     writingExams.map((exam) => [String(exam._id), exam])
   );
-  const writingExamIds = [...writingExamMap.keys()];
+  const writingExamObjectIds = writingExams.map((exam) => exam._id);
 
-  if (writingExamIds.length === 0) {
+  if (writingExamObjectIds.length === 0) {
     return { items: [], totalPending: 0 };
   }
 
-  const attemptFilter: Record<string, unknown> = {
+  const matchFilter: Record<string, unknown> = {
     status: { $in: ["submitted", "expired"] },
-    examId: { $in: writingExamIds },
+    examId: { $in: writingExamObjectIds },
   };
 
   if (role !== "admin") {
+    const teacherExamIds = writingExams
+      .filter((exam) => String(exam.createdBy) === String(teacherId))
+      .map((exam) => exam._id);
+
     const teacherAssignments = (await AssignmentModel.find({
       teacherId,
-      examId: { $in: writingExamIds },
+      examId: { $in: writingExamObjectIds },
     })
       .select("_id")
       .lean()) as unknown as Array<{ _id: Types.ObjectId }>;
+    const teacherAssignmentIds = teacherAssignments.map((a) => a._id);
 
-    attemptFilter.$or = [
-      {
-        examId: {
-          $in: writingExams
-            .filter((exam) => String(exam.createdBy) === String(teacherId))
-            .map((exam) => exam._id),
-        },
-      },
-      { assignmentId: { $in: teacherAssignments.map((a) => a._id) } },
-    ];
+    const scopeOr: Array<Record<string, unknown>> = [];
+    if (teacherExamIds.length > 0) {
+      scopeOr.push({ examId: { $in: teacherExamIds } });
+    }
+    if (teacherAssignmentIds.length > 0) {
+      scopeOr.push({ assignmentId: { $in: teacherAssignmentIds } });
+    }
+
+    if (scopeOr.length === 0) {
+      return { items: [], totalPending: 0 };
+    }
+
+    matchFilter.$or = scopeOr;
   }
 
-  // Reviewed attempts are filtered out by the database so totals stay exact.
-  const reviewedIds = await WritingReviewModel.distinct("attemptId");
-  attemptFilter._id = { $nin: reviewedIds };
+  const itemsPipeline: mongoose.PipelineStage.FacetPipelineStage[] = [
+    { $sort: { submittedAt: 1 } },
+  ];
+  if (options.page !== undefined || options.limit !== undefined) {
+    const page = Math.max(1, options.page ?? 1);
+    const limit = Math.max(1, options.limit ?? 20);
+    itemsPipeline.push({ $skip: (page - 1) * limit }, { $limit: limit });
+  }
+  itemsPipeline.push(
+    {
+      $lookup: {
+        from: UserModel.collection.name,
+        localField: "studentId",
+        foreignField: "_id",
+        as: "_student",
+      },
+    },
+    {
+      $project: {
+        _id: 1,
+        examId: 1,
+        submittedAt: 1,
+        suspicious: 1,
+        student: { $arrayElemAt: ["$_student", 0] },
+      },
+    }
+  );
 
-  const [totalPending, attempts] = await Promise.all([
-    AttemptModel.countDocuments(attemptFilter),
-    (() => {
-      const query = AttemptModel.find(attemptFilter)
-        .select("_id examId studentId submittedAt suspicious")
-        .populate("studentId", "fullName email")
-        .sort({ submittedAt: 1 });
-
-      if (options.page !== undefined || options.limit !== undefined) {
-        const page = Math.max(1, options.page ?? 1);
-        const limit = Math.max(1, options.limit ?? 20);
-        query.skip((page - 1) * limit).limit(limit);
-      }
-
-      return query.lean();
-    })(),
+  const [aggResult] = await AttemptModel.aggregate<{
+    metadata: Array<{ totalPending: number }>;
+    items: Array<{
+      _id: Types.ObjectId;
+      examId: Types.ObjectId;
+      submittedAt?: Date | null;
+      suspicious?: boolean;
+      student?: { fullName?: string; email?: string } | null;
+    }>;
+  }>([
+    { $match: matchFilter },
+    {
+      $lookup: {
+        from: WritingReviewModel.collection.name,
+        localField: "_id",
+        foreignField: "attemptId",
+        as: "_reviews",
+      },
+    },
+    { $match: { _reviews: { $size: 0 } } },
+    {
+      $facet: {
+        metadata: [{ $count: "totalPending" }],
+        items: itemsPipeline,
+      },
+    },
   ]);
 
-  const items: PendingWritingSubmission[] = (
-    attempts as unknown as PendingAttemptRef[]
-  ).map((attempt) => {
-    const student = readStudent(attempt.studentId);
-    return {
+  const totalPending = aggResult?.metadata?.[0]?.totalPending ?? 0;
+  const items: PendingWritingSubmission[] = (aggResult?.items ?? []).map(
+    (attempt) => ({
       attemptId: attempt._id.toString(),
-      studentName: student.fullName,
-      studentEmail: student.email,
+      studentName: attempt.student?.fullName ?? "",
+      studentEmail: attempt.student?.email ?? "",
       examTitle: writingExamMap.get(String(attempt.examId))?.title ?? "",
       submittedAt: attempt.submittedAt ?? null,
       hasSuspiciousActivity: Boolean(attempt.suspicious),
-    };
-  });
+    })
+  );
 
   return { items, totalPending };
 }
@@ -266,7 +278,18 @@ export async function getAttemptForGrading(
 
   const exam = attempt.examId as unknown as PopulatedGradingExam | null;
   const student = attempt.studentId as unknown as PopulatedStudentSummary | null;
-  const tasksByNumber = new Map<1 | 2, GradingWritingTask>();
+
+  interface TaskDraft {
+    task: 1 | 2;
+    prompt: string;
+    promptDoc?: RichDocValue | null;
+    mediaIds: string[];
+    hasMediaSnapshot: boolean;
+    studentContent: string;
+    wordCount: number;
+  }
+
+  const tasksByNumber = new Map<1 | 2, TaskDraft>();
 
   // Preferred path: the snapshot frozen at submit time keeps the prompt and the
   // student's text stable even if the teacher edits the exam afterwards.
@@ -283,27 +306,56 @@ export async function getAttemptForGrading(
     tasksByNumber.set(task, {
       task,
       prompt: detail.prompt ?? "",
+      promptDoc: detail.promptDoc ?? null,
+      mediaIds: collectUniqueMediaIds(detail.mediaIds ?? []),
+      hasMediaSnapshot: detail.mediaIds !== undefined,
       studentContent,
       wordCount: countWords(studentContent),
     });
   }
 
-  // Legacy attempts (no snapshot yet): fall back to the live exam.
-  if (tasksByNumber.size === 0 && exam?._id) {
-    const fullExam = await ExamModel.findById(exam._id).select("sections").lean();
+  const needsLiveExamFallback =
+    tasksByNumber.size === 0 ||
+    [...tasksByNumber.values()].some((t) => !t.hasMediaSnapshot);
+
+  // Legacy attempts (no snapshot yet or snapshot missing promptDoc/mediaIds):
+  // fall back to the live exam.
+  if (needsLiveExamFallback && exam?._id) {
+    const fullExam = (await ExamModel.findById(exam._id)
+      .select("sections")
+      .lean()) as unknown as PopulatedGradingExam | null;
     for (const section of fullExam?.sections ?? []) {
-      // New path: question groups
-      const hasGroups = Array.isArray(section.questionGroups) && section.questionGroups.length > 0;
-      if (hasGroups) {
-        for (const group of section.questionGroups!) {
-          const task: 1 | 2 | null =
-            group.groupType === "writing_task_1" ? 1 : group.groupType === "writing_task_2" ? 2 : null;
-          if (task === null || tasksByNumber.has(task)) continue;
+      const hasGroups =
+        Array.isArray(section.questionGroups) && section.questionGroups.length > 0;
+      if (!hasGroups) continue;
 
-          const firstQ = group.questions?.[0];
-          if (!firstQ) continue;
+      const writingGroups = section.questionGroups!.filter(
+        (g) => g.groupType === "writing_task_1" || g.groupType === "writing_task_2"
+      );
+      const singleWritingGroup =
+        section.skill === "writing" && writingGroups.length === 1;
 
-          const answer = attempt.answers.find(
+      for (const group of section.questionGroups!) {
+        const task: 1 | 2 | null =
+          group.groupType === "writing_task_1"
+            ? 1
+            : group.groupType === "writing_task_2"
+              ? 2
+              : null;
+        if (task === null) continue;
+
+        const firstQ = group.questions?.[0];
+        if (!firstQ) continue;
+
+        const liveMediaIds = collectUniqueMediaIds([
+          getGroupConfigImageId(group),
+          ...(firstQ.mediaIds ?? []),
+          ...(singleWritingGroup ? (section.mediaIds ?? []) : []),
+        ]);
+
+        const existing = tasksByNumber.get(task);
+        if (!existing) {
+          const answer = (attempt.answers ?? []).find(
             (candidate) => candidate.questionId.toString() === firstQ._id.toString()
           );
           const studentContent = answer?.value ?? "";
@@ -311,16 +363,75 @@ export async function getAttemptForGrading(
           tasksByNumber.set(task, {
             task,
             prompt: firstQ.prompt ?? "",
+            promptDoc: firstQ.promptDoc ?? null,
+            mediaIds: liveMediaIds,
+            hasMediaSnapshot: true,
             studentContent,
             wordCount: countWords(studentContent),
           });
+        } else {
+          if (!existing.promptDoc && firstQ.promptDoc) {
+            existing.promptDoc = firstQ.promptDoc;
+          }
+          if (
+            !existing.hasMediaSnapshot &&
+            existing.mediaIds.length === 0 &&
+            liveMediaIds.length > 0
+          ) {
+            existing.mediaIds = liveMediaIds;
+          }
         }
-        continue;
       }
     }
   }
 
-  const writingTasks = [...tasksByNumber.values()].sort((a, b) => a.task - b.task);
+  const allMediaIds = collectUniqueMediaIds(
+    [...tasksByNumber.values()].flatMap((t) => t.mediaIds)
+  );
+  const mediaById = new Map<string, CandidateMediaItem>();
+
+  if (allMediaIds.length > 0) {
+    const mediaDocs = (await MediaModel.find({
+      _id: { $in: allMediaIds.map((id) => new mongoose.Types.ObjectId(id)) },
+    })
+      .select("key type originalName")
+      .lean()) as unknown as Array<{
+      _id: Types.ObjectId;
+      key?: string;
+      type?: "audio" | "image";
+      originalName?: string;
+    }>;
+
+    await Promise.all(
+      mediaDocs.map(async (doc) => {
+        if (!doc.key) return;
+        const presigned = await presignGetObject(
+          doc.key,
+          DEFAULT_MEDIA_PRESIGN_TTL_SECONDS
+        );
+        const id = doc._id.toString();
+        mediaById.set(id, {
+          id,
+          url: presigned ?? `${env.PUBLIC_MEDIA_URL}/${doc.key}`,
+          type: doc.type ?? "image",
+          originalName: doc.originalName ?? "",
+        });
+      })
+    );
+  }
+
+  const writingTasks: GradingWritingTask[] = [...tasksByNumber.values()]
+    .sort((a, b) => a.task - b.task)
+    .map((draft) => ({
+      task: draft.task,
+      prompt: draft.prompt,
+      promptDoc: draft.promptDoc ?? null,
+      media: draft.mediaIds
+        .map((id) => mediaById.get(id))
+        .filter((item): item is CandidateMediaItem => item !== undefined),
+      studentContent: draft.studentContent,
+      wordCount: draft.wordCount,
+    }));
 
   return {
     attemptId: attempt._id.toString(),
@@ -353,13 +464,17 @@ export async function gradeWriting(
 
   assertTeacherOwnsAttempt(attempt, teacherId, role);
 
+  const existing = await WritingReviewModel.findOne({ attemptId: attempt._id }).lean();
+  const effTask1 = data.task1 ?? existing?.task1;
+  const effTask2 = data.task2 ?? existing?.task2;
+
   let overallWritingScore: number;
-  if (data.task1 && data.task2) {
-    overallWritingScore = calculateWritingBand(data.task1.score, data.task2.score);
-  } else if (data.task1) {
-    overallWritingScore = data.task1.score;
-  } else if (data.task2) {
-    overallWritingScore = data.task2.score;
+  if (effTask1 && effTask2) {
+    overallWritingScore = calculateWritingBand(effTask1.score, effTask2.score);
+  } else if (effTask1) {
+    overallWritingScore = effTask1.score;
+  } else if (effTask2) {
+    overallWritingScore = effTask2.score;
   } else {
     throw new BadRequestError("VALIDATION_ERROR", "Phải nhập điểm cho ít nhất một Task Writing.");
   }
@@ -368,9 +483,11 @@ export async function gradeWriting(
     studentId: attempt.studentId,
     teacherId: new mongoose.Types.ObjectId(teacherId),
     overallWritingScore,
-    generalFeedback: data.generalFeedback,
   };
 
+  if (data.generalFeedback !== undefined) {
+    setFields.generalFeedback = data.generalFeedback;
+  }
   if (data.task1) {
     setFields.task1 = { score: data.task1.score, comment: data.task1.comment };
   }
@@ -388,11 +505,11 @@ export async function gradeWriting(
     throw new NotFoundError("Không thể lưu đánh giá Writing.");
   }
 
-  if (data.task1) {
-    attempt.scores.writingTask1Band = data.task1.score;
+  if (effTask1) {
+    attempt.scores.writingTask1Band = effTask1.score;
   }
-  if (data.task2) {
-    attempt.scores.writingTask2Band = data.task2.score;
+  if (effTask2) {
+    attempt.scores.writingTask2Band = effTask2.score;
   }
   attempt.scores.writingBand = overallWritingScore;
   attempt.scores.overallBand = calculateOverallBand({
@@ -411,8 +528,8 @@ export async function gradeWriting(
   return {
     id: review._id.toString(),
     attemptId: attempt._id.toString(),
-    task1Score: data.task1?.score,
-    task2Score: data.task2?.score,
+    task1Score: effTask1?.score,
+    task2Score: effTask2?.score,
     overallWritingScore,
     attemptOverallBand: attempt.scores.overallBand ?? overallWritingScore,
   };

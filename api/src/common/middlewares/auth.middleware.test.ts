@@ -5,12 +5,14 @@ import { env } from "../../config/env.js";
 import jwt from "jsonwebtoken";
 import { UserModel, type IUser } from "../../modules/users/user.model.js";
 import { signAccessToken, signRefreshToken } from "../../modules/auth/auth.service.js";
-import { authenticate } from "./auth.middleware.js";
+import { authenticate, AUTH_USER_CACHE_MAX_SIZE, getAuthUserCacheSize, invalidateAuthUserCache } from "./auth.middleware.js";
 import type { AppError } from "../errors/AppError.js";
 
 const SID = "session-0001";
 
 afterEach(() => {
+  invalidateAuthUserCache();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -162,5 +164,84 @@ describe("authenticate (FIX-05 / FIX-20)", () => {
     await authenticate(req, res, next);
 
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 401 }));
+  });
+});
+
+describe("authenticate authUserCache (BE-MED-06)", () => {
+  it("serves cached user within 15s TTL and re-fetches after TTL expires or invalidated", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-01T00:00:00.000Z"));
+
+    const user = makeUser({ role: "teacher" });
+    const token = signAccessToken(user);
+    const selectMock = vi.fn().mockResolvedValue(user);
+    const findSpy = vi.spyOn(UserModel, "findById").mockReturnValue({
+      select: selectMock,
+    } as never);
+
+    const first = run(token);
+    await authenticate(first.req, first.res, first.next);
+    expect(findSpy).toHaveBeenCalledTimes(1);
+
+    const second = run(token);
+    await authenticate(second.req, second.res, second.next);
+    expect(findSpy).toHaveBeenCalledTimes(1);
+
+    invalidateAuthUserCache(user._id.toString());
+    const third = run(token);
+    await authenticate(third.req, third.res, third.next);
+    expect(findSpy).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(15_001);
+    const fourth = run(token);
+    await authenticate(fourth.req, fourth.res, fourth.next);
+    expect(findSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("evicts oldest LRU user when capacity reaches AUTH_USER_CACHE_MAX_SIZE", async () => {
+    const users = Array.from({ length: AUTH_USER_CACHE_MAX_SIZE + 1 }, (_, index) =>
+      makeUser({
+        _id: new mongoose.Types.ObjectId(),
+        email: `teacher${index}@example.com`,
+        role: "teacher",
+      })
+    );
+    const byId = new Map(users.map((u) => [u._id.toString(), u]));
+    vi.spyOn(jwt, "verify").mockImplementation((token) => ({
+      sub: String(token),
+      role: "teacher",
+      email: "teacher@example.com",
+      tokenVersion: 0,
+      type: "access",
+    }) as never);
+    const findSpy = vi.spyOn(UserModel, "findById").mockImplementation((id) => ({
+      select: vi.fn().mockResolvedValue(byId.get(String(id)) ?? null),
+    }) as never);
+
+    for (let i = 0; i < AUTH_USER_CACHE_MAX_SIZE; i += 1) {
+      const r = run(users[i]._id.toString());
+      await authenticate(r.req, r.res, r.next);
+    }
+    expect(getAuthUserCacheSize()).toBe(AUTH_USER_CACHE_MAX_SIZE);
+    expect(findSpy).toHaveBeenCalledTimes(AUTH_USER_CACHE_MAX_SIZE);
+
+    // Promote user 0 to MRU
+    const hit0 = run(users[0]._id.toString());
+    await authenticate(hit0.req, hit0.res, hit0.next);
+    expect(findSpy).toHaveBeenCalledTimes(AUTH_USER_CACHE_MAX_SIZE);
+
+    // Insert 5001st user -> user 1 (oldest) is evicted, user 0 remains cached
+    const insertExtra = run(users[AUTH_USER_CACHE_MAX_SIZE]._id.toString());
+    await authenticate(insertExtra.req, insertExtra.res, insertExtra.next);
+    expect(getAuthUserCacheSize()).toBe(AUTH_USER_CACHE_MAX_SIZE);
+    expect(findSpy).toHaveBeenCalledTimes(AUTH_USER_CACHE_MAX_SIZE + 1);
+
+    const hit0Again = run(users[0]._id.toString());
+    await authenticate(hit0Again.req, hit0Again.res, hit0Again.next);
+    expect(findSpy).toHaveBeenCalledTimes(AUTH_USER_CACHE_MAX_SIZE + 1);
+
+    const hit1 = run(users[1]._id.toString());
+    await authenticate(hit1.req, hit1.res, hit1.next);
+    expect(findSpy).toHaveBeenCalledTimes(AUTH_USER_CACHE_MAX_SIZE + 2);
   });
 });

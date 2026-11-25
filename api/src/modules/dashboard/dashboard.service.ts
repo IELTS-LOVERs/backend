@@ -1,4 +1,5 @@
 import mongoose, { type Types } from "mongoose";
+import { getTeacherAttemptScope } from "../../common/utils/attempt-access.util.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { getMyAttempts, type MyAttemptItem } from "../attempts/attempt.service.js";
@@ -67,17 +68,31 @@ export function calculateAverageBand(
 export async function getStudentDashboard(
   studentId: string
 ): Promise<StudentDashboardStats> {
-  const [assignments, inProgressCount, submittedCount, submittedAttempts, recentResult] =
+  const studentObjectId = /^[0-9a-fA-F]{24}$/.test(studentId)
+    ? new mongoose.Types.ObjectId(studentId)
+    : studentId;
+
+  const [assignments, inProgressCount, submittedCount, scoreAggResult, recentResult] =
     await Promise.all([
       getMyAssignments(studentId),
       AttemptModel.countDocuments({ studentId, status: "in_progress" }),
       AttemptModel.countDocuments({ studentId, status: { $in: ["submitted", "expired"] } }),
-      AttemptModel.find({
-        studentId,
-        status: { $in: ["submitted", "expired"] },
-        "scores.overallBand": { $ne: null },
-        $or: [{ examKind: "mock" }, { examKind: { $exists: false } }],
-      }).select("scores.overallBand"),
+      AttemptModel.aggregate<{ _id: null; averageBand: number | null }>([
+        {
+          $match: {
+            studentId: studentObjectId,
+            status: { $in: ["submitted", "expired"] },
+            "scores.overallBand": { $ne: null },
+            $or: [{ examKind: "mock" }, { examKind: { $exists: false } }],
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            averageBand: { $avg: "$scores.overallBand" },
+          },
+        },
+      ]),
       getMyAttempts(studentId, { page: 1, limit: 5 }),
     ]);
 
@@ -85,13 +100,18 @@ export async function getStudentDashboard(
     (item) => item.submissionStatus === "not_started"
   ).length;
 
-  const bandScores = submittedAttempts.map(
-    (attempt) => attempt.scores?.overallBand ?? null
-  );
-  const averageBand = calculateAverageBand(bandScores);
+  const rawAvg = scoreAggResult[0]?.averageBand;
+  const averageBand =
+    typeof rawAvg === "number" && !Number.isNaN(rawAvg)
+      ? Math.round(rawAvg * 10) / 10
+      : null;
 
   const upcomingAssignments = assignments
-    .filter((item) => item.submissionStatus !== "submitted")
+    .filter(
+      (item) =>
+        item.submissionStatus === "not_started" ||
+        item.submissionStatus === "in_progress"
+    )
     .slice(0, 5);
 
   return {
@@ -111,7 +131,17 @@ export async function getTeacherDashboard(
   const isAdmin = role === "admin";
   const classFilter = isAdmin ? {} : { teacherId: userId };
 
-  const classes = await ClassModel.find(classFilter).select("_id students");
+  let classQuery: unknown = ClassModel.find(classFilter).select("_id students");
+  if (typeof (classQuery as { lean?: unknown }).lean === "function") {
+    classQuery = (classQuery as { lean: () => unknown }).lean();
+  }
+
+  const [classes, scope, pendingGradingResult] = await Promise.all([
+    classQuery as Promise<Array<{ _id: Types.ObjectId; students?: Types.ObjectId[] }>>,
+    isAdmin ? Promise.resolve(null) : getTeacherAttemptScope(userId),
+    getPendingWritingSubmissions(userId, role, { page: 1, limit: 5 }),
+  ]);
+
   const totalClasses = classes.length;
 
   // Aggregate unique student IDs across managed classes
@@ -122,34 +152,38 @@ export async function getTeacherDashboard(
     }
   }
   const totalStudents = studentIdSet.size;
+  const pendingGradingCount = pendingGradingResult.totalPending;
 
-  const studentObjectIds = Array.from(studentIdSet).map(
-    (id) => new mongoose.Types.ObjectId(id)
-  );
+  if (!isAdmin && scope && scope.scopeOr.length === 0) {
+    return {
+      totalClasses,
+      totalStudents,
+      pendingGradingCount,
+      averageScore: null,
+      recentSubmissions: [],
+    };
+  }
 
-  const attemptFilter: Record<string, unknown> = {
+  const avgAndClauses: Array<Record<string, unknown>> = [
+    { status: { $in: ["submitted", "expired"] } },
+    { "scores.overallBand": { $ne: null } },
+    { $or: [{ examKind: "mock" }, { examKind: { $exists: false } }] },
+  ];
+  const recentFilter: Record<string, unknown> = {
     status: { $in: ["submitted", "expired"] },
   };
 
-  if (!isAdmin) {
-    if (studentObjectIds.length > 0) {
-      attemptFilter.studentId = { $in: studentObjectIds };
-    } else {
-      // If the teacher has no students yet, limit to empty match
-      attemptFilter.studentId = { $in: [] };
-    }
+  if (!isAdmin && scope) {
+    avgAndClauses.push({ $or: scope.scopeOr });
+    recentFilter.$or = scope.scopeOr;
   }
 
-  const [pendingGradingResult, scoredAttempts, rawRecentSubmissions] = await Promise.all([
-    getPendingWritingSubmissions(userId, role),
-    AttemptModel.find({
-      ...attemptFilter,
-      "scores.overallBand": { $ne: null },
-      $or: [{ examKind: "mock" }, { examKind: { $exists: false } }],
-    })
-      .select("scores.overallBand")
-      .lean(),
-    AttemptModel.find(attemptFilter)
+  const [scoreAggResult, rawRecentSubmissions] = await Promise.all([
+    AttemptModel.aggregate<{ _id: null; averageBand: number | null }>([
+      { $match: { $and: avgAndClauses } },
+      { $group: { _id: null, averageBand: { $avg: "$scores.overallBand" } } },
+    ]),
+    AttemptModel.find(recentFilter)
       .select(
         "_id studentId examId submittedAt scores suspicious examKind scoringMode skills totalPoints correctCount questionCount"
       )
@@ -160,12 +194,11 @@ export async function getTeacherDashboard(
       .lean(),
   ]);
 
-  const pendingGradingCount = pendingGradingResult.totalPending;
-
-  const bandScores = scoredAttempts.map(
-    (attempt) => attempt.scores?.overallBand ?? null
-  );
-  const averageScore = calculateAverageBand(bandScores);
+  const rawAvg = scoreAggResult[0]?.averageBand;
+  const averageScore =
+    typeof rawAvg === "number" && !Number.isNaN(rawAvg)
+      ? Math.round(rawAvg * 10) / 10
+      : null;
 
   const recentSubmissions: TeacherRecentSubmission[] = rawRecentSubmissions.map(
     (attempt) => {

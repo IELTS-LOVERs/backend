@@ -59,7 +59,7 @@ export function validateProductionSecrets(input: {
   return issues;
 }
 
-const EnvSchema = z.object({
+export const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().positive().default(4000),
   HOST: z.string().min(1).default("0.0.0.0"),
@@ -104,11 +104,11 @@ const EnvSchema = z.object({
   MINIO_BUCKET: z.string().min(1).default("ielts-media"),
   PUBLIC_MEDIA_URL: z.string().min(1, "PUBLIC_MEDIA_URL là bắt buộc"),
   /**
-   * Bucket policy applied on boot: `public-read` (default) lets browsers load
-   * media straight from PUBLIC_MEDIA_URL without a signature; `private` keeps
-   * every GET as a short-lived presigned URL.
+   * Bucket policy applied on boot: `private` (default) keeps every GET as a
+   * short-lived presigned URL; `public-read` lets browsers load media straight
+   * from PUBLIC_MEDIA_URL without a signature.
    */
-  MINIO_BUCKET_POLICY: z.enum(["public-read", "private"]).default("public-read"),
+  MINIO_BUCKET_POLICY: z.enum(["public-read", "private"]).default("private"),
 
   /**
    * I-2: host/port that PRESIGNED URLs must embed. The signature covers the

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  EnvSchema,
   FORBIDDEN_PRODUCTION_SECRETS,
   MIN_PRODUCTION_SECRET_LENGTH,
   validateProductionSecrets,
@@ -76,5 +77,31 @@ describe("validateProductionSecrets", () => {
     expect(FORBIDDEN_PRODUCTION_SECRETS.has("change-me-refresh-secret")).toBe(true);
     expect(FORBIDDEN_PRODUCTION_SECRETS.has("secret")).toBe(true);
     expect(FORBIDDEN_PRODUCTION_SECRETS.has("changeme")).toBe(true);
+  });
+});
+
+describe("EnvSchema defaults", () => {
+  const baseEnv = {
+    NODE_ENV: "test",
+    MONGODB_URI: "mongodb://localhost:27017/ielts",
+    JWT_ACCESS_SECRET: "test-access-secret",
+    JWT_REFRESH_SECRET: "test-refresh-secret",
+    MINIO_ENDPOINT: "localhost",
+    MINIO_ACCESS_KEY: "minioadmin",
+    MINIO_SECRET_KEY: "minioadmin",
+    PUBLIC_MEDIA_URL: "http://localhost:9000/ielts-media",
+  };
+
+  it("defaults MINIO_BUCKET_POLICY to private", () => {
+    const parsed = EnvSchema.parse(baseEnv);
+    expect(parsed.MINIO_BUCKET_POLICY).toBe("private");
+  });
+
+  it("accepts explicit public-read MINIO_BUCKET_POLICY", () => {
+    const parsed = EnvSchema.parse({
+      ...baseEnv,
+      MINIO_BUCKET_POLICY: "public-read",
+    });
+    expect(parsed.MINIO_BUCKET_POLICY).toBe("public-read");
   });
 });

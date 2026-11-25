@@ -5,6 +5,7 @@ import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as mediaController from "./media.controller.js";
 import {
   ListMediaSchema,
+  MediaIdParamSchema,
   PresignAvatarUploadSchema,
   PresignUploadSchema,
 } from "./media.validation.js";
@@ -31,11 +32,17 @@ router.post(
   validate(PresignAvatarUploadSchema),
   mediaController.presignAvatarUpload
 );
-router.post("/:id/confirm", authenticate, mediaController.confirmUpload);
+router.post(
+  "/:id/confirm",
+  authenticate,
+  validate(MediaIdParamSchema),
+  mediaController.confirmUpload
+);
 router.delete(
   "/:id",
   authenticate,
   requireRoles("teacher", "admin"),
+  validate(MediaIdParamSchema),
   mediaController.deleteMedia
 );
 

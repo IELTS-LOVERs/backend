@@ -24,6 +24,7 @@ export interface ClassSummary {
   code: string;
   description: string | null;
   studentsCount: number;
+  assignmentsCount?: number;
 }
 
 export interface StudentSummary {
@@ -104,7 +105,11 @@ export async function createClass(
     students: [],
   });
 
-  return { ...serializeSummary(cls), teacherId: cls.teacherId.toString() };
+  return {
+    ...serializeSummary(cls),
+    assignmentsCount: 0,
+    teacherId: cls.teacherId.toString(),
+  };
 }
 
 export async function getClassesByUser(
@@ -117,7 +122,20 @@ export async function getClassesByUser(
   const classes = await ClassModel.find(filter).sort({ createdAt: -1 });
 
   if (role !== "student") {
-    return classes.map(serializeSummary);
+    if (classes.length === 0) return [];
+    const classIds = classes.map((cls) => cls._id);
+    const counts = await AssignmentModel.aggregate<{
+      _id: Types.ObjectId;
+      count: number;
+    }>([
+      { $match: { classId: { $in: classIds }, status: "active" } },
+      { $group: { _id: "$classId", count: { $sum: 1 } } },
+    ]);
+    const countByClass = new Map(counts.map((row) => [row._id.toString(), row.count]));
+    return classes.map((cls) => ({
+      ...serializeSummary(cls),
+      assignmentsCount: countByClass.get(cls._id.toString()) ?? 0,
+    }));
   }
 
   return enrichStudentClasses(classes, userId);
@@ -173,6 +191,7 @@ async function enrichStudentClasses(
 
     return {
       ...serializeSummary(cls),
+      assignmentsCount: totalByClass.get(id) ?? 0,
       teacher: teacherName
         ? { id: cls.teacherId.toString(), fullName: teacherName }
         : null,
@@ -305,12 +324,15 @@ export async function joinClass(
     throw new BadRequestError("CLASS_CODE_INVALID", "Mã lớp không tồn tại hoặc không hợp lệ.");
   }
 
-  if (isMember(cls, studentId)) {
+  const studentObjId = new mongoose.Types.ObjectId(studentId);
+  const result = await ClassModel.updateOne(
+    { _id: cls._id, students: { $ne: studentObjId } },
+    { $addToSet: { students: studentObjId } }
+  );
+
+  if (result.matchedCount === 0) {
     throw new BadRequestError("STUDENT_ALREADY_IN_CLASS", "Học sinh đã là thành viên của lớp này.");
   }
-
-  cls.students.push(new mongoose.Types.ObjectId(studentId));
-  await cls.save();
 
   return { classId: cls._id.toString(), name: cls.name, message: "Tham gia lớp học thành công" };
 }
@@ -335,12 +357,14 @@ export async function addStudentByEmail(
     throw new NotFoundError("Không tìm thấy học sinh với email này.");
   }
 
-  if (isMember(cls, student._id.toString())) {
+  const result = await ClassModel.updateOne(
+    { _id: cls._id, students: { $ne: student._id } },
+    { $addToSet: { students: student._id } }
+  );
+
+  if (result.matchedCount === 0) {
     throw new BadRequestError("STUDENT_ALREADY_IN_CLASS", "Học sinh đã là thành viên của lớp này.");
   }
-
-  cls.students.push(student._id);
-  await cls.save();
 
   return {
     message: "Đã thêm học sinh vào lớp",
@@ -362,12 +386,19 @@ export async function removeStudent(
 
   assertOwnership(cls, userId, role);
 
-  if (!isMember(cls, studentId)) {
+  if (!mongoose.isValidObjectId(studentId)) {
     throw new BadRequestError("STUDENT_NOT_IN_CLASS", "Học sinh không thuộc lớp học này.");
   }
 
-  cls.students = cls.students.filter((id) => id.toString() !== studentId);
-  await cls.save();
+  const studentObjId = new mongoose.Types.ObjectId(studentId);
+  const result = await ClassModel.updateOne(
+    { _id: cls._id, students: studentObjId },
+    { $pull: { students: studentObjId } }
+  );
+
+  if (result.matchedCount === 0) {
+    throw new BadRequestError("STUDENT_NOT_IN_CLASS", "Học sinh không thuộc lớp học này.");
+  }
 
   return { message: "Đã xóa học sinh khỏi lớp học" };
 }
@@ -383,12 +414,19 @@ export async function leaveClass(
     throw new NotFoundError("Lớp học không tồn tại.");
   }
 
-  if (!isMember(cls, studentId)) {
+  if (!mongoose.isValidObjectId(studentId)) {
     throw new BadRequestError("STUDENT_NOT_IN_CLASS", "Bạn không thuộc lớp học này.");
   }
 
-  cls.students = cls.students.filter((id) => id.toString() !== studentId);
-  await cls.save();
+  const studentObjId = new mongoose.Types.ObjectId(studentId);
+  const result = await ClassModel.updateOne(
+    { _id: cls._id, students: studentObjId },
+    { $pull: { students: studentObjId } }
+  );
+
+  if (result.matchedCount === 0) {
+    throw new BadRequestError("STUDENT_NOT_IN_CLASS", "Bạn không thuộc lớp học này.");
+  }
 
   return { message: "Đã rời lớp học thành công" };
 }

@@ -1,5 +1,9 @@
 import mongoose from "mongoose";
-import { ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
+import {
+  BadRequestError,
+  ForbiddenError,
+  NotFoundError,
+} from "../../common/errors/AppError.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { QuestionModel, type IBankQuestionItem, type IQuestion, type RichDocValue } from "./question.model.js";
 import type { CreateQuestionBody, ListQuestionsQuery, UpdateQuestionBody } from "./question.validation.js";
@@ -42,7 +46,13 @@ interface QuestionFilter {
 }
 
 function toObjectIds(ids: string[] = []): mongoose.Types.ObjectId[] {
-  return ids.map((id) => new mongoose.Types.ObjectId(id));
+  return ids.map((id) => {
+    const trimmed = String(id).trim();
+    if (!/^[0-9a-fA-F]{24}$/.test(trimmed)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID media không hợp lệ.");
+    }
+    return new mongoose.Types.ObjectId(trimmed);
+  });
 }
 
 function serializeItem(item: IBankQuestionItem): SerializedBankQuestionItem {
@@ -157,7 +167,7 @@ export async function list(
     page,
     limit,
     total,
-    totalPages: Math.ceil(total / limit),
+    totalPages: Math.ceil(total / limit) || 1,
   };
 }
 
@@ -199,17 +209,22 @@ export async function update(
 
   assertOwner(question, userId, role);
 
-  const patch: Record<string, unknown> = {};
-  if (data.skill !== undefined) patch.skill = data.skill;
-  if (data.part !== undefined) patch.part = data.part;
-  if (data.groupType !== undefined) patch.groupType = data.groupType;
-  if (data.instructions !== undefined) patch.instructions = data.instructions;
+  const set: Record<string, unknown> = {};
+  const unset: Record<string, 1> = {};
+  if (data.skill !== undefined) set.skill = data.skill;
+  if (data.part !== undefined) set.part = data.part;
+  if (data.groupType !== undefined) set.groupType = data.groupType;
+  if (data.instructions !== undefined) set.instructions = data.instructions;
   if (data.instructionsDoc !== undefined) {
-    patch.instructionsDoc = data.instructionsDoc ?? undefined;
+    if (data.instructionsDoc === null) {
+      unset.instructionsDoc = 1;
+    } else {
+      set.instructionsDoc = data.instructionsDoc;
+    }
   }
-  if (data.config !== undefined) patch.config = data.config;
+  if (data.config !== undefined) set.config = data.config;
   if (data.questions !== undefined) {
-    patch.questions = data.questions.map((item) => ({
+    set.questions = data.questions.map((item) => ({
       prompt: item.prompt ?? "",
       promptDoc: item.promptDoc ?? undefined,
       acceptedAnswers: item.acceptedAnswers ?? [],
@@ -219,7 +234,13 @@ export async function update(
     }));
   }
 
-  await QuestionModel.findByIdAndUpdate(id, patch, {
+  const updateDoc: Record<string, unknown> = {};
+  if (Object.keys(set).length > 0) updateDoc.$set = set;
+  if (Object.keys(unset).length > 0) updateDoc.$unset = unset;
+
+  if (Object.keys(updateDoc).length === 0) return;
+
+  await QuestionModel.findByIdAndUpdate(id, updateDoc, {
     new: true,
     runValidators: true,
   });

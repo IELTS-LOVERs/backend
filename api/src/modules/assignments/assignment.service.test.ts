@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
@@ -16,6 +16,10 @@ import {
   selectAssignmentAttempt,
   updateAssignment,
 } from "./assignment.service.js";
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("resolveSubmissionStatuses", () => {
   it("returns nothing when the student has no attempts", () => {
@@ -231,6 +235,66 @@ describe("getAssignmentsForTeacher", () => {
 
     expect(capturedQuery?.examId).toBe(requestedExamId);
   });
+
+  it("filters by status, populates student targetLabel, counts expired as submitted, and returns totalPages: 1 when empty", async () => {
+    const soloStudentId = new mongoose.Types.ObjectId();
+    const assignId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+    let capturedQuery: Record<string, unknown> | undefined;
+
+    const mockFind = {
+      select: vi.fn().mockReturnThis(),
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      skip: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([
+        {
+          _id: assignId,
+          teacherId: new mongoose.Types.ObjectId(teacherId),
+          examId: { _id: examId, title: "Mock", kind: "mock" },
+          classId: null,
+          studentId: { _id: soloStudentId, fullName: "Nguyen Van A", email: "a@test.com" },
+          status: "archived",
+          assignedAt: new Date("2026-09-01"),
+          deadline: null,
+          maxAttempts: 1,
+          shuffleQuestions: false,
+          showScoreAfterSubmit: true,
+        },
+      ]),
+    };
+    vi.spyOn(AssignmentModel, "find").mockImplementationOnce((query) => {
+      capturedQuery = query as Record<string, unknown>;
+      return mockFind as never;
+    });
+    vi.spyOn(AssignmentModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([
+        { assignmentId: assignId, studentId: soloStudentId, status: "expired" },
+      ]),
+    } as never);
+
+    const res = await getAssignmentsForTeacher(teacherId, "teacher", {
+      status: "archived",
+      page: 1,
+      limit: 10,
+    });
+
+    expect(capturedQuery?.status).toBe("archived");
+    expect(res.assignments[0].targetLabel).toBe("Nguyen Van A");
+    expect(res.assignments[0].studentId).toBe(soloStudentId.toString());
+    expect(res.assignments[0].stats).toEqual({ assigned: 1, submitted: 1, inProgress: 0 });
+
+    // Empty result -> totalPages: 1
+    vi.spyOn(AssignmentModel, "distinct").mockResolvedValueOnce([] as never);
+    const emptyRes = await getAssignmentsForTeacher(teacherId, "teacher", {
+      kind: "mock",
+      page: 1,
+      limit: 10,
+    });
+    expect(emptyRes.assignments).toEqual([]);
+    expect(emptyRes.meta.totalPages).toBe(1);
+  });
 });
 
 describe("getAssignmentProgress", () => {
@@ -302,6 +366,7 @@ describe("getAssignmentProgress", () => {
 
     const attempts = [
       {
+        _id: new mongoose.Types.ObjectId(),
         studentId: s1Id,
         examId,
         assignmentId,
@@ -310,6 +375,7 @@ describe("getAssignmentProgress", () => {
         submittedAt: new Date("2026-09-18T00:00:00Z"),
       },
       {
+        _id: new mongoose.Types.ObjectId(),
         studentId: s2Id,
         examId,
         assignmentId,
@@ -318,7 +384,11 @@ describe("getAssignmentProgress", () => {
       },
     ];
 
-    vi.spyOn(AttemptModel, "find").mockResolvedValue(attempts as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue(attempts),
+      }),
+    } as never);
 
     const result = await getAssignmentProgress(
       assignmentId.toString(),
@@ -327,6 +397,7 @@ describe("getAssignmentProgress", () => {
     );
 
     expect(result.assignment.id).toBe(assignmentId.toString());
+    expect(result.assignment.examId).toBe(examId.toString());
     expect(result.assignment.examTitle).toBe("Mock Exam");
     expect(result.assignment.class?.name).toBe("Class 1");
 
@@ -337,10 +408,84 @@ describe("getAssignmentProgress", () => {
     expect(result.overview.averageBand).toBe(7.5);
 
     expect(result.students).toHaveLength(3);
+    expect(result.students[0].attemptId).toBe(attempts[0]._id.toString());
     expect(result.students[0].status).toBe("submitted");
     expect(result.students[0].scores?.overallBand).toBe(7.5);
+    expect(result.students[1].attemptId).toBe(attempts[1]._id.toString());
     expect(result.students[1].status).toBe("in_progress");
+    expect(result.students[2].attemptId).toBeNull();
     expect(result.students[2].status).toBe("not_started");
+  });
+
+  it("returns examSkills, maxAttempts, status, filters strictly by assignmentId, and counts timeout-finalized expired attempts", async () => {
+    const s1Id = new mongoose.Types.ObjectId();
+    const s2Id = new mongoose.Types.ObjectId();
+    const expiredAttemptId = new mongoose.Types.ObjectId();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    vi.spyOn(AssignmentModel, "findById").mockReturnValue({
+      populate: vi.fn().mockReturnValue({
+        populate: vi.fn().mockResolvedValue({
+          _id: assignmentId,
+          teacherId,
+          examId: {
+            _id: examId,
+            title: "Full Mock",
+            sections: [{ skill: "reading" }, { skill: "listening" }],
+          },
+          classId: { _id: classId, name: "Class 2", code: "CLS2" },
+          deadline: new Date(Date.now() - 10_000),
+          maxAttempts: 3,
+          status: "archived",
+        }),
+      }),
+    } as never);
+
+    vi.spyOn(ClassModel, "findById").mockReturnValue({
+      populate: vi.fn().mockResolvedValue({
+        students: [
+          { _id: s1Id, fullName: "S1", email: "s1@test.com" },
+          { _id: s2Id, fullName: "S2", email: "s2@test.com" },
+        ],
+      }),
+    } as never);
+
+    vi.spyOn(AttemptModel, "find").mockImplementationOnce((filter) => {
+      capturedFilter = filter as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue([
+            {
+              _id: expiredAttemptId,
+              studentId: s1Id,
+              examId,
+              assignmentId,
+              status: "expired",
+              scores: { overallBand: 6.5 },
+              submittedAt: new Date("2026-09-19T00:00:00Z"),
+            },
+          ]),
+        }),
+      } as never;
+    });
+
+    const result = await getAssignmentProgress(
+      assignmentId.toString(),
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(capturedFilter?.assignmentId).toEqual(assignmentId);
+    expect(result.assignment.examSkills).toEqual(["listening", "reading"]);
+    expect(result.assignment.maxAttempts).toBe(3);
+    expect(result.assignment.status).toBe("archived");
+    // s1 has an auto-finalized expired attempt (attemptId != null), s2 never started past deadline
+    expect(result.students[0].attemptId).toBe(expiredAttemptId.toString());
+    expect(result.students[0].status).toBe("expired");
+    expect(result.students[1].attemptId).toBeNull();
+    expect(result.students[1].status).toBe("expired");
+    expect(result.overview.submittedCount).toBe(1);
+    expect(result.overview.averageBand).toBe(6.5);
   });
 });
 
@@ -462,6 +607,94 @@ describe("getMyAssignments enrichment", () => {
     expect(result[0].scores).toBeNull();
     expect(result[0].submissionStatus).toBe("not_started");
   });
+
+  it("isolates duplicate-exam assignments by assignmentId, picks retake in_progress consistently, and supports legacy fallback", async () => {
+    const assign1 = new mongoose.Types.ObjectId();
+    const assign2 = new mongoose.Types.ObjectId();
+    const assign3 = new mongoose.Types.ObjectId();
+    const legacyExamId = new mongoose.Types.ObjectId();
+    const inProgressId = new mongoose.Types.ObjectId();
+    const submittedId = new mongoose.Types.ObjectId();
+    const legacyAttemptId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([{ _id: classId }]),
+    } as never);
+
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(),
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([
+        {
+          _id: assign1,
+          examId: { _id: examId, title: "Same Exam 1", durationMinutes: 60 },
+          teacherId: { _id: teacherId, fullName: "Teacher A" },
+          classId: { _id: classId, name: "Class A" },
+          deadline: null,
+        },
+        {
+          _id: assign2,
+          examId: { _id: examId, title: "Same Exam 2", durationMinutes: 60 },
+          teacherId: { _id: teacherId, fullName: "Teacher A" },
+          classId: { _id: classId, name: "Class A" },
+          deadline: null,
+        },
+        {
+          _id: assign3,
+          examId: { _id: legacyExamId, title: "Legacy Exam", durationMinutes: 60 },
+          teacherId: { _id: teacherId, fullName: "Teacher A" },
+          classId: { _id: classId, name: "Class A" },
+          deadline: null,
+        },
+      ]),
+    } as never);
+
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([
+          {
+            _id: submittedId,
+            assignmentId: assign1,
+            examId,
+            status: "submitted",
+            scores: { overallBand: 7 },
+            submittedAt: new Date("2026-09-20"),
+          },
+          {
+            _id: inProgressId,
+            assignmentId: assign1,
+            examId,
+            status: "in_progress",
+            updatedAt: new Date("2026-09-21"),
+          },
+          {
+            _id: legacyAttemptId,
+            examId: legacyExamId,
+            status: "submitted",
+            scores: { overallBand: 6.5 },
+            submittedAt: new Date("2026-09-19"),
+          },
+        ]),
+      }),
+    } as never);
+
+    const result = await getMyAssignments(studentId);
+
+    // assign1: multi-attempt retake prefers in_progress for BOTH attemptId and submissionStatus
+    expect(result[0].attemptId).toBe(inProgressId.toString());
+    expect(result[0].submissionStatus).toBe("in_progress");
+    expect(result[0].scores).toBeNull();
+
+    // assign2: same examId must NOT leak assign1's attempts
+    expect(result[1].attemptId).toBeNull();
+    expect(result[1].submissionStatus).toBe("not_started");
+
+    // assign3: legacy attempt without assignmentId still resolves via fallback
+    expect(result[2].attemptId).toBe(legacyAttemptId.toString());
+    expect(result[2].submissionStatus).toBe("submitted");
+    expect(result[2].scores).toEqual({ overallBand: 6.5 });
+  });
 });
 
 describe("getAssignmentById", () => {
@@ -571,14 +804,20 @@ describe("updateAssignment", () => {
   });
 
   it("updates the deadline and status for the owner", async () => {
-    const doc = {
+    const newDeadline = new Date("2026-12-01T00:00:00.000Z");
+    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce({
       _id: assignmentId,
       teacherId,
       status: "active",
-      deadline: undefined as Date | undefined,
-      save: vi.fn().mockResolvedValue(undefined),
-    };
-    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce(doc as never);
+    } as never);
+    const updateSpy = vi
+      .spyOn(AssignmentModel, "findByIdAndUpdate")
+      .mockResolvedValueOnce({
+        _id: assignmentId,
+        teacherId,
+        status: "archived",
+        deadline: newDeadline,
+      } as never);
 
     const result = await updateAssignment(assignmentId.toString(), teacherId.toString(), "teacher", {
       deadline: "2026-12-01T00:00:00.000Z",
@@ -586,8 +825,44 @@ describe("updateAssignment", () => {
     });
 
     expect(result.status).toBe("archived");
-    expect(result.deadline).toEqual(new Date("2026-12-01T00:00:00.000Z"));
-    expect(doc.save).toHaveBeenCalledTimes(1);
+    expect(result.deadline).toEqual(newDeadline);
+    expect(updateSpy).toHaveBeenCalledWith(
+      assignmentId.toString(),
+      { $set: { deadline: newDeadline, status: "archived" } },
+      { returnDocument: "after", runValidators: true }
+    );
+  });
+
+  it("clears the deadline when null is passed", async () => {
+    vi.spyOn(AssignmentModel, "findById").mockResolvedValueOnce({
+      _id: assignmentId,
+      teacherId,
+      status: "active",
+      deadline: new Date("2026-12-01T00:00:00.000Z"),
+    } as never);
+    const updateSpy = vi
+      .spyOn(AssignmentModel, "findByIdAndUpdate")
+      .mockResolvedValueOnce({
+        _id: assignmentId,
+        teacherId,
+        status: "active",
+        deadline: undefined,
+      } as never);
+
+    const result = await updateAssignment(assignmentId.toString(), teacherId.toString(), "teacher", {
+      deadline: null,
+    });
+
+    expect(result).toEqual({
+      id: assignmentId.toString(),
+      deadline: null,
+      status: "active",
+    });
+    expect(updateSpy).toHaveBeenCalledWith(
+      assignmentId.toString(),
+      { $unset: { deadline: 1 } },
+      { returnDocument: "after", runValidators: true }
+    );
   });
 });
 

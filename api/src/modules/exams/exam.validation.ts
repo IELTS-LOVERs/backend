@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const SkillEnum = z.enum(["listening", "reading", "writing"]);
 
-const QuestionGroupTypeEnum = z.enum([
+export const QuestionGroupTypeEnum = z.enum([
   "multiple_choice_single",
   "multiple_choice_multiple",
   "true_false_not_given",
@@ -106,51 +106,51 @@ export const RichDocSchema = z
     }
   });
 
-export const QuestionGroupConfigSchema = z
-  .object({
-    options: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
-    maxSelections: z.number().int().min(1).optional(),
-    headingsPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
-    paragraphLabels: z.array(z.string()).optional(),
-    featuresPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
-    endingsPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
-    allowReuse: z.boolean().optional(),
-    allowChangeAnswer: z.boolean().optional(),
-    template: z.string().optional(),
-    templateDoc: RichDocSchema.optional().nullable(),
-    maxWords: z.number().int().min(1).optional(),
-    allowNumbers: z.boolean().optional(),
-    wordLimitText: z.string().optional(),
-    optionsPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
-    imageMediaId: z.string().nullish(),
-    labels: z
-      .array(
-        z.object({
-          id: z.string(),
-          label: z.string(),
-          xPercent: z.number().optional(),
-          yPercent: z.number().optional(),
-        })
-      )
-      .optional(),
-    minWords: z.number().int().min(1).optional(),
-    sampleAnswer: z.string().optional(),
-    bandDescriptors: z.string().optional(),
-    topics: z
-      .array(
-        z.object({
-          topicName: z.string(),
-          questions: z.array(z.string()),
-        })
-      )
-      .optional(),
-    cueCard: z.string().optional(),
-    bulletPoints: z.array(z.string()).optional(),
-    prepTimeSeconds: z.number().int().optional(),
-    speakTimeSeconds: z.number().int().optional(),
-    questions: z.array(z.string()).optional(),
-  })
-  .default({});
+export const QuestionGroupConfigObjectSchema = z.object({
+  options: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+  maxSelections: z.number().int().min(1).optional(),
+  headingsPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+  paragraphLabels: z.array(z.string()).optional(),
+  featuresPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+  endingsPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+  allowReuse: z.boolean().optional(),
+  allowChangeAnswer: z.boolean().optional(),
+  template: z.string().optional(),
+  templateDoc: RichDocSchema.optional().nullable(),
+  maxWords: z.number().int().min(1).optional(),
+  allowNumbers: z.boolean().optional(),
+  wordLimitText: z.string().optional(),
+  optionsPool: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+  imageMediaId: z.string().nullish(),
+  labels: z
+    .array(
+      z.object({
+        id: z.string(),
+        label: z.string(),
+        xPercent: z.number().optional(),
+        yPercent: z.number().optional(),
+      })
+    )
+    .optional(),
+  minWords: z.number().int().min(1).optional(),
+  sampleAnswer: z.string().optional(),
+  bandDescriptors: z.string().optional(),
+  topics: z
+    .array(
+      z.object({
+        topicName: z.string(),
+        questions: z.array(z.string()),
+      })
+    )
+    .optional(),
+  cueCard: z.string().optional(),
+  bulletPoints: z.array(z.string()).optional(),
+  prepTimeSeconds: z.number().int().optional(),
+  speakTimeSeconds: z.number().int().optional(),
+  questions: z.array(z.string()).optional(),
+});
+
+export const QuestionGroupConfigSchema = QuestionGroupConfigObjectSchema.default({});
 
 const QuestionItemInputSchema = z.object({
   _id: z.string().optional().nullable(),
@@ -216,6 +216,17 @@ export const BandConversionSchema = z.object({
   readingThresholds: z.array(BandThresholdSchema).max(30).optional(),
 });
 
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
+const optionalMediaIdSchema = z
+  .string()
+  .refine(
+    (value) => value === "" || OBJECT_ID_REGEX.test(value),
+    "ID media không hợp lệ"
+  )
+  .nullable()
+  .optional();
+
 const httpUrlSchema = z
   .string()
   .trim()
@@ -238,7 +249,7 @@ export const CreateExamSchema = z.object({
     scoringMode: z.enum(["band", "raw"]).optional(),
     bandConversion: BandConversionSchema.optional().nullable(),
     disableTextSelection: z.boolean().optional(),
-    listeningAudioMediaId: z.string().nullable().optional(),
+    listeningAudioMediaId: optionalMediaIdSchema,
     isPremium: z.boolean().optional(),
     type: z.enum(["practice", "mock"]).optional(), // backwards compat alias
     curriculum: CurriculumSchema.optional().nullable(),
@@ -262,7 +273,7 @@ export const UpdateExamSchema = z.object({
     scoringMode: z.enum(["band", "raw"]).optional(),
     bandConversion: BandConversionSchema.optional().nullable(),
     disableTextSelection: z.boolean().optional(),
-    listeningAudioMediaId: z.string().nullable().optional(),
+    listeningAudioMediaId: optionalMediaIdSchema,
     isPremium: z.boolean().optional(),
     type: z.enum(["practice", "mock"]).optional(),
     curriculum: CurriculumSchema.optional().nullable(),
@@ -286,7 +297,7 @@ export const UpdateExamMetadataSchema = z.object({
     scoringMode: z.enum(["band", "raw"]).optional(),
     bandConversion: BandConversionSchema.optional().nullable(),
     disableTextSelection: z.boolean().optional(),
-    listeningAudioMediaId: z.string().nullable().optional(),
+    listeningAudioMediaId: optionalMediaIdSchema,
     isPremium: z.boolean().optional(),
     type: z.enum(["practice", "mock"]).optional(),
     curriculum: CurriculumSchema.optional().nullable(),

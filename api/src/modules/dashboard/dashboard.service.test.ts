@@ -1,9 +1,18 @@
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel } from "../exams/exam.model.js";
-import { calculateAverageBand, getTeacherDashboard } from "./dashboard.service.js";
+import {
+  calculateAverageBand,
+  getStudentDashboard,
+  getTeacherDashboard,
+} from "./dashboard.service.js";
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("calculateAverageBand", () => {
   it("returns null for empty array", () => {
@@ -34,28 +43,151 @@ describe("calculateAverageBand", () => {
   });
 });
 
+describe("getStudentDashboard", () => {
+  const studentId = new mongoose.Types.ObjectId().toString();
+  const classId = new mongoose.Types.ObjectId();
+  const teacherId = new mongoose.Types.ObjectId();
+  const exam1Id = new mongoose.Types.ObjectId();
+  const exam2Id = new mongoose.Types.ObjectId();
+  const exam3Id = new mongoose.Types.ObjectId();
+  const assign1Id = new mongoose.Types.ObjectId();
+  const assign2Id = new mongoose.Types.ObjectId();
+  const assign3Id = new mongoose.Types.ObjectId();
+
+  it("computes averageBand via aggregate with ObjectId cast and excludes expired from upcomingAssignments", async () => {
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([{ _id: classId }]),
+    } as never);
+
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(),
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([
+        {
+          _id: assign1Id,
+          examId: { _id: exam1Id, title: "Not Started", durationMinutes: 60 },
+          teacherId: { _id: teacherId, fullName: "T1" },
+          classId: { _id: classId, name: "C1" },
+          deadline: new Date(Date.now() + 86_400_000),
+        },
+        {
+          _id: assign2Id,
+          examId: { _id: exam2Id, title: "In Progress", durationMinutes: 60 },
+          teacherId: { _id: teacherId, fullName: "T1" },
+          classId: { _id: classId, name: "C1" },
+          deadline: new Date(Date.now() + 86_400_000),
+        },
+        {
+          _id: assign3Id,
+          examId: { _id: exam3Id, title: "Past Deadline", durationMinutes: 60 },
+          teacherId: { _id: teacherId, fullName: "T1" },
+          classId: { _id: classId, name: "C1" },
+          deadline: new Date(Date.now() - 86_400_000),
+        },
+      ]),
+    } as never);
+
+    const attemptFindChain = {
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      skip: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([]),
+    };
+    vi.spyOn(AttemptModel, "find").mockImplementation((filter) => {
+      const f = filter as Record<string, unknown>;
+      if ("$or" in f) {
+        return {
+          select: vi.fn().mockReturnValue({
+            lean: vi.fn().mockResolvedValue([
+              {
+                _id: new mongoose.Types.ObjectId(),
+                assignmentId: assign2Id,
+                examId: exam2Id,
+                status: "in_progress",
+                updatedAt: new Date(),
+              },
+            ]),
+          }),
+        } as never;
+      }
+      return attemptFindChain as never;
+    });
+
+    vi.spyOn(AttemptModel, "countDocuments")
+      .mockResolvedValueOnce(1 as never) // inProgressCount
+      .mockResolvedValueOnce(2 as never) // submittedCount
+      .mockResolvedValueOnce(0 as never); // getMyAttempts total
+
+    let capturedAggPipeline: Array<Record<string, unknown>> = [];
+    vi.spyOn(AttemptModel, "aggregate").mockImplementationOnce((pipeline) => {
+      capturedAggPipeline = pipeline as unknown as Array<Record<string, unknown>>;
+      return Promise.resolve([{ _id: null, averageBand: 6.833333 }]) as never;
+    });
+
+    const result = await getStudentDashboard(studentId);
+
+    expect(result.averageBand).toBe(6.8);
+    expect(result.assignedCount).toBe(1);
+    expect(result.inProgressCount).toBe(1);
+    expect(result.submittedCount).toBe(2);
+    expect(result.upcomingAssignments.map((a) => a.id)).toEqual([
+      assign1Id.toString(),
+      assign2Id.toString(),
+    ]);
+
+    const matchStage = capturedAggPipeline[0].$match as Record<string, unknown>;
+    expect(matchStage.studentId).toBeInstanceOf(mongoose.Types.ObjectId);
+    expect((matchStage.studentId as mongoose.Types.ObjectId).toString()).toBe(studentId);
+  });
+});
+
 describe("getTeacherDashboard", () => {
   const teacherId = new mongoose.Types.ObjectId().toString();
   const studentId = new mongoose.Types.ObjectId();
   const attemptId = new mongoose.Types.ObjectId();
   const examId = new mongoose.Types.ObjectId();
+  const assignmentId = new mongoose.Types.ObjectId();
 
-  it("filters in the database and never loads answers or resultDetails", async () => {
-    const classSpy = vi.spyOn(ClassModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue([
-        { _id: new mongoose.Types.ObjectId(), students: [studentId] },
-      ]),
+  it("uses getTeacherAttemptScope ($and/$or), bounded pending writing limit, and aggregate averageScore", async () => {
+    const classSpy = vi.spyOn(ClassModel, "find").mockImplementation(() => {
+      const chain = {
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue([
+            { _id: new mongoose.Types.ObjectId(), students: [studentId] },
+          ]),
+        }),
+      };
+      return chain as never;
+    });
+
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([{ _id: assignmentId }]),
+      }),
     } as never);
 
-    // getPendingWritingSubmissions: no writing exams → pending count 0.
-    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
-    } as never);
+    vi.spyOn(ExamModel, "find").mockImplementation((filter) => {
+      const f = filter as Record<string, unknown>;
+      if ("createdBy" in f) {
+        return {
+          select: vi.fn().mockReturnValue({
+            lean: vi.fn().mockResolvedValue([{ _id: examId }]),
+          }),
+        } as never;
+      }
+      // getPendingWritingSubmissions: no writing exams -> pending count 0
+      return {
+        select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
+      } as never;
+    });
 
-    const scoredChain = {
-      select: vi.fn(() => scoredChain),
-      lean: vi.fn().mockResolvedValue([{ scores: { overallBand: 7 } }]),
-    };
+    let capturedAvgPipeline: Array<Record<string, unknown>> = [];
+    vi.spyOn(AttemptModel, "aggregate").mockImplementationOnce((pipeline) => {
+      capturedAvgPipeline = pipeline as unknown as Array<Record<string, unknown>>;
+      return Promise.resolve([{ _id: null, averageBand: 7.0 }]) as never;
+    });
+
     const recentChain = {
       select: vi.fn(() => recentChain),
       populate: vi.fn(() => recentChain),
@@ -74,12 +206,10 @@ describe("getTeacherDashboard", () => {
     };
 
     const recentFilter: Record<string, unknown>[] = [];
-    vi.spyOn(AttemptModel, "find")
-      .mockReturnValueOnce(scoredChain as never)
-      .mockImplementationOnce((filter) => {
-        recentFilter.push(filter as Record<string, unknown>);
-        return recentChain as never;
-      });
+    vi.spyOn(AttemptModel, "find").mockImplementationOnce((filter) => {
+      recentFilter.push(filter as Record<string, unknown>);
+      return recentChain as never;
+    });
 
     const result = await getTeacherDashboard(teacherId, "teacher");
 
@@ -95,10 +225,96 @@ describe("getTeacherDashboard", () => {
       overallBand: 7,
     });
 
-    expect(recentFilter[0].studentId).toEqual({ $in: [studentId] });
     expect(recentFilter[0].status).toEqual({ $in: ["submitted", "expired"] });
+    expect(recentFilter[0].$or).toEqual([
+      { studentId: { $in: [studentId] } },
+      { assignmentId: { $in: [assignmentId] } },
+      { examId: { $in: [examId] } },
+    ]);
+
+    const avgMatch = (capturedAvgPipeline[0].$match as { $and: Array<Record<string, unknown>> })
+      .$and;
+    expect(avgMatch).toEqual([
+      { status: { $in: ["submitted", "expired"] } },
+      { "scores.overallBand": { $ne: null } },
+      { $or: [{ examKind: "mock" }, { examKind: { $exists: false } }] },
+      {
+        $or: [
+          { studentId: { $in: [studentId] } },
+          { assignmentId: { $in: [assignmentId] } },
+          { examId: { $in: [examId] } },
+        ],
+      },
+    ]);
+
     expect(recentChain.select).toHaveBeenCalledWith(
       "_id studentId examId submittedAt scores suspicious examKind scoringMode skills totalPoints correctCount questionCount"
+    );
+  });
+
+  it("short-circuits when teacher has empty scope and passes page:1, limit:5 to pending writing", async () => {
+    vi.spyOn(ClassModel, "find").mockImplementation(() => ({
+      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
+    }) as never);
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockImplementation(() => ({
+      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
+    }) as never);
+
+    const aggSpy = vi.spyOn(AttemptModel, "aggregate");
+    const findSpy = vi.spyOn(AttemptModel, "find");
+
+    const result = await getTeacherDashboard(teacherId, "teacher");
+
+    expect(result).toEqual({
+      totalClasses: 0,
+      totalStudents: 0,
+      pendingGradingCount: 0,
+      averageScore: null,
+      recentSubmissions: [],
+    });
+    expect(aggSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it("passes page:1 and limit:5 into getPendingWritingSubmissions aggregate", async () => {
+    const writingExamId = new mongoose.Types.ObjectId();
+    vi.spyOn(ClassModel, "find").mockImplementation(() => ({
+      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
+    }) as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([{ _id: writingExamId, createdBy: teacherId }]) }),
+    } as never);
+
+    const pipelines: Array<Array<Record<string, unknown>>> = [];
+    vi.spyOn(AttemptModel, "aggregate").mockImplementation((pipeline) => {
+      const p = pipeline as unknown as Array<Record<string, unknown>>;
+      pipelines.push(p);
+      if (p.some((stage) => "$facet" in stage)) {
+        return Promise.resolve([{ metadata: [{ totalPending: 12 }], items: [] }]) as never;
+      }
+      return Promise.resolve([{ _id: null, averageBand: 6.5 }]) as never;
+    });
+
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(),
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([]),
+    } as never);
+
+    const result = await getTeacherDashboard(teacherId, "admin");
+
+    expect(result.pendingGradingCount).toBe(12);
+    const pendingFacet = pipelines.find((p) => p.some((s) => "$facet" in s))!;
+    const facetStage = pendingFacet.find((s) => "$facet" in s)!.$facet as {
+      items: Array<Record<string, unknown>>;
+    };
+    expect(facetStage.items).toEqual(
+      expect.arrayContaining([{ $skip: 0 }, { $limit: 5 }])
     );
   });
 });

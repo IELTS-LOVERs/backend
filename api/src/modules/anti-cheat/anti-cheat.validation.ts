@@ -14,10 +14,16 @@ export const EXAM_EVENT_TYPES = [
 
 export const LogExamEventSchema = z.object({
   body: z.object({
-    attemptId: z.string().min(1, "Thiếu ID bài làm"),
+    attemptId: z.string().regex(/^[0-9a-fA-F]{24}$/, "ID bài làm không hợp lệ"),
     type: z.enum(EXAM_EVENT_TYPES),
     timestamp: z.iso.datetime().optional(),
-    metadata: z.record(z.string(), z.any()).optional(),
+    metadata: z
+      .record(z.string().max(64), z.unknown())
+      .refine(
+        (m) => Object.keys(m).length <= 20 && JSON.stringify(m).length <= 4096,
+        "Metadata vượt quá giới hạn cho phép"
+      )
+      .optional(),
   }),
 });
 

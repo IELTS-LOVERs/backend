@@ -1,6 +1,8 @@
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
-import { ForbiddenError } from "../../common/errors/AppError.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { BadRequestError, ForbiddenError } from "../../common/errors/AppError.js";
+import { clearPresignCache, minioPresignClient } from "../../config/minio.js";
+import { env } from "../../config/env.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
@@ -8,11 +10,17 @@ import { CollectionModel } from "../collections/collection.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import {
   exportWeeklyReportCsv,
+  getClassWeeklyReport,
   getMondayKey,
   getPracticeCatalog,
   getPracticeHeatmap,
   toVnDateKey,
 } from "./practice.service.js";
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  clearPresignCache();
+});
 
 describe("Vietnam Timezone and Date Helpers", () => {
   it("converts 2026-10-22T17:30:00Z to 2026-10-23 in Vietnam timezone (UTC+7)", () => {
@@ -208,6 +216,103 @@ describe("Practice Catalog", () => {
     expect(result.items[0].progress.rawScore).toBe(0);
     expect(result.items[0].progress.percentage).toBe(0);
   });
+
+  it("treats expired attempts as completed, clamps legacy writing totalPoints to 0, presigns private banners, and supports bounded pagination", async () => {
+    const readingExamId = new mongoose.Types.ObjectId();
+    const writingExamId = new mongoose.Types.ObjectId();
+
+    const skipMock = vi.fn().mockReturnThis();
+    const limitMock = vi.fn().mockReturnThis();
+    const leanMock = vi.fn().mockResolvedValue([
+      {
+        _id: readingExamId,
+        title: "Reading Timed Out",
+        bannerUrl: `${env.PUBLIC_MEDIA_URL}/uploads/banner-1.jpg`,
+        durationMinutes: 20,
+        kind: "practice",
+        sections: [
+          {
+            skill: "reading",
+            part: 1,
+            title: "P1",
+            questionGroups: [{ questions: [{ points: 1 }, { points: 1 }] }],
+          },
+        ],
+      },
+      {
+        _id: writingExamId,
+        title: "Writing Legacy Points",
+        bannerUrl: "https://images.unsplash.com/photo-12345",
+        durationMinutes: 40,
+        kind: "practice",
+        sections: [
+          {
+            skill: "writing",
+            part: 2,
+            title: "Task 2",
+            questionGroups: [{ groupType: "writing_task_2", questions: [{ points: 1 }] }],
+          },
+        ],
+      },
+    ]);
+
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnValue({
+        skip: skipMock,
+        limit: limitMock,
+        lean: leanMock,
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "countDocuments").mockResolvedValueOnce(12 as never);
+
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([
+          {
+            _id: new mongoose.Types.ObjectId(),
+            examId: readingExamId,
+            status: "expired",
+            submittedAt: new Date("2026-10-20T10:00:00Z"),
+            scores: { readingRaw: 2 },
+            totalPoints: 2,
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            examId: writingExamId,
+            status: "expired",
+            submittedAt: new Date("2026-10-20T11:00:00Z"),
+            scores: {},
+            totalPoints: 1, // legacy pre-M1-BE-2 bug
+          },
+        ]),
+      }),
+    } as never);
+
+    vi.spyOn(minioPresignClient, "presignedGetObject").mockResolvedValueOnce(
+      "https://signed.example.com/uploads/banner-1.jpg?X-Amz-Signature=abc"
+    );
+
+    const result = await getPracticeCatalog(studentId, { page: 2, limit: 5 });
+
+    expect(skipMock).toHaveBeenCalledWith(5);
+    expect(limitMock).toHaveBeenCalledWith(5);
+    expect(result.pagination).toEqual({
+      total: 12,
+      page: 2,
+      limit: 5,
+      totalPages: 3,
+    });
+    expect(result.items[0].progress.status).toBe("completed");
+    expect(result.items[0].progress.percentage).toBe(100);
+    if (env.MINIO_BUCKET_POLICY === "private") {
+      expect(result.items[0].bannerUrl).toContain("X-Amz-Signature=abc");
+    }
+    expect(result.items[1].bannerUrl).toBe("https://images.unsplash.com/photo-12345");
+    expect(result.items[1].progress.status).toBe("completed");
+    expect(result.items[1].progress.totalPoints).toBe(0);
+    expect(result.items[1].progress.percentage).toBe(0);
+  });
 });
 
 describe("Practice Heatmap", () => {
@@ -351,6 +456,55 @@ describe("Practice Heatmap", () => {
     // The heatmap status stays keyed on listening/reading.
     expect(result.days[0].status).toBe("reading_only");
   });
+
+  it("includes expired attempts and counts writing-only days in current and longest streaks", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-10-22T08:00:00Z")); // 2026-10-22 VN
+
+      vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+        select: vi.fn().mockReturnValue({
+          populate: vi.fn().mockReturnValue({
+            lean: vi.fn().mockResolvedValue([
+              {
+                examKind: "practice",
+                skills: ["writing"],
+                status: "expired",
+                submittedAt: new Date("2026-10-20T03:00:00Z"),
+              },
+              {
+                examKind: "practice",
+                skills: ["writing"],
+                status: "submitted",
+                submittedAt: new Date("2026-10-21T03:00:00Z"),
+              },
+              {
+                examKind: "practice",
+                skills: ["reading"],
+                status: "expired",
+                submittedAt: new Date("2026-10-22T03:00:00Z"),
+              },
+            ]),
+          }),
+        }),
+      } as never);
+
+      const result = await getPracticeHeatmap(
+        { id: studentId, role: "student" },
+        { from: "2026-10-20", to: "2026-10-22" }
+      );
+
+      expect(result.days[0].status).toBe("none");
+      expect(result.days[0].writing).toBe(1);
+      expect(result.days[1].status).toBe("none");
+      expect(result.days[1].writing).toBe(1);
+      expect(result.days[2].status).toBe("reading_only");
+      expect(result.streak.current).toBe(3);
+      expect(result.streak.longest).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Weekly Report & CSV", () => {
@@ -394,5 +548,115 @@ describe("Weekly Report & CSV", () => {
     expect(csv).toContain("67%");
     expect(csv).toContain("85%");
     expect(csv).toContain("6.5");
+  });
+
+  it("includes expired attempts in completion/cells and excludes writing-only attempts from practiceAccuracy", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const classId = new mongoose.Types.ObjectId();
+    const s1 = new mongoose.Types.ObjectId();
+    const s2 = new mongoose.Types.ObjectId();
+    const assignId = new mongoose.Types.ObjectId();
+
+    await expect(
+      getClassWeeklyReport({ id: teacherId.toString(), role: "teacher" }, "bad-id")
+    ).rejects.toThrow(BadRequestError);
+
+    vi.spyOn(ClassModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue({
+            _id: classId,
+            name: "Class W",
+            code: "CW",
+            teacherId,
+            students: [
+              { _id: s1, fullName: "Writing Only", email: "w@test.com" },
+              { _id: s2, fullName: "Mixed Student", email: "m@test.com" },
+            ],
+          }),
+        }),
+      }),
+    } as never);
+
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([
+          {
+            _id: assignId,
+            classId,
+            deadline: new Date("2026-10-21T10:00:00Z"),
+          },
+        ]),
+      }),
+    } as never);
+
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue([
+            // s1: expired assignment + writing-only practice
+            {
+              _id: new mongoose.Types.ObjectId(),
+              studentId: s1,
+              status: "expired",
+              assignmentId: assignId,
+              submittedAt: new Date("2026-10-20T03:00:00Z"),
+              examKind: "mock",
+              scores: { overallBand: 6.5 },
+            },
+            {
+              _id: new mongoose.Types.ObjectId(),
+              studentId: s1,
+              status: "expired",
+              submittedAt: new Date("2026-10-20T05:00:00Z"),
+              examKind: "practice",
+              skills: ["writing"],
+              scores: {},
+              totalPoints: 1, // legacy writing point must not produce 0%
+            },
+            // s2: Reading 10/10 + Writing-only practice -> practiceAccuracy must be 100%, not 50%
+            {
+              _id: new mongoose.Types.ObjectId(),
+              studentId: s2,
+              status: "expired",
+              submittedAt: new Date("2026-10-21T05:00:00Z"),
+              examKind: "practice",
+              skills: ["reading"],
+              scores: { readingRaw: 10 },
+              totalPoints: 10,
+            },
+            {
+              _id: new mongoose.Types.ObjectId(),
+              studentId: s2,
+              status: "submitted",
+              submittedAt: new Date("2026-10-21T06:00:00Z"),
+              examKind: "practice",
+              skills: ["writing"],
+              scores: {},
+              totalPoints: 0,
+            },
+          ]),
+        }),
+      }),
+    } as never);
+
+    const report = await getClassWeeklyReport(
+      { id: teacherId.toString(), role: "teacher" },
+      classId.toString(),
+      "2026-10-19"
+    );
+
+    expect(report.students[0].assignmentsCompleted).toBe(1);
+    expect(report.students[0].practiceAttempts).toBe(1);
+    expect(report.students[0].practiceAccuracy).toBeNull();
+    expect(report.students[0].mockAverageBand).toBe(6.5);
+
+    expect(report.students[1].practiceAttempts).toBe(2);
+    expect(report.students[1].practiceAccuracy).toBe(100);
+
+    const csv = exportWeeklyReportCsv(report);
+    expect(csv).toContain("W1");
+    expect(csv).toContain("—");
+    expect(csv).toContain("100%");
   });
 });

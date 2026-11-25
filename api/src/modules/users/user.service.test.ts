@@ -6,6 +6,7 @@ import {
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
+import { AssignmentModel } from "../assignments/assignment.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { StudentWarningModel } from "../warnings/warning.model.js";
@@ -15,9 +16,12 @@ import {
   acknowledgeWarning,
   approveUser,
   createUser,
+  deleteStudentWarning,
   deleteUser,
+  getProfile,
   issueStudentWarning,
   listRegisteredStudents,
+  listStudentWarnings,
   listUsers,
   rejectUser,
   revokeSessions,
@@ -81,14 +85,38 @@ describe("toSafeUser", () => {
   });
 });
 
-describe("updateProfile", () => {
+describe("getProfile & updateProfile (BE-MED-09)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("updates user fields and excludes passwordHash in returned document", async () => {
+  it("excludes passwordHash, refreshSessions and activeSessionId in getProfile", async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const selectMock = vi.fn().mockResolvedValue({
+      _id: userId,
+      email: "s@example.com",
+      fullName: "Student",
+    });
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: selectMock,
+    } as never);
+
+    await getProfile(userId.toString());
+    expect(selectMock).toHaveBeenCalledWith(
+      "-passwordHash -refreshSessions -activeSessionId"
+    );
+  });
+
+  it("updates user fields and excludes sensitive session fields in returned document", async () => {
     const userId = new mongoose.Types.ObjectId();
     const avatarId = new mongoose.Types.ObjectId();
+    const selectMock = vi.fn().mockResolvedValue({
+      _id: userId,
+      fullName: "New Name",
+      phone: "0987654321",
+      targetBand: 7.5,
+      avatarMediaId: avatarId,
+    });
     const mockUser = {
       _id: userId,
       fullName: "Old Name",
@@ -96,13 +124,7 @@ describe("updateProfile", () => {
       targetBand: 6.0,
       avatarMediaId: undefined as mongoose.Types.ObjectId | undefined,
       save: vi.fn(),
-      select: vi.fn().mockResolvedValue({
-        _id: userId,
-        fullName: "New Name",
-        phone: "0987654321",
-        targetBand: 7.5,
-        avatarMediaId: avatarId,
-      }),
+      select: selectMock,
     };
 
     vi.spyOn(UserModel, "findById").mockReturnValue(mockUser as never);
@@ -127,6 +149,9 @@ describe("updateProfile", () => {
     expect(mockUser.targetBand).toBe(7.5);
     expect(mockUser.avatarMediaId?.toString()).toBe(avatarId.toString());
     expect(mockUser.save).toHaveBeenCalled();
+    expect(selectMock).toHaveBeenCalledWith(
+      "-passwordHash -refreshSessions -activeSessionId"
+    );
     expect(result.fullName).toBe("New Name");
     expect((result as unknown as Record<string, unknown>).passwordHash).toBeUndefined();
   });
@@ -175,7 +200,11 @@ describe("updateProfile", () => {
 });
 
 describe("admin user management", () => {
-  it("filters users by role, status and search term", async () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("filters users by role, status and search term and returns global summary", async () => {
     let capturedQuery: Record<string, unknown> | undefined;
     const mockFind = {
       select: vi.fn().mockReturnThis(),
@@ -188,6 +217,13 @@ describe("admin user management", () => {
       return mockFind as never;
     });
     vi.spyOn(UserModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    vi.spyOn(UserModel, "aggregate").mockResolvedValueOnce([
+      { _id: { role: "student", status: "pending" }, count: 3 },
+      { _id: { role: "student", status: "active" }, count: 10 },
+      { _id: { role: "teacher", status: "active" }, count: 2 },
+      { _id: { role: "student", status: "suspended" }, count: 1 },
+      { _id: { role: "admin", status: "active" }, count: 1 },
+    ] as never);
 
     const result = await listUsers({
       role: "teacher",
@@ -200,8 +236,16 @@ describe("admin user management", () => {
     expect(capturedQuery?.role).toBe("teacher");
     expect(capturedQuery?.status).toBe("active");
     expect(capturedQuery?.$or).toBeDefined();
+    expect(mockFind.select).toHaveBeenCalledWith(
+      "-passwordHash -refreshSessions -activeSessionId"
+    );
     expect(result.users).toHaveLength(1);
     expect(result.totalPages).toBe(1);
+    expect(result.summary).toEqual({
+      total: 17,
+      byRole: { student: 14, teacher: 2, admin: 1 },
+      byStatus: { pending: 3, active: 13, inactive: 0, suspended: 1, rejected: 0 },
+    });
   });
 
   it("escapes regex metacharacters in the search term (FIX-21)", async () => {
@@ -217,6 +261,7 @@ describe("admin user management", () => {
       return mockFind as never;
     });
     vi.spyOn(UserModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(UserModel, "aggregate").mockResolvedValueOnce([] as never);
 
     await expect(listUsers({ search: "[", page: 1, limit: 20 })).resolves.toBeDefined();
 
@@ -234,6 +279,7 @@ describe("admin user management", () => {
     };
     vi.spyOn(UserModel, "find").mockImplementationOnce(() => mockFind as never);
     vi.spyOn(UserModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(UserModel, "aggregate").mockResolvedValueOnce([] as never);
 
     await expect(
       listUsers({ search: "(a+)+$", page: 1, limit: 20 })
@@ -377,6 +423,9 @@ describe("listRegisteredStudents", () => {
     });
 
     expect(capturedQuery?.role).toBe("student");
+    expect(userFind.select).toHaveBeenCalledWith(
+      "-passwordHash -refreshSessions -activeSessionId"
+    );
     expect(result.students).toHaveLength(2);
     expect(result.students[0].classes).toEqual([
       { id: classId.toString(), name: "IELTS 6.5", code: "ABC123" },
@@ -384,6 +433,63 @@ describe("listRegisteredStudents", () => {
     expect(result.students[0].warningCount).toBe(2);
     expect(result.students[1].classes).toEqual([]);
     expect(result.students[1].warningCount).toBe(0);
+  });
+
+  it("scopes students and classes to teacher ownership when actor is teacher (BE-CRIT-04)", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const myClassId = new mongoose.Types.ObjectId();
+    const myStudentId = new mongoose.Types.ObjectId();
+    const foreignStudentId = new mongoose.Types.ObjectId();
+    let capturedQuery: Record<string, unknown> | undefined;
+    let capturedClassFilter: Record<string, unknown> | undefined;
+
+    vi.spyOn(ClassModel, "find")
+      .mockReturnValueOnce({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue([
+            { _id: myClassId, code: "MINE1", students: [myStudentId] },
+          ]),
+        }),
+      } as never)
+      .mockImplementationOnce((filter) => {
+        capturedClassFilter = filter as Record<string, unknown>;
+        return {
+          select: vi.fn().mockReturnValue({
+            sort: vi.fn().mockResolvedValue([
+              { _id: myClassId, name: "My Class", code: "MINE1", students: [myStudentId] },
+            ]),
+          }),
+        } as never;
+      });
+    vi.spyOn(AssignmentModel, "distinct")
+      .mockResolvedValueOnce([] as never)
+      .mockResolvedValueOnce([foreignStudentId] as never);
+    vi.spyOn(ClassModel, "distinct")
+      .mockResolvedValueOnce([myStudentId, foreignStudentId] as never)
+      .mockResolvedValueOnce(["FOREIGN1"] as never);
+
+    vi.spyOn(UserModel, "find").mockImplementationOnce((query) => {
+      capturedQuery = query as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue([
+          { _id: myStudentId, email: "mine@example.com", fullName: "Mine", role: "student" },
+        ]),
+      } as never;
+    });
+    vi.spyOn(UserModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    vi.spyOn(StudentWarningModel, "aggregate").mockResolvedValueOnce([] as never);
+
+    const res = await listRegisteredStudents(
+      { page: 1, limit: 20, unassigned: false },
+      { id: teacherId.toString(), role: "teacher" }
+    );
+
+    expect(res.students).toHaveLength(1);
+    expect(JSON.stringify(capturedQuery?.$and)).toContain("FOREIGN1");
+    expect(String(capturedClassFilter?.teacherId)).toBe(teacherId.toString());
   });
 
   it("filters out enrolled students when unassigned is true", async () => {
@@ -431,12 +537,12 @@ describe("listRegisteredStudents", () => {
   });
 });
 
-describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
+describe("user lifecycle, tier, deletion, warnings & IDOR (BE-CRIT-04)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("approves a pending student, auto-enrolls pendingClassCode, and clears rejectedReason", async () => {
+  it("approves a pending student, auto-enrolls pendingClassCode owned by teacher, and clears rejectedReason", async () => {
     const teacherId = new mongoose.Types.ObjectId();
     const studentId = new mongoose.Types.ObjectId();
     const classId = new mongoose.Types.ObjectId();
@@ -450,7 +556,12 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
       save: vi.fn().mockResolvedValue(undefined),
     };
     vi.spyOn(UserModel, "findById").mockResolvedValueOnce(doc as never);
-    vi.spyOn(ClassModel, "findOne").mockResolvedValueOnce({ _id: classId } as never);
+    vi.spyOn(ClassModel, "findOne").mockResolvedValueOnce({
+      _id: classId,
+      teacherId,
+    } as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValue(null);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValue(null);
     const updateClassSpy = vi
       .spyOn(ClassModel, "updateOne")
       .mockResolvedValueOnce({ modifiedCount: 1 } as never);
@@ -471,7 +582,32 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
     );
   });
 
-  it("forbids teacher from approving/managing another teacher and rejects pending users cleanly", async () => {
+  it("forbids teacher from approving a student whose pendingClassCode belongs to another teacher", async () => {
+    const teacherA = new mongoose.Types.ObjectId();
+    const teacherB = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce({
+      _id: studentId,
+      role: "student",
+      status: "pending",
+      pendingClassCode: "OTHER1",
+    } as never);
+    vi.spyOn(ClassModel, "findOne").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+      teacherId: teacherB,
+    } as never);
+
+    await expect(
+      approveUser(
+        studentId.toString(),
+        { accountTier: "free" },
+        { id: teacherA.toString(), role: "teacher" }
+      )
+    ).rejects.toThrow(ForbiddenError);
+  });
+
+  it("forbids teacher from approving/managing another teacher and rejects pending unassigned student cleanly", async () => {
     const teacherActor = { id: new mongoose.Types.ObjectId().toString(), role: "teacher" };
     const otherTeacherId = new mongoose.Types.ObjectId();
     vi.spyOn(UserModel, "findById").mockResolvedValueOnce({
@@ -494,6 +630,8 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
       save: vi.fn().mockResolvedValue(undefined),
     };
     vi.spyOn(UserModel, "findById").mockResolvedValueOnce(studentDoc as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValue(null);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValue(null);
 
     await rejectUser(studentDoc._id.toString(), "Sai lớp", teacherActor);
     expect(studentDoc.status).toBe("rejected");
@@ -501,7 +639,7 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
     expect(studentDoc.refreshSessions).toEqual([]);
   });
 
-  it("updates student tier and blocks non-student tier updates by teacher", async () => {
+  it("updates student tier when teacher owns class and forbids cross-teacher tier/status updates", async () => {
     const teacherActor = { id: new mongoose.Types.ObjectId().toString(), role: "teacher" };
     const studentId = new mongoose.Types.ObjectId();
     const studentDoc = {
@@ -511,12 +649,22 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
       save: vi.fn().mockResolvedValue(undefined),
     };
     vi.spyOn(UserModel, "findById").mockResolvedValueOnce(studentDoc as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() });
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null);
 
     await updateUserTier(studentId.toString(), "premium", teacherActor);
     expect(studentDoc.accountTier).toBe("premium");
+
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce(studentDoc as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null);
+
+    await expect(
+      updateUserStatus(studentId.toString(), "suspended", teacherActor)
+    ).rejects.toThrow(ForbiddenError);
   });
 
-  it("deletes student safely, cleaning class refs and warnings, and blocks self/admin deletion", async () => {
+  it("deletes student safely, cleaning class refs and warnings, and blocks self/admin/shared-class deletion", async () => {
     const adminId = new mongoose.Types.ObjectId();
     const studentId = new mongoose.Types.ObjectId();
     const adminActor = { id: adminId.toString(), role: "admin" };
@@ -535,6 +683,31 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
     await expect(deleteUser(anotherAdminId.toString(), adminActor)).rejects.toThrow(
       ForbiddenError
     );
+
+    // Teacher cannot delete student who is also enrolled in another teacher's class
+    const teacherActor = { id: new mongoose.Types.ObjectId().toString(), role: "teacher" };
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce({
+      _id: studentId,
+      role: "student",
+    } as never);
+    vi.spyOn(ClassModel, "exists")
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }) // in teacher's class
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }); // also in other teacher's class
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValue(null);
+    await expect(deleteUser(studentId.toString(), teacherActor)).rejects.toThrow(ForbiddenError);
+
+    // Teacher cannot delete student who has a direct assignment from another teacher
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce({
+      _id: studentId,
+      role: "student",
+    } as never);
+    vi.spyOn(ClassModel, "exists")
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }) // in teacher's class
+      .mockResolvedValueOnce(null); // not in other teacher's class
+    vi.spyOn(AssignmentModel, "exists")
+      .mockResolvedValueOnce(null) // canStaffViewStudent
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }); // foreign direct assignment
+    await expect(deleteUser(studentId.toString(), teacherActor)).rejects.toThrow(ForbiddenError);
 
     vi.spyOn(UserModel, "findById").mockResolvedValueOnce({
       _id: studentId,
@@ -558,8 +731,9 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
     expect(userDelSpy).toHaveBeenCalledWith(studentId);
   });
 
-  it("issues and acknowledges student warnings", async () => {
+  it("issues, lists, deletes and acknowledges student warnings with ownership checks", async () => {
     const teacherId = new mongoose.Types.ObjectId();
+    const otherTeacherId = new mongoose.Types.ObjectId();
     const studentId = new mongoose.Types.ObjectId();
     const warningId = new mongoose.Types.ObjectId();
 
@@ -567,6 +741,9 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
       _id: studentId,
       role: "student",
     } as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() });
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null);
+
     const createdDoc = {
       _id: warningId,
       studentId,
@@ -592,6 +769,42 @@ describe("user lifecycle, tier, deletion and warnings (Item 6)", () => {
 
     expect(issued.reason).toBe("Không làm bài tập về nhà");
     expect(issued.issuedByName).toBe("Cô Lan");
+
+    // Cross-teacher cannot issue warning
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce({
+      _id: studentId,
+      role: "student",
+    } as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null);
+    await expect(
+      issueStudentWarning(
+        studentId.toString(),
+        { reason: "Spam" },
+        { id: otherTeacherId.toString(), role: "teacher" }
+      )
+    ).rejects.toThrow(ForbiddenError);
+
+    // Cross-teacher cannot list warnings
+    vi.spyOn(UserModel, "exists").mockResolvedValueOnce({ _id: studentId });
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null);
+    await expect(
+      listStudentWarnings(studentId.toString(), {
+        id: otherTeacherId.toString(),
+        role: "teacher",
+      })
+    ).rejects.toThrow(ForbiddenError);
+
+    // Deleting warning validates warning.studentId === studentId
+    const otherStudentId = new mongoose.Types.ObjectId();
+    vi.spyOn(StudentWarningModel, "findById").mockResolvedValueOnce(createdDoc as never);
+    await expect(
+      deleteStudentWarning(otherStudentId.toString(), warningId.toString(), {
+        id: teacherId.toString(),
+        role: "teacher",
+      })
+    ).rejects.toThrow(NotFoundError);
 
     const ackDoc = {
       ...createdDoc,

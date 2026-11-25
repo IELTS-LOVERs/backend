@@ -3,6 +3,7 @@ import {
   CreateExamSchema,
   ListExamsSchema,
   QuestionGroupConfigSchema,
+  UpdateExamMetadataSchema,
   UpdateExamSchema,
 } from "./exam.validation.js";
 
@@ -155,6 +156,68 @@ describe("UpdateExamSchema", () => {
     });
 
     expect(result.success).toBe(false);
+  });
+
+  it("validates listeningAudioMediaId as 24-hex ObjectId while allowing null or empty string", () => {
+    const id = "66e8641c262f3b9200000004";
+    expect(
+      UpdateExamSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: "66e8641c262f3b9200000099" },
+      }).success
+    ).toBe(true);
+    expect(
+      UpdateExamSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: null },
+      }).success
+    ).toBe(true);
+    expect(
+      UpdateExamSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: "" },
+      }).success
+    ).toBe(true);
+    expect(
+      UpdateExamSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: "not-an-id" },
+      }).success
+    ).toBe(false);
+  });
+});
+
+describe("UpdateExamMetadataSchema", () => {
+  const id = "66e8641c262f3b9200000004";
+
+  it("accepts valid 24-hex listeningAudioMediaId, null, and empty string", () => {
+    expect(
+      UpdateExamMetadataSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: "66e8641c262f3b9200000099" },
+      }).success
+    ).toBe(true);
+    expect(
+      UpdateExamMetadataSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: null },
+      }).success
+    ).toBe(true);
+    expect(
+      UpdateExamMetadataSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: "" },
+      }).success
+    ).toBe(true);
+  });
+
+  it("rejects non-ObjectId listeningAudioMediaId such as 'not-an-id' (T1-1F)", () => {
+    expect(
+      UpdateExamMetadataSchema.safeParse({
+        params: { id },
+        body: { listeningAudioMediaId: "not-an-id" },
+      }).success
+    ).toBe(false);
   });
 });
 

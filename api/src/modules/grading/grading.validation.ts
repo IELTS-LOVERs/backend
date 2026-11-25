@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
 const TaskGradeSchema = z.object({
   score: z
     .number()
@@ -14,7 +16,7 @@ const TaskGradeSchema = z.object({
 export const GradeWritingSchema = z.object({
   body: z
     .object({
-      attemptId: z.string().min(1, "Thiếu ID bài làm"),
+      attemptId: z.string().regex(OBJECT_ID_REGEX, "ID bài làm không hợp lệ"),
       task1: TaskGradeSchema.optional(),
       task2: TaskGradeSchema.optional(),
       generalFeedback: z.string().optional(),

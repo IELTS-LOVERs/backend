@@ -2,7 +2,6 @@ import { BadRequestError } from "../../common/errors/AppError.js";
 import { logger } from "../../common/utils/logger.js";
 import { shouldEnforceWordLimit } from "../attempts/attempt.service.js";
 import { normalizeExamSectionNumbering } from "./exam-numbering.js";
-import { sectionUsesGroups } from "./exam.mapper.js";
 import type { IExam } from "./exam.model.js";
 
 /** Count total questions across all sections. */
@@ -72,36 +71,41 @@ export function validateExamReadyForPublish(exam: IExam): void {
   }
 
   for (const section of exam.sections) {
-    if (sectionUsesGroups(section)) {
-      for (const group of section.questionGroups) {
-        if (group.questions.length === 0) {
-          throw new BadRequestError(
-            "EXAM_GROUP_EMPTY",
-            `Nhóm câu hỏi trong phần ${section.title || section.part} không được để trống.`
-          );
-        }
-        if (section.skill !== "writing") {
-          for (const q of group.questions) {
-            if (!q.acceptedAnswers || q.acceptedAnswers.length === 0) {
-              throw new BadRequestError(
-                "EXAM_QUESTION_MISSING_ANSWER",
-                `Câu hỏi số ${q.questionNumber} chưa có đáp án đúng.`
-              );
-            }
+    if (!Array.isArray(section.questionGroups) || section.questionGroups.length === 0) {
+      throw new BadRequestError(
+        "EXAM_SECTION_EMPTY",
+        `Phần ${section.title || section.part} chưa có nhóm câu hỏi nào.`
+      );
+    }
+
+    for (const group of section.questionGroups) {
+      if (group.questions.length === 0) {
+        throw new BadRequestError(
+          "EXAM_GROUP_EMPTY",
+          `Nhóm câu hỏi trong phần ${section.title || section.part} không được để trống.`
+        );
+      }
+      if (section.skill !== "writing") {
+        for (const q of group.questions) {
+          if (!q.acceptedAnswers || q.acceptedAnswers.length === 0) {
+            throw new BadRequestError(
+              "EXAM_QUESTION_MISSING_ANSWER",
+              `Câu hỏi số ${q.questionNumber} chưa có đáp án đúng.`
+            );
           }
         }
+      }
 
-        const configuredMaxWords = (group.config as { maxWords?: unknown } | undefined)?.maxWords;
-        if (
-          typeof configuredMaxWords === "number" &&
-          !shouldEnforceWordLimit(group.groupType)
-        ) {
-          logger.warn("exam.publish_word_limit_ignored", {
-            examId: exam._id.toString(),
-            groupType: group.groupType,
-            maxWords: configuredMaxWords,
-          });
-        }
+      const configuredMaxWords = (group.config as { maxWords?: unknown } | undefined)?.maxWords;
+      if (
+        typeof configuredMaxWords === "number" &&
+        !shouldEnforceWordLimit(group.groupType)
+      ) {
+        logger.warn("exam.publish_word_limit_ignored", {
+          examId: exam._id.toString(),
+          groupType: group.groupType,
+          maxWords: configuredMaxWords,
+        });
       }
     }
   }

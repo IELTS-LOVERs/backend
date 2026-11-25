@@ -1,10 +1,12 @@
 import mongoose, { type Types } from "mongoose";
 import { env } from "../../config/env.js";
+import { NotFoundError } from "../../common/errors/AppError.js";
 import { logger } from "../../common/utils/logger.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
 import { presignGetObject } from "../../config/minio.js";
 import { MediaModel } from "../media/media.model.js";
 import {
+  ExamModel,
   type IExam,
   type IQuestionGroup,
   type ExamKind,
@@ -21,6 +23,45 @@ import type {
 
 /** TTL for media that is not tied to a live exam (avatars, media library). */
 export const DEFAULT_MEDIA_PRESIGN_TTL_SECONDS = 15 * 60;
+
+export interface PresignedMediaMeta {
+  url: string;
+  type: "audio" | "image";
+  originalName: string;
+}
+
+const MEDIA_META_BY_MAP = new WeakMap<
+  Map<string, string>,
+  Map<string, PresignedMediaMeta>
+>();
+
+export function getPresignedMediaMeta(
+  urlMap: Map<string, string> | undefined,
+  mediaId: string
+): PresignedMediaMeta | undefined {
+  if (!urlMap) return undefined;
+  return MEDIA_META_BY_MAP.get(urlMap)?.get(mediaId);
+}
+
+export async function loadPopulatedExam(
+  examId: Types.ObjectId | string
+): Promise<IExam> {
+  const query = ExamModel.findById(examId);
+  const exam =
+    typeof (query as { populate?: unknown }).populate === "function"
+      ? await (query as { populate: (opts: unknown) => Promise<IExam | null> }).populate([
+          { path: "sections.mediaIds", model: "Media" },
+          { path: "sections.questionGroups.questions.mediaIds", model: "Media" },
+          { path: "listeningAudioMediaId", model: "Media" },
+        ])
+      : await (query as unknown as Promise<IExam | null>);
+
+  if (!exam) {
+    throw new NotFoundError("Đề thi không tồn tại.");
+  }
+
+  return exam;
+}
 
 export function toCandidateMediaItem(
   item: unknown,
@@ -48,6 +89,18 @@ export function toCandidateMediaItem(
       originalName: mediaDoc.originalName ?? "",
     };
   }
+
+  const fallbackId = extractMediaId(item);
+  const meta = fallbackId ? getPresignedMediaMeta(urlMap, fallbackId) : undefined;
+  if (fallbackId && meta) {
+    return {
+      id: fallbackId,
+      url: meta.url,
+      type: meta.type,
+      originalName: meta.originalName,
+    };
+  }
+
   return null;
 }
 
@@ -125,24 +178,40 @@ export async function presignMediaMap(
 ): Promise<Map<string, string>> {
   const ids = collectExamMediaIds(exam);
   const urlMap = new Map<string, string>();
+  const metaMap = new Map<string, PresignedMediaMeta>();
 
   if (ids.length === 0) return urlMap;
 
-  const mediaDocs = await MediaModel.find({ _id: { $in: ids } }).select("key");
+  const mediaDocs = await MediaModel.find({ _id: { $in: ids } }).select(
+    "key type originalName"
+  );
 
   await Promise.all(
     mediaDocs.map(async (doc) => {
-      const key = (doc as unknown as { key?: string }).key;
+      const mediaDoc = doc as unknown as {
+        _id: Types.ObjectId;
+        key?: string;
+        type?: "audio" | "image";
+        originalName?: string;
+      };
+      const key = mediaDoc.key;
       if (!key) return;
       const url = await presignGetObject(key, ttlSeconds);
       if (url) {
-        urlMap.set(doc._id.toString(), url);
+        const id = mediaDoc._id.toString();
+        urlMap.set(id, url);
+        metaMap.set(id, {
+          url,
+          type: mediaDoc.type ?? "image",
+          originalName: mediaDoc.originalName ?? "",
+        });
       } else {
         logger.warn("media.presign_failed", { mediaId: doc._id.toString(), key });
       }
     })
   );
 
+  MEDIA_META_BY_MAP.set(urlMap, metaMap);
   return urlMap;
 }
 
@@ -297,9 +366,19 @@ export function buildCandidateExam(
         (group) => {
           const groupImageId = getGroupConfigImageId(group);
           const groupImageUrl = groupImageId ? urlMap?.get(groupImageId) : undefined;
+          const groupImageMeta = groupImageId
+            ? getPresignedMediaMeta(urlMap, groupImageId)
+            : undefined;
           const groupMedia: CandidateMediaItem[] =
             groupImageId && groupImageUrl
-              ? [{ id: groupImageId, url: groupImageUrl, type: "image", originalName: "" }]
+              ? [
+                  {
+                    id: groupImageId,
+                    url: groupImageUrl,
+                    type: groupImageMeta?.type ?? "image",
+                    originalName: groupImageMeta?.originalName ?? "",
+                  },
+                ]
               : [];
 
           return {

@@ -62,13 +62,18 @@ export async function listUsers(req: Request, res: Response): Promise<void> {
       limit: result.limit,
       total: result.total,
       totalPages: result.totalPages,
+      summary: result.summary,
     }
   );
 }
 
 export async function listStudents(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
   const query = req.query as unknown as ListStudentsQuery;
-  const result = await userService.listRegisteredStudents(query);
+  const result = await userService.listRegisteredStudents(query, {
+    id: actor.id,
+    role: actor.role,
+  });
 
   sendSuccess(
     res,
@@ -156,15 +161,20 @@ export async function issueWarning(req: Request, res: Response): Promise<void> {
 }
 
 export async function listStudentWarnings(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
   const studentId = req.params.id as string;
-  const warnings = await userService.listStudentWarnings(studentId);
+  const warnings = await userService.listStudentWarnings(studentId, {
+    id: actor.id,
+    role: actor.role,
+  });
   sendSuccess(res, warnings);
 }
 
 export async function deleteWarning(req: Request, res: Response): Promise<void> {
   const actor = requireUser(req);
+  const studentId = req.params.id as string;
   const warningId = req.params.warningId as string;
-  await userService.deleteStudentWarning(warningId, {
+  await userService.deleteStudentWarning(studentId, warningId, {
     id: actor.id,
     role: actor.role,
   });

@@ -1,8 +1,19 @@
 import mongoose from "mongoose";
 import { describe, expect, it, vi } from "vitest";
-import { ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
+import {
+  BadRequestError,
+  ForbiddenError,
+  NotFoundError,
+} from "../../common/errors/AppError.js";
 import { QuestionModel, type IQuestion } from "./question.model.js";
-import { assertOwner, getById, list, remove, serializeQuestion } from "./question.service.js";
+import {
+  assertOwner,
+  getById,
+  list,
+  remove,
+  serializeQuestion,
+  update,
+} from "./question.service.js";
 
 describe("serializeQuestion", () => {
   it("serializes a bank question group and normalizes null fields", () => {
@@ -240,5 +251,75 @@ describe("BUG-08 question bank scope", () => {
     vi.spyOn(QuestionModel, "findById").mockResolvedValueOnce(mockQuestionDoc() as never);
     const adminView = await getById("question-1", "admin-1", "admin");
     expect(adminView.questions[0].prompt).toBe("Pick one");
+  });
+});
+
+describe("BE-MED-01 & BE-MED-09 question update and pagination", () => {
+  const teacherId = new mongoose.Types.ObjectId();
+  const questionId = new mongoose.Types.ObjectId();
+
+  it("uses $unset: { instructionsDoc: 1 } when instructionsDoc is null", async () => {
+    vi.spyOn(QuestionModel, "findById").mockResolvedValueOnce({
+      _id: questionId,
+      createdBy: teacherId,
+    } as never);
+    const updateSpy = vi
+      .spyOn(QuestionModel, "findByIdAndUpdate")
+      .mockResolvedValueOnce({ _id: questionId } as never);
+
+    await update(
+      questionId.toString(),
+      { instructions: "Plain only", instructionsDoc: null },
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(updateSpy).toHaveBeenCalledWith(
+      questionId.toString(),
+      {
+        $set: { instructions: "Plain only" },
+        $unset: { instructionsDoc: 1 },
+      },
+      { new: true, runValidators: true }
+    );
+  });
+
+  it("rejects malformed mediaIds with BadRequestError in update", async () => {
+    vi.spyOn(QuestionModel, "findById").mockResolvedValueOnce({
+      _id: questionId,
+      createdBy: teacherId,
+    } as never);
+
+    await expect(
+      update(
+        questionId.toString(),
+        {
+          questions: [
+            {
+              prompt: "Q1",
+              acceptedAnswers: ["a"],
+              points: 1,
+              mediaIds: ["invalid-object-id"],
+            },
+          ],
+        },
+        teacherId.toString(),
+        "teacher"
+      )
+    ).rejects.toThrow(BadRequestError);
+  });
+
+  it("returns totalPages: 1 when total is 0", async () => {
+    const mockFind = {
+      sort: vi.fn().mockReturnThis(),
+      skip: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([]),
+    };
+    vi.spyOn(QuestionModel, "find").mockReturnValueOnce(mockFind as never);
+    vi.spyOn(QuestionModel, "countDocuments").mockResolvedValueOnce(0 as never);
+
+    const res = await list({ page: 1, limit: 20 });
+    expect(res.total).toBe(0);
+    expect(res.totalPages).toBe(1);
   });
 });

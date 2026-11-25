@@ -90,6 +90,15 @@ describe("GradeWritingSchema", () => {
     expect(result.success).toBe(false);
   });
 
+  it("rejects a non-ObjectId attemptId", () => {
+    const result = GradeWritingSchema.safeParse({
+      ...validPayload(),
+      body: { ...validPayload().body, attemptId: "not-a-valid-object-id" },
+    });
+
+    expect(result.success).toBe(false);
+  });
+
   it("accepts a grading payload with only task1 or only task2", () => {
     const task1Only = GradeWritingSchema.safeParse({
       body: {

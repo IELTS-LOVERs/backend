@@ -32,6 +32,7 @@ export async function getAssignments(req: Request, res: Response): Promise<void>
     {
       classId: query.classId,
       examId: query.examId,
+      status: query.status,
       kind: query.kind,
       type: query.type,
       page: query.page,

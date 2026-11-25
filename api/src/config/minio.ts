@@ -169,19 +169,26 @@ export function publicObjectUrl(key: string | null | undefined): string | undefi
 }
 
 /**
- * Turn a stored media URL back into its object key. Understands every shape we
- * have ever handed to the client:
- *   - `https://host/ielts-media/uploads/...` (static public URL)
+ * Turn a stored media URL (or raw object key) back into its object key.
+ * Understands every shape we have ever handed to the client:
+ *   - `https://host/ielts-media/uploads/...` or `.../avatars/...` (static public URL)
  *   - `...?X-Amz-...` / `...?X-Amz-Signature=...` (presigned, may be expired)
  *   - `http://localhost:9010/ielts-media/uploads/...` (dev host)
+ *   - Raw keys starting with `uploads/` or `avatars/`
  * Other URLs (Unsplash, external CDNs…) return null and must be left untouched.
  */
 export function mediaKeyFromUrl(url: string | null | undefined): string | null {
   if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("uploads/") || trimmed.startsWith("avatars/")) {
+    return trimmed;
+  }
 
   let parsed: URL;
   try {
-    parsed = new URL(url.trim());
+    parsed = new URL(trimmed);
   } catch {
     return null;
   }
@@ -192,7 +199,7 @@ export function mediaKeyFromUrl(url: string | null | undefined): string | null {
   let key: string;
   if (path.startsWith(bucketPrefix)) {
     key = path.slice(bucketPrefix.length);
-  } else if (path.startsWith("uploads/")) {
+  } else if (path.startsWith("uploads/") || path.startsWith("avatars/")) {
     // Path-style URL whose host maps straight to the bucket (or virtual-host).
     key = path;
   } else {
@@ -202,9 +209,28 @@ export function mediaKeyFromUrl(url: string | null | undefined): string | null {
   return key.length > 0 ? key : null;
 }
 
+/**
+ * Normalise a stored banner URL to the permanent public object URL.
+ * External URLs (Unsplash, …) pass through untouched.
+ */
+export function normalizeBannerUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+
+  const key = mediaKeyFromUrl(trimmed);
+  return key ? publicObjectUrl(key)! : trimmed;
+}
+
+/** Value to persist when a banner is set: never store a signed URL. */
+export function toStoredBannerUrl(url: string | null | undefined): string | undefined {
+  if (!url) return undefined;
+  return normalizeBannerUrl(url) ?? undefined;
+}
+
 
 /**
- * Short-lived in-memory cache of presigned GET URLs.
+ * Short-lived bounded LRU in-memory cache of presigned GET URLs.
  *
  * Presigning is a cheap local HMAC computation (no network call), but exams can
  * reference the same media from many places; the cache avoids re-signing on
@@ -212,8 +238,48 @@ export function mediaKeyFromUrl(url: string | null | undefined): string | null {
  * URL that is about to expire. Cache key includes the TTL so a short-TTL
  * library URL can never mask a long-TTL exam URL.
  */
-const presignCache = new Map<string, { url: string; cachedAt: number }>();
-const PRESIGN_CACHE_TTL_MS = 60_000;
+export const PRESIGN_CACHE_TTL_MS = 60_000;
+export const PRESIGN_CACHE_MAX_SIZE = 2000;
+const presignCache = new Map<string, { url: string; expiresAt: number }>();
+
+export function clearPresignCache(): void {
+  presignCache.clear();
+}
+
+export function getPresignCacheSize(): number {
+  return presignCache.size;
+}
+
+function setPresignCacheEntry(
+  cacheKey: string,
+  url: string,
+  expiresInSeconds: number,
+  now: number
+): void {
+  const ttlMs = Math.min(
+    PRESIGN_CACHE_TTL_MS,
+    Math.max(0, expiresInSeconds * 1000 - 5_000)
+  );
+  if (ttlMs <= 0) return;
+
+  presignCache.delete(cacheKey);
+
+  if (presignCache.size >= PRESIGN_CACHE_MAX_SIZE) {
+    for (const [key, entry] of presignCache) {
+      if (now >= entry.expiresAt) {
+        presignCache.delete(key);
+      }
+    }
+  }
+
+  while (presignCache.size >= PRESIGN_CACHE_MAX_SIZE) {
+    const oldestKey = presignCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    presignCache.delete(oldestKey);
+  }
+
+  presignCache.set(cacheKey, { url, expiresAt: now + ttlMs });
+}
 
 /**
  * Build a presigned GET URL for an object (supports HTTP Range natively, so
@@ -224,11 +290,18 @@ export async function presignGetObject(
   key: string,
   expiresInSeconds: number
 ): Promise<string | null> {
+  const now = Date.now();
   const cacheKey = `${env.MINIO_BUCKET}:${key}:${expiresInSeconds}`;
   const cached = presignCache.get(cacheKey);
 
-  if (cached && Date.now() - cached.cachedAt < PRESIGN_CACHE_TTL_MS) {
-    return cached.url;
+  if (cached) {
+    if (now < cached.expiresAt) {
+      // Promote to MRU
+      presignCache.delete(cacheKey);
+      presignCache.set(cacheKey, cached);
+      return cached.url;
+    }
+    presignCache.delete(cacheKey);
   }
 
   try {
@@ -237,7 +310,7 @@ export async function presignGetObject(
       key,
       expiresInSeconds
     );
-    presignCache.set(cacheKey, { url, cachedAt: Date.now() });
+    setPresignCacheEntry(cacheKey, url, expiresInSeconds, Date.now());
     return url;
   } catch {
     return null;

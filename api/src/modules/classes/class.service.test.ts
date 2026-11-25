@@ -1,15 +1,26 @@
 import mongoose from "mongoose";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
+import { UserModel } from "../users/user.model.js";
 import { ClassModel } from "./class.model.js";
 import {
+  addStudentByEmail,
   assertOwnership,
+  createClass,
   createRandomClassCode,
   deleteClass,
+  getClassesByUser,
   isMember,
+  joinClass,
+  leaveClass,
+  removeStudent,
   updateClass,
 } from "./class.service.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("createRandomClassCode", () => {
   it("generates a 6 character uppercase alphanumeric code", () => {
@@ -145,5 +156,133 @@ describe("deleteClass", () => {
 
     expect(result.message).toBe("Đã xóa lớp học thành công");
     expect(deleteSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("getClassesByUser & assignmentsCount contract", () => {
+  it("returns assignmentsCount per class for teacher/admin and 0 on createClass", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const class1 = new mongoose.Types.ObjectId();
+    const class2 = new mongoose.Types.ObjectId();
+
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      sort: vi.fn().mockResolvedValueOnce([
+        { _id: class1, name: "IELTS A", code: "AAA111", students: [], teacherId },
+        { _id: class2, name: "IELTS B", code: "BBB222", students: [], teacherId },
+      ]),
+    } as never);
+    vi.spyOn(AssignmentModel, "aggregate").mockResolvedValueOnce([
+      { _id: class1, count: 3 },
+    ] as never);
+
+    const classes = await getClassesByUser(teacherId.toString(), "teacher");
+    expect(classes[0].assignmentsCount).toBe(3);
+    expect(classes[1].assignmentsCount).toBe(0);
+
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(ClassModel, "create").mockResolvedValueOnce({
+      _id: class1,
+      name: "New Class",
+      code: "NEW123",
+      students: [],
+      teacherId,
+    } as never);
+    const created = await createClass(teacherId.toString(), { name: "New Class" });
+    expect(created.assignmentsCount).toBe(0);
+  });
+});
+
+describe("atomic student membership mutations (BE-MED-04)", () => {
+  const classId = new mongoose.Types.ObjectId();
+  const teacherId = new mongoose.Types.ObjectId();
+  const studentId = new mongoose.Types.ObjectId();
+
+  it("joinClass uses atomic $addToSet and throws when already a member", async () => {
+    vi.spyOn(ClassModel, "findOne").mockResolvedValueOnce({
+      _id: classId,
+      name: "IELTS 6.5",
+      code: "ABC123",
+    } as never);
+    const updateSpy = vi
+      .spyOn(ClassModel, "updateOne")
+      .mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1 } as never);
+
+    const res = await joinClass(studentId.toString(), "abc123");
+    expect(res.classId).toBe(classId.toString());
+    expect(updateSpy).toHaveBeenCalledWith(
+      { _id: classId, students: { $ne: studentId } },
+      { $addToSet: { students: studentId } }
+    );
+
+    vi.spyOn(ClassModel, "findOne").mockResolvedValueOnce({
+      _id: classId,
+      name: "IELTS 6.5",
+      code: "ABC123",
+    } as never);
+    vi.spyOn(ClassModel, "updateOne").mockResolvedValueOnce({
+      matchedCount: 0,
+      modifiedCount: 0,
+    } as never);
+    await expect(joinClass(studentId.toString(), "abc123")).rejects.toThrow(BadRequestError);
+  });
+
+  it("addStudentByEmail uses atomic $addToSet", async () => {
+    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
+      _id: classId,
+      teacherId,
+    } as never);
+    vi.spyOn(UserModel, "findOne").mockResolvedValueOnce({
+      _id: studentId,
+      email: "s@example.com",
+      fullName: "Student S",
+    } as never);
+    const updateSpy = vi
+      .spyOn(ClassModel, "updateOne")
+      .mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1 } as never);
+
+    const res = await addStudentByEmail(
+      classId.toString(),
+      teacherId.toString(),
+      "teacher",
+      "s@example.com"
+    );
+    expect(res.student.id).toBe(studentId.toString());
+    expect(updateSpy).toHaveBeenCalledWith(
+      { _id: classId, students: { $ne: studentId } },
+      { $addToSet: { students: studentId } }
+    );
+  });
+
+  it("removeStudent and leaveClass use atomic $pull and reject non-members", async () => {
+    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
+      _id: classId,
+      teacherId,
+    } as never);
+    const pullSpy = vi
+      .spyOn(ClassModel, "updateOne")
+      .mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1 } as never);
+
+    await removeStudent(
+      classId.toString(),
+      teacherId.toString(),
+      "teacher",
+      studentId.toString()
+    );
+    expect(pullSpy).toHaveBeenCalledWith(
+      { _id: classId, students: studentId },
+      { $pull: { students: studentId } }
+    );
+
+    vi.spyOn(ClassModel, "findById").mockResolvedValueOnce({
+      _id: classId,
+      teacherId,
+    } as never);
+    vi.spyOn(ClassModel, "updateOne").mockResolvedValueOnce({
+      matchedCount: 0,
+      modifiedCount: 0,
+    } as never);
+    await expect(leaveClass(classId.toString(), studentId.toString())).rejects.toThrow(
+      BadRequestError
+    );
   });
 });
