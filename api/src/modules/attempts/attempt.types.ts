@@ -169,6 +169,7 @@ export interface AttemptResult {
   studentName?: string;
   studentEmail?: string;
   status: AttemptStatus;
+  showScore: boolean;
   startedAt?: Date;
   submittedAt?: Date;
   durationSeconds?: number;

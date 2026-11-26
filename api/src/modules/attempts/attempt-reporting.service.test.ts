@@ -204,6 +204,7 @@ describe("BUG-05 expired attempt result & score masking", () => {
     });
 
     expect(result.status).toBe("expired");
+    expect(result.showScore).toBe(true);
     expect(result.scores.overallBand).toBe(6);
   });
 
@@ -230,12 +231,14 @@ describe("BUG-05 expired attempt result & score masking", () => {
       id: studentOwnerId.toString(),
       role: "student",
     });
+    expect(studentResult.showScore).toBe(false);
     expect(studentResult.scores.overallBand).toBeUndefined();
 
     const adminResult = await getAttemptResult(attemptId.toString(), {
       id: new mongoose.Types.ObjectId().toString(),
       role: "admin",
     });
+    expect(adminResult.showScore).toBe(true);
     expect(adminResult.scores.overallBand).toBe(7);
   });
 
@@ -293,6 +296,7 @@ describe("BUG-05 expired attempt result & score masking", () => {
       id: studentOwnerId.toString(),
       role: "student",
     });
+    expect(result.showScore).toBe(false);
     expect(result.postSubmissionResources).toBeNull();
     expect(result.rawScore).toBeUndefined();
     expect(result.percentage).toBeUndefined();

@@ -337,6 +337,7 @@ export async function getAttemptResult(
     studentName: student?.fullName ?? student?.name,
     studentEmail: student?.email,
     status: attempt.status,
+    showScore,
     startedAt,
     submittedAt,
     durationSeconds,
