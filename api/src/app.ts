@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
+import mongoose from "mongoose";
 import { env } from "./config/env.js";
 import { sendSuccess } from "./common/utils/response.util.js";
 import { errorHandler } from "./common/middlewares/errorHandler.js";
@@ -23,6 +24,8 @@ import { dashboardRoutes } from "./modules/dashboard/dashboard.routes.js";
 import { analyticsRoutes } from "./modules/analytics/analytics.routes.js";
 import { practiceRoutes } from "./modules/practice/practice.routes.js";
 import { collectionRoutes } from "./modules/collections/collection.routes.js";
+import { speakingRoutes } from "./modules/speaking/speaking.routes.js";
+import { minioClient } from "./config/minio.js";
 
 const app = express();
 
@@ -43,8 +46,36 @@ app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-app.get("/api/health", (_req, res) => {
-  sendSuccess(res, { status: "ok", timestamp: new Date() });
+async function probeDependency(probe: () => Promise<unknown>) {
+  const start = performance.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const available = await Promise.race([
+      probe(),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 2000); }),
+    ]);
+    return { status: available ? "ok" : "down", latencyMs: Math.round(performance.now() - start) };
+  } catch {
+    return { status: "down", latencyMs: Math.round(performance.now() - start) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+app.get("/api/health", async (_req, res) => {
+  const [database, storage] = await Promise.all([
+    probeDependency(async () => mongoose.connection.db?.admin().ping()),
+    probeDependency(() => minioClient.bucketExists(env.MINIO_BUCKET)),
+  ]);
+  sendSuccess(res, {
+    status: database.status === "ok" && storage.status === "ok" ? "ok" : "degraded",
+    timestamp: new Date(),
+    services: {
+      api: { status: "ok", uptimeSeconds: Math.floor(process.uptime()) },
+      database,
+      storage: { ...storage, bucket: env.MINIO_BUCKET },
+    },
+  });
 });
 
 // Rate limiting policy:
@@ -69,6 +100,7 @@ app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/analytics", analyticsRoutes);
 app.use("/api/practice", practiceRoutes);
 app.use("/api/collections", collectionRoutes);
+app.use("/api/speaking-evaluations", speakingRoutes);
 
 
 app.use((_req, res) => {

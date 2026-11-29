@@ -402,6 +402,7 @@ export async function login(
   const sessionReplaced =
     isSingleDeviceRole(user.role) && !reuseSessionId && hadActiveSession;
 
+  user.lastLoginAt = new Date(now);
   const tokens = await issueTokens(user, userAgent, reuseSessionId);
   return { user, sessionReplaced, ...tokens };
 }

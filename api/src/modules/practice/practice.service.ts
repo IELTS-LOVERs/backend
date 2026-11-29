@@ -1,10 +1,12 @@
-import mongoose from "mongoose";
+import mongoose, { type Types } from "mongoose";
 import { BadRequestError, ForbiddenError } from "../../common/errors/AppError.js";
 import { resolveBannerUrl } from "../../common/utils/banner-url.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
-import { AttemptModel, type IAttempt } from "../attempts/attempt.model.js";
+import { AttemptModel, OUTCOME_EXCLUDED_REVIEW_STATUSES, type IAttempt } from "../attempts/attempt.model.js";
+import { resolveHiddenAssignmentIdSetFromAttempts } from "../attempts/attempt-visibility.util.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
+import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { countExamPoints, countExamQuestions } from "../exams/exam.service.js";
 import {
   buildCollectionPremiumMap,
@@ -51,6 +53,13 @@ export interface SkillPracticeCounts {
 }
 
 export interface CatalogItemProgress {
+  showScore?: boolean;
+  bestPercentage?: number;
+  bestRawScore?: number;
+  attemptsCount?: number;
+  writingReviewStatus?: "pending" | "graded";
+  latestWritingBand?: number;
+  bestWritingBand?: number;
   status: "not_started" | "in_progress" | "completed";
   attemptId?: string;
   lastSubmittedAt?: Date;
@@ -63,6 +72,8 @@ export interface CatalogItemProgress {
 }
 
 export interface CatalogItem {
+  difficulty?: IExam["difficulty"];
+  targetBandRange?: IExam["targetBandRange"];
   examId: string;
   title: string;
   bannerUrl?: string;
@@ -110,6 +121,7 @@ export interface HeatmapDay {
   reading: number;
   /** Writing practice attempts on that day (teacher-graded). */
   writing: number;
+  attemptsCount: number;
 }
 
 export interface HeatmapResponse {
@@ -148,15 +160,8 @@ export async function getPracticeCatalog(
     filter["sections.skill"] = query.skill;
   }
 
-  if (query.part !== undefined) {
-    filter.$and = [
-      {
-        $or: [
-          { "curriculum.part": query.part },
-          { "sections.part": query.part },
-        ],
-      },
-    ];
+  if (query.questionType) {
+    filter["sections.questionGroups.groupType"] = query.questionType;
   }
 
   if (query.search) {
@@ -170,10 +175,77 @@ export async function getPracticeCatalog(
   );
   const skip = (page - 1) * limit;
 
+  const andClauses: Record<string, unknown>[] = [];
+
+  if (query.part !== undefined) {
+    andClauses.push({
+      $or: [
+        { "curriculum.part": query.part },
+        { "sections.part": query.part },
+      ],
+    });
+  }
+
+  if (query.status !== undefined) {
+    const studentAttempts = (await AttemptModel.find({
+      studentId: new mongoose.Types.ObjectId(studentId),
+    })
+      .select("examId status")
+      .lean()) as unknown as Array<{ examId: Types.ObjectId; status: string }>;
+
+    const inProgressSet = new Set<string>();
+    const submittedSet = new Set<string>();
+
+    for (const att of studentAttempts) {
+      const eid = att.examId.toString();
+      if (att.status === "in_progress") {
+        inProgressSet.add(eid);
+      } else if (att.status === "submitted" || att.status === "expired") {
+        submittedSet.add(eid);
+      }
+    }
+
+    const inProgressIds = [...inProgressSet].map(
+      (id) => new mongoose.Types.ObjectId(id)
+    );
+    const completedIds = [...submittedSet]
+      .filter((id) => !inProgressSet.has(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+    const touchedIds = [...new Set([...inProgressSet, ...submittedSet])].map(
+      (id) => new mongoose.Types.ObjectId(id)
+    );
+
+    if (query.status === "in_progress") {
+      if (inProgressIds.length === 0) {
+        return {
+          items: [],
+          pagination: { total: 0, page, limit, totalPages: 1 },
+        };
+      }
+      andClauses.push({ _id: { $in: inProgressIds } });
+    } else if (query.status === "completed") {
+      if (completedIds.length === 0) {
+        return {
+          items: [],
+          pagination: { total: 0, page, limit, totalPages: 1 },
+        };
+      }
+      andClauses.push({ _id: { $in: completedIds } });
+    } else if (query.status === "not_started") {
+      if (touchedIds.length > 0) {
+        andClauses.push({ _id: { $nin: touchedIds } });
+      }
+    }
+  }
+
+  if (andClauses.length > 0) {
+    filter.$and = andClauses;
+  }
+
   const [exams, total] = await Promise.all([
     ExamModel.find(filter)
       .select(
-        "_id title bannerUrl durationMinutes createdAt kind isPremium curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
+        "_id title bannerUrl durationMinutes createdAt kind isPremium difficulty targetBandRange curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
       )
       .sort({
         "curriculum.collectionName": 1,
@@ -204,11 +276,27 @@ export async function getPracticeCatalog(
     examId: { $in: examIds },
   })
     .select(
-      "examId status scores submittedAt questionCount startedAt updatedAt totalPoints correctCount wrongCount blankCount"
+      "examId assignmentId status scores submittedAt questionCount startedAt updatedAt totalPoints correctCount wrongCount blankCount antiCheatReview"
     )
     .lean()) as unknown as IAttempt[];
 
   const attemptsByExam = new Map<string, typeof attempts>();
+  const hiddenAssignmentIds = await resolveHiddenAssignmentIdSetFromAttempts(attempts);
+  const isHidden = (attempt: IAttempt) => Boolean(
+    attempt.assignmentId && hiddenAssignmentIds.has(attempt.assignmentId.toString())
+  );
+  const scoreExcluded = (attempt: IAttempt) => isHidden(attempt) ||
+    OUTCOME_EXCLUDED_REVIEW_STATUSES.some((status) => status === attempt.antiCheatReview?.status);
+  const writingExams = new Set(exams.filter((exam) => exam.sections.some(
+    ({ skill }) => skill === "writing"
+  )).map((exam) => exam._id.toString()));
+  const writingAttemptIds = attempts.filter((attempt) => attempt.status !== "in_progress"
+    && writingExams.has(attempt.examId.toString()) && !scoreExcluded(attempt)).map(({ _id }) => _id);
+  const writingReviews = writingAttemptIds.length ? await WritingReviewModel.find({
+    attemptId: { $in: writingAttemptIds },
+  }).select("attemptId overallWritingScore").lean() : [];
+  const writingBands = new Map(writingReviews.map((review) =>
+    [review.attemptId.toString(), review.overallWritingScore]));
 
   for (const attempt of attempts) {
     const k = attempt.examId.toString();
@@ -250,20 +338,43 @@ export async function getPracticeCatalog(
           });
 
           const latest = submittedAttempts[0];
-          const rawScore = (latest.scores?.listeningRaw ?? 0) + (latest.scores?.readingRaw ?? 0);
-          const attemptPoints = totalPoints === 0 ? 0 : latest.totalPoints || totalPoints;
-          const percentage = attemptPoints > 0 ? Math.round((rawScore / attemptPoints) * 100) : 0;
+          const getObjectiveScore = (attempt: IAttempt) => {
+            const score = attempt.scores;
+            const points = totalPoints > 0 ? attempt.totalPoints || totalPoints : 0;
+            if (points <= 0 || (score?.listeningRaw == null && score?.readingRaw == null)) {
+              return undefined;
+            }
+            const rawScore = (score.listeningRaw ?? 0) + (score.readingRaw ?? 0);
+            return { rawScore, totalPoints: points, percentage: Math.round(rawScore / points * 100) };
+          };
+          const best = submittedAttempts
+            .filter((attempt) => !scoreExcluded(attempt))
+            .flatMap((attempt) => getObjectiveScore(attempt) ?? [])
+            .sort((a, b) => b.percentage - a.percentage || b.rawScore - a.rawScore)[0];
+          const latestWritingBand = writingBands.get(latest._id.toString());
+          const practiceWritingBands = submittedAttempts.flatMap((attempt) => {
+            const band = writingBands.get(attempt._id.toString());
+            return band === undefined ? [] : [band];
+          });
 
           progress = {
             status: "completed",
             attemptId: latest._id.toString(),
             lastSubmittedAt: latest.submittedAt,
-            rawScore,
-            totalPoints: attemptPoints,
-            percentage,
-            correctCount: latest.correctCount,
-            wrongCount: latest.wrongCount,
-            blankCount: latest.blankCount,
+            attemptsCount: submittedAttempts.length,
+            ...(isHidden(latest) ? { showScore: false } : {}),
+            ...(scoreExcluded(latest) ? {} : {
+              ...getObjectiveScore(latest),
+              correctCount: latest.correctCount,
+              wrongCount: latest.wrongCount,
+              blankCount: latest.blankCount,
+              ...(writingExams.has(exam._id.toString()) ? {
+                writingReviewStatus: latestWritingBand === undefined ? "pending" : "graded",
+                latestWritingBand,
+              } : {}),
+            }),
+            ...(best ? { bestPercentage: best.percentage, bestRawScore: best.rawScore } : {}),
+            ...(practiceWritingBands.length ? { bestWritingBand: Math.max(...practiceWritingBands) } : {}),
           };
         } else {
           progress = {
@@ -298,6 +409,8 @@ export async function getPracticeCatalog(
         questionCount: totalQCount,
         totalPoints,
         kind: "practice",
+        ...(exam.difficulty ? { difficulty: exam.difficulty } : {}),
+        ...(exam.targetBandRange ? { targetBandRange: exam.targetBandRange } : {}),
         isPremium: isExamPremiumForPractice(exam, collectionPremiumMap),
         hasPostSubmissionResources: hasExamPostSubmissionResources(exam),
         curriculum: exam.curriculum
@@ -385,7 +498,7 @@ export async function getPracticeHeatmap(
   const attempts = (await AttemptModel.find({
     studentId: new mongoose.Types.ObjectId(targetStudentId),
     status: { $in: ["submitted", "expired"] },
-    suspicious: { $ne: true },
+    "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
     submittedAt: { $gte: startUtc, $lte: endUtc },
   })
     .select("examId examKind submittedAt skills")
@@ -400,7 +513,7 @@ export async function getPracticeHeatmap(
   }>;
 
   // Group practice attempts by VN date
-  const dayStatsMap = new Map<string, SkillPracticeCounts>();
+  const dayStatsMap = new Map<string, SkillPracticeCounts & { attemptsCount: number }>();
 
   for (const attempt of attempts) {
     const exam = attempt.examId;
@@ -414,10 +527,11 @@ export async function getPracticeHeatmap(
 
     let stats = dayStatsMap.get(dateKey);
     if (!stats) {
-      stats = { listening: 0, reading: 0, writing: 0 };
+      stats = { listening: 0, reading: 0, writing: 0, attemptsCount: 0 };
       dayStatsMap.set(dateKey, stats);
     }
 
+    stats.attemptsCount++;
     const skills = attempt.skills && attempt.skills.length > 0
       ? attempt.skills
       : (exam?.sections ?? []).map((s) => s.skill);
@@ -433,7 +547,7 @@ export async function getPracticeHeatmap(
   let cursor = from;
 
   while (cursor <= to) {
-    const stats = dayStatsMap.get(cursor) ?? { listening: 0, reading: 0, writing: 0 };
+    const stats = dayStatsMap.get(cursor) ?? { listening: 0, reading: 0, writing: 0, attemptsCount: 0 };
 
     days.push({
       date: cursor,
@@ -441,6 +555,7 @@ export async function getPracticeHeatmap(
       listening: stats.listening,
       reading: stats.reading,
       writing: stats.writing,
+      attemptsCount: stats.attemptsCount,
     });
 
     cursor = addDays(cursor, 1);
@@ -450,7 +565,7 @@ export async function getPracticeHeatmap(
   const streak = calculatePracticeStreaks(
     days,
     todayKey,
-    (day) => Boolean(day && day.listening + day.reading + day.writing > 0)
+    (day) => Boolean(day?.attemptsCount)
   );
 
   return {

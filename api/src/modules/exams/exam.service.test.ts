@@ -327,6 +327,45 @@ describe("exam list filters and sorting", () => {
     expect(res.total).toBe(0);
     expect(res.totalPages).toBe(1);
   });
+
+  it("filters by hasCollection='true' and hasCollection='false' without colliding with search", async () => {
+    let capturedTrueQuery: unknown;
+    mockExamPage([], (query) => {
+      capturedTrueQuery = query;
+    });
+    await list(teacherId, "teacher", {
+      hasCollection: "true",
+      search: "cam",
+      page: 1,
+      limit: 10,
+    });
+    const andTrue = (capturedTrueQuery as { $and?: Array<Record<string, unknown>> }).$and;
+    expect(andTrue).toHaveLength(2);
+    expect(andTrue?.[0]).toEqual({
+      "curriculum.collectionName": { $exists: true, $nin: [null, ""] },
+    });
+    expect(andTrue?.[1]).toHaveProperty("$or");
+
+    let capturedFalseQuery: unknown;
+    mockExamPage([], (query) => {
+      capturedFalseQuery = query;
+    });
+    await list(teacherId, "teacher", {
+      hasCollection: "false",
+      page: 1,
+      limit: 10,
+    });
+    const andFalse = (capturedFalseQuery as { $and?: Array<Record<string, unknown>> }).$and;
+    expect(andFalse).toEqual([
+      {
+        $or: [
+          { "curriculum.collectionName": { $exists: false } },
+          { "curriculum.collectionName": null },
+          { "curriculum.collectionName": "" },
+        ],
+      },
+    ]);
+  });
 });
 
 describe("BUG-01 student exam projection & BE-HIGH-05 getById", () => {

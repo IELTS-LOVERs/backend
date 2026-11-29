@@ -88,6 +88,8 @@ export interface IExamPostSubmissionResources {
 }
 
 export interface IExam extends mongoose.Document {
+  difficulty?: "foundation" | "intermediate" | "advanced";
+  targetBandRange?: { min: number; max: number };
   _id: Types.ObjectId;
   title: string;
   description?: string;
@@ -212,6 +214,11 @@ const ExamSchema = new Schema<IExam>(
     },
     listeningAudioMediaId: { type: Schema.Types.ObjectId, ref: "Media" },
     isPremium: { type: Boolean, default: false },
+    difficulty: { type: String, enum: ["foundation", "intermediate", "advanced"] },
+    targetBandRange: new Schema({
+      min: { type: Number, required: true, min: 0, max: 9 },
+      max: { type: Number, required: true, min: 0, max: 9 },
+    }, { _id: false }),
     curriculum: {
       collectionName: { type: String, trim: true, maxlength: 120 },
       testNumber: { type: Number, min: 1 },

@@ -24,6 +24,18 @@ export interface HardestQuestion {
   answered: number;
   correct: number;
   accuracy: number;
+  questionNumber?: number;
+  groupType?: string;
+  totalSubmitted?: number;
+  wrongCount?: number;
+  blankCount?: number;
+  accuracyPct?: number;
+  wrongRatePct?: number;
+  blankRatePct?: number;
+  acceptedAnswer?: string;
+  topWrongAnswer?: { value: string; count: number; pct: number } | null;
+  discriminationIndex?: number | null;
+  discriminationFlag?: "good" | "moderate" | "poor_review_key" | null;
 }
 
 export interface BandDistributionBucket {
@@ -38,6 +50,13 @@ export interface ExamAnalytics {
   sections: SectionAccuracy[];
   hardestQuestions: HardestQuestion[];
   bandDistribution: BandDistributionBucket[];
+  totalSubmittedAttempts?: number;
+  examKind?: "mock" | "practice";
+  allQuestionsAnalysis?: HardestQuestion[];
+  avgDurationSeconds?: number | null;
+  avgBlankRatePct?: number | null;
+  practiceDistribution?: Array<{ bucket: string; count: number }>;
+  groupTypeBreakdown?: Array<ReturnType<typeof import("./student-intelligence.js").summarizeMastery>>;
 }
 
 export interface ClassSkillAverages {
@@ -60,7 +79,7 @@ export interface ClassStudentRow {
   overall: number | null;
 }
 
-export interface ClassAnalytics {
+export interface ClassAnalytics extends Partial<Awaited<ReturnType<typeof import("./class-intelligence.js").getClassIntelligence>>> {
   class: {
     id: string;
     name: string;
@@ -72,6 +91,8 @@ export interface ClassAnalytics {
 }
 
 export interface StudentProgressPoint {
+  showScore?: boolean;
+  durationSeconds?: number;
   attemptId: string;
   examId: string | null;
   examTitle: string;
@@ -99,7 +120,7 @@ export interface StudentProgressStudent {
   email: string;
 }
 
-export interface StudentProgress {
+export interface StudentProgress extends Partial<Awaited<ReturnType<typeof import("./student-intelligence.js").getStudentIntelligence>>> {
   studentId: string;
   student: StudentProgressStudent;
   targetBand: number | null;

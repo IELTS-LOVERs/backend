@@ -240,8 +240,16 @@ export const PostSubmissionResourcesSchema = z.object({
   vocabularyItems: z.array(VocabularyItemSchema).max(100).optional().default([]),
 });
 
+const intelligenceMetadata = {
+  difficulty: z.enum(["foundation", "intermediate", "advanced"]).nullable().optional(),
+  targetBandRange: z.object({ min: z.number().min(0).max(9), max: z.number().min(0).max(9) })
+    .refine(({ min, max }) => min <= max, { message: "Khoảng Band mục tiêu không hợp lệ." })
+    .nullable().optional(),
+};
+
 export const CreateExamSchema = z.object({
   body: z.object({
+    ...intelligenceMetadata,
     title: z.string().min(3, "Tiêu đề tối thiểu 3 ký tự"),
     description: z.string().optional().nullable(),
     bannerUrl: z.string().optional().nullable(),
@@ -266,6 +274,7 @@ export const UpdateExamSchema = z.object({
     id: z.string().min(1, "Thiếu ID đề thi"),
   }),
   body: z.object({
+    ...intelligenceMetadata,
     title: z.string().min(3, "Tiêu đề tối thiểu 3 ký tự").optional(),
     description: z.string().optional().nullable(),
     bannerUrl: z.string().optional().nullable(),
@@ -290,6 +299,7 @@ export const UpdateExamMetadataSchema = z.object({
     id: z.string().min(1, "Thiếu ID đề thi"),
   }),
   body: z.object({
+    ...intelligenceMetadata,
     title: z.string().min(3, "Tiêu đề tối thiểu 3 ký tự").optional(),
     description: z.string().optional().nullable(),
     bannerUrl: z.string().optional().nullable(),
@@ -345,6 +355,7 @@ export const ListExamsSchema = z.object({
     type: z.enum(["practice", "mock"]).optional(),
     skill: SkillEnum.optional(),
     collectionName: z.string().trim().max(120).optional(),
+    hasCollection: z.enum(["true", "false"]).optional(),
     search: z.string().trim().max(200).optional(),
     sort: z
       .enum(["date_desc", "date_asc", "title_asc", "title_desc", "collection_asc"])

@@ -22,6 +22,7 @@ export const UpdateProfileSchema = z.object({
     fullName: z.string().trim().min(2, "Họ và tên tối thiểu 2 ký tự").optional(),
     phone: z.string().trim().max(30).nullable().optional(),
     targetBand: z.union([z.coerce.number().min(0).max(9), z.null()]).optional(),
+    examDate: z.union([z.iso.date(), z.iso.datetime()]).nullable().optional(),
     avatarMediaId: z.string().nullable().optional(),
   }),
 });
@@ -32,6 +33,7 @@ export const ListUsersSchema = z.object({
     status: z.enum(ALL_USER_STATUSES).optional(),
     accountTier: z.enum(["free", "premium"]).optional(),
     search: z.string().max(100).optional(),
+    sort: z.enum(["created_asc", "created_desc"]).optional(),
     page: z.coerce.number().int().positive().default(1),
     limit: z.coerce.number().int().positive().max(100).default(20),
   }),

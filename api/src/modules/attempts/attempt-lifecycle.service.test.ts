@@ -1185,6 +1185,8 @@ describe("Concurrency claim/rollback, BE-HIGH-03/10 & E11000 recovery", () => {
       status: "active",
       examId,
       maxAttempts: 1,
+    } as never).mockReturnValueOnce({
+      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue({}) }),
     } as never);
     vi.spyOn(AttemptModel, "countDocuments")
       .mockResolvedValueOnce(0 as never)

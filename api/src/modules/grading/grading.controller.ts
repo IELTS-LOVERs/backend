@@ -2,19 +2,22 @@ import { requireUser } from "../../common/middlewares/auth.middleware.js";
 import type { Request, Response } from "express";
 import { sendSuccess } from "../../common/utils/response.util.js";
 import * as gradingService from "./grading.service.js";
-import type { GradeWritingBody } from "./grading.validation.js";
+import type { GradeWritingBody, PendingGradingQuery } from "./grading.validation.js";
 
 
 export async function getPending(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
-  const page = Number(req.query.page);
-  const limit = Number(req.query.limit);
+  const query = (req.query ?? {}) as unknown as PendingGradingQuery;
   const { items, totalPending } = await gradingService.getPendingWritingSubmissions(
     user.id,
     user.role,
     {
-      page: Number.isFinite(page) && page > 0 ? page : undefined,
-      limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+      page: query.page,
+      limit: query.limit,
+      classId: query.classId,
+      examId: query.examId,
+      search: query.search,
+      suspicious: query.suspicious,
     }
   );
   sendSuccess(res, items, 200, { totalPending });

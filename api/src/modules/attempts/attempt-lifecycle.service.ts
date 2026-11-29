@@ -11,7 +11,12 @@ import { resolveBandScore } from "../../common/utils/band-conversion.js";
 import { countExamPoints } from "../../common/utils/exam-points.util.js";
 import { calculateOverallBand } from "../../common/utils/ielts-calculator.js";
 import { logger } from "../../common/utils/logger.js";
+import {
+  maskHiddenAttemptFields,
+  resolveHiddenAssignmentIdSetFromAttempts,
+} from "./attempt-visibility.util.js";
 import { AssignmentModel, type IAssignment } from "../assignments/assignment.model.js";
+import { refreshAttemptRiskScore } from "../anti-cheat/attempt-risk.js";
 import { ClassModel } from "../classes/class.model.js";
 import {
   ExamModel,
@@ -23,6 +28,7 @@ import {
   isExamPremiumForPractice,
 } from "../practice/exam-tier.js";
 import { UserModel } from "../users/user.model.js";
+import { touchUserLastActive } from "../users/user-activity.js";
 import {
   applyQuestionOrder,
   buildCandidateExam,
@@ -408,7 +414,15 @@ export async function finalizeAttempt(
   message?: string,
   targetStatus: "submitted" | "expired" = "submitted"
 ): Promise<SubmitAttemptResult> {
-  const populatedExam = await loadPopulatedExam(attempt.examId);
+  const [populatedExam, assignment] = await Promise.all([
+    loadPopulatedExam(attempt.examId),
+    attempt.assignmentId
+      ? AssignmentModel.findById(attempt.assignmentId).select("deadline classId").lean()
+      : null,
+  ]);
+  const isLateSubmission = assignment?.deadline
+    ? submittedAt.getTime() > assignment.deadline.getTime()
+    : undefined;
   const claimedAttempt = await AttemptModel.findOneAndUpdate(
     {
       _id: attempt._id,
@@ -431,6 +445,7 @@ export async function finalizeAttempt(
         status: current.status,
         submittedAt: current.submittedAt ?? submittedAt,
         scores: serializeScores(current.scores ?? {}),
+        ...(current.isLateSubmission !== undefined ? { isLateSubmission: current.isLateSubmission } : {}),
         ...(message ? { message } : {}),
       };
     }
@@ -542,6 +557,7 @@ export async function finalizeAttempt(
           status: targetStatus,
           isSubmitting: false,
           submittedAt,
+          ...(isLateSubmission !== undefined ? { isLateSubmission } : {}),
           scores,
           correctCount,
           wrongCount,
@@ -551,7 +567,7 @@ export async function finalizeAttempt(
           totalPoints: snapshot.totalPoints,
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!updatedAttempt) {
@@ -573,12 +589,19 @@ export async function finalizeAttempt(
       status: targetStatus,
       expired: targetStatus === "expired",
     });
+    void touchUserLastActive(attempt.studentId.toString());
+    if (assignment?.classId && mongoose.connection.readyState === 1) {
+      void ClassModel.updateOne({ _id: assignment.classId }, { $max: { lastActivityAt: submittedAt } }, { timestamps: false })
+        .catch((error: unknown) => logger.warn("class.activity_update_failed", { message: String(error) }));
+    }
+    await refreshAttemptRiskScore(updatedAttempt, populatedExam.durationMinutes);
 
     return {
       attemptId: updatedAttempt._id.toString(),
       status: updatedAttempt.status,
       submittedAt,
       scores: serializeScores(updatedAttempt.scores ?? {}),
+      ...(isLateSubmission !== undefined ? { isLateSubmission } : {}),
       ...(message ? { message } : {}),
     };
   } catch (error) {
@@ -751,6 +774,47 @@ export async function autosaveAnswers(
     value,
     savedAt,
   }));
+  const wordJumpExpression = {
+    $let: {
+      vars: {
+        changes: {
+          $map: {
+            input: { $literal: incomingDocs }, as: "incoming",
+            in: {
+              $let: {
+                vars: { previous: { $first: { $filter: {
+                  input: { $ifNull: ["$answers", []] }, as: "stored",
+                  cond: { $eq: ["$$stored.questionId", "$$incoming.questionId"] },
+                } } } },
+                in: {
+                  questionId: "$$incoming.questionId", detectedAt: savedAt,
+                  wordDelta: {
+                    $cond: [
+                      { $and: [
+                        { $gte: ["$$previous.savedAt", new Date(savedAt.getTime() - 15_000)] },
+                        { $lte: ["$$previous.savedAt", savedAt] },
+                      ] },
+                      { $subtract: [
+                        { $size: { $regexFindAll: { input: "$$incoming.value", regex: "\\S+" } } },
+                        { $size: { $regexFindAll: { input: { $ifNull: ["$$previous.value", ""] }, regex: "\\S+" } } },
+                      ] },
+                      0,
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      in: {
+        $slice: [{ $concatArrays: [
+          { $ifNull: ["$sameQuestionWordJumps", []] },
+          { $filter: { input: "$$changes", as: "change", cond: { $gte: ["$$change.wordDelta", 25] } } },
+        ] }, -50],
+      },
+    },
+  };
   const graceCutoff = new Date(Date.now() - EXAM_GRACE_PERIOD_SECONDS * 1000);
 
   const updated = await AttemptModel.findOneAndUpdate(
@@ -773,7 +837,16 @@ export async function autosaveAnswers(
                   cond: { $not: { $in: ["$$a.questionId", incomingObjectIds] } },
                 },
               },
-              incomingDocs,
+              incomingDocs.map((answer) => answer.value.startsWith("$")
+                ? { ...answer, value: { $literal: answer.value } }
+                : answer),
+            ],
+          },
+          sameQuestionWordJumps: {
+            $cond: [
+              { $in: ["writing", { $ifNull: ["$skills", []] }] },
+              wordJumpExpression,
+              "$sameQuestionWordJumps",
             ],
           },
         },
@@ -798,6 +871,7 @@ export async function autosaveAnswers(
     throw new BadRequestError("VALIDATION_ERROR", "Không thể lưu đáp án.");
   }
 
+  void touchUserLastActive(studentId);
   return {
     savedCount: deduped.size,
     serverRemainingSeconds: computeRemainingSeconds(updated.expiresAt),
@@ -815,15 +889,17 @@ export async function submitAttempt(
   }
 
   const graceDeadline = attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
-
-  if (Date.now() > graceDeadline) {
-    return finalizeAttempt(
-      attempt,
-      attempt.expiresAt,
-      "Bài thi đã được tự động nộp do hết thời gian làm bài.",
-      "expired"
-    );
-  }
-
-  return finalizeAttempt(attempt, new Date());
+  const hidden = await resolveHiddenAssignmentIdSetFromAttempts([attempt]);
+  const now = new Date();
+  const result = now.getTime() > graceDeadline
+    ? await finalizeAttempt(
+        attempt,
+        attempt.expiresAt,
+        "Bài thi đã được tự động nộp do hết thời gian làm bài.",
+        "expired"
+      )
+    : await finalizeAttempt(attempt, now);
+  return attempt.assignmentId && hidden.has(attempt.assignmentId.toString())
+    ? maskHiddenAttemptFields(result)
+    : result;
 }

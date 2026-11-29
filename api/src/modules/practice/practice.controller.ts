@@ -2,6 +2,7 @@ import { requireUser } from "../../common/middlewares/auth.middleware.js";
 import type { Request, Response } from "express";
 import { sendSuccess } from "../../common/utils/response.util.js";
 import * as practiceService from "./practice.service.js";
+import { getIndividualWeeklyReport as reportForStudent } from "./weekly-report.js";
 import type { CatalogQuery, HeatmapQuery, WeeklyReportParams, WeeklyReportQuery } from "./practice.validation.js";
 
 
@@ -35,6 +36,13 @@ export async function getClassWeeklyReport(req: Request, res: Response): Promise
   );
 
   sendSuccess(res, report);
+}
+
+export async function getIndividualWeeklyReport(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const { classId, studentId } = req.params as { classId: string; studentId: string };
+  const { weekStart } = req.query as WeeklyReportQuery;
+  sendSuccess(res, await reportForStudent(user, classId, studentId, weekStart));
 }
 
 export async function getClassWeeklyReportCsv(req: Request, res: Response): Promise<void> {

@@ -1,6 +1,8 @@
 import type { Server } from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import mongoose from "mongoose";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { app } from "./app.js";
+import { minioClient } from "./config/minio.js";
 
 let server: Server;
 let baseUrl: string;
@@ -23,13 +25,36 @@ afterAll(async () => {
 });
 
 describe("GET /api/health", () => {
-  it("returns a success envelope", async () => {
+  const originalDatabase = mongoose.connection.db;
+
+  afterEach(() => {
+    mongoose.connection.db = originalDatabase;
+    vi.restoreAllMocks();
+  });
+
+  it("pings MongoDB and checks the configured S3 bucket", async () => {
+    const ping = vi.fn().mockResolvedValue({ ok: 1 });
+    mongoose.connection.db = { admin: () => ({ ping }) } as unknown as typeof originalDatabase;
+    const bucketExists = vi.spyOn(minioClient, "bucketExists").mockResolvedValue(true);
     const response = await fetch(`${baseUrl}/api/health`);
-    const body = (await response.json()) as { success: boolean; data: { status: string } };
 
     expect(response.status).toBe(200);
-    expect(body.success).toBe(true);
-    expect(body.data.status).toBe("ok");
+    expect(await response.json()).toMatchObject({ success: true, data: { status: "ok", services: {
+      database: { status: "ok", latencyMs: expect.any(Number) },
+      storage: { status: "ok", latencyMs: expect.any(Number) },
+    } } });
+    expect(ping).toHaveBeenCalledOnce();
+    expect(bucketExists).toHaveBeenCalledOnce();
+  });
+
+  it("reports a degraded dependency without discarding the healthy probe", async () => {
+    mongoose.connection.db = { admin: () => ({ ping: vi.fn().mockRejectedValue(new Error("Unavailable")) }) } as unknown as typeof originalDatabase;
+    vi.spyOn(minioClient, "bucketExists").mockResolvedValue(true);
+    const response = await fetch(`${baseUrl}/api/health`);
+    expect(await response.json()).toMatchObject({ success: true, data: { status: "degraded", services: {
+      database: { status: "down", latencyMs: expect.any(Number) },
+      storage: { status: "ok", latencyMs: expect.any(Number) },
+    } } });
   });
 });
 

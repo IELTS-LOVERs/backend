@@ -10,6 +10,7 @@ export const CreateAssignmentSchema = z.object({
   body: z
     .object({
       examId: objectIdSchema("ID đề thi không hợp lệ"),
+      allowPractice: z.boolean().optional(),
       classId: objectIdSchema("ID lớp học không hợp lệ").optional(),
       studentId: objectIdSchema("ID học sinh không hợp lệ").optional(),
       deadline: z.iso.datetime().optional(),
@@ -48,7 +49,23 @@ export const UpdateAssignmentSchema = z.object({
     ),
 });
 
+export const BulkCreateAssignmentSchema = z.object({
+  body: z.object({
+    examId: objectIdSchema("ID đề thi không hợp lệ"),
+    allowPractice: z.boolean().optional(),
+    classIds: z
+      .array(objectIdSchema("ID lớp học không hợp lệ"))
+      .min(1, "Cần chọn ít nhất một lớp học")
+      .max(50, "Chỉ có thể giao tối đa 50 lớp mỗi lần"),
+    deadline: z.iso.datetime().optional(),
+    maxAttempts: z.coerce.number().int().min(1).max(10).optional().default(1),
+    shuffleQuestions: z.boolean().optional().default(false),
+    showScoreAfterSubmit: z.boolean().optional().default(true),
+  }),
+});
+
 export type CreateAssignmentBody = z.infer<typeof CreateAssignmentSchema>["body"];
+export type BulkCreateAssignmentBody = z.infer<typeof BulkCreateAssignmentSchema>["body"];
 export type UpdateAssignmentBody = z.infer<typeof UpdateAssignmentSchema>["body"];
 
 export const ListAssignmentsQuerySchema = z.object({

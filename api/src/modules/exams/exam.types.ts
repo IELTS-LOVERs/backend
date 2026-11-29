@@ -12,6 +12,8 @@ import type {
 } from "./exam.model.js";
 
 export interface ExamSummary {
+  difficulty?: "foundation" | "intermediate" | "advanced";
+  targetBandRange?: { min: number; max: number };
   id: string;
   title: string;
   durationMinutes: number;
@@ -27,6 +29,8 @@ export interface ExamSummary {
 }
 
 export interface ExamListItem {
+  difficulty?: ExamSummary["difficulty"];
+  targetBandRange?: ExamSummary["targetBandRange"];
   id: string;
   title: string;
   durationMinutes: number;
@@ -91,6 +95,8 @@ export interface ExamSectionDetail {
 }
 
 export interface ExamDetail {
+  difficulty?: ExamSummary["difficulty"];
+  targetBandRange?: ExamSummary["targetBandRange"];
   id: string;
   title: string;
   description: string | null;
@@ -149,6 +155,7 @@ export interface ListExamsFilters {
   type?: ExamKind;
   skill?: SkillType;
   collectionName?: string;
+  hasCollection?: "true" | "false";
   search?: string;
   sort?: ExamListSort;
   page: number;

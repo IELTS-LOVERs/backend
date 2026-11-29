@@ -23,6 +23,12 @@ import {
   presignMediaMap,
 } from "./attempt-candidate.builder.js";
 import { buildResultDetails, serializeScores } from "./attempt-grading.js";
+import { computeNextHalfBandGap, diagnoseAttemptPacing } from "./attempt-diagnostics.js";
+import {
+  isHiddenStudentAttempt,
+  maskHiddenAttemptFields,
+  resolveHiddenAssignmentIdSetFromAttempts,
+} from "./attempt-visibility.util.js";
 import { AttemptModel, type IAttempt } from "./attempt.model.js";
 import type {
   AttemptResult,
@@ -106,9 +112,7 @@ async function assertCanViewSubmittedAttempt(
     status?: string;
     deadline?: Date | null;
   } | null;
-  const showScore = !(
-    currentUser.role === "student" && assignment?.showScoreAfterSubmit === false
-  );
+  const showScore = !isHiddenStudentAttempt(currentUser.role, assignment);
 
   return { attempt, examIdRef, assignment, showScore };
 }
@@ -127,7 +131,7 @@ export async function getAttemptResult(
 
   const hasSnapshot = Boolean(attempt.resultDetails && attempt.resultDetails.length > 0);
   const projection = hasSnapshot
-    ? "createdBy title durationMinutes kind scoringMode postSubmissionResources status closeAt"
+    ? "createdBy title durationMinutes kind scoringMode bandConversion postSubmissionResources status closeAt sections.skill sections.part sections.title sections.questionGroups.questions._id"
     : "-sections.mediaIds";
   const populatedExam = await ExamModel.findById(examIdRef).select(projection).lean();
 
@@ -193,7 +197,7 @@ export async function getAttemptResult(
         )
       : undefined;
 
-  const examKind = (populatedExam.kind ?? "mock") as ExamKind;
+  const examKind = (attempt.examKind ?? populatedExam.kind ?? "mock") as ExamKind;
   const scoringMode =
     examKind === "practice"
       ? "raw"
@@ -269,6 +273,49 @@ export async function getAttemptResult(
     visibleScores.listeningBand = undefined;
     visibleScores.readingBand = undefined;
     visibleScores.overallBand = undefined;
+  }
+  const diagnostics: Pick<AttemptResult, "nextHalfBandGaps" | "sectionBreakdown" | "pacingDiagnosis"> = {};
+  if (showScore && objectiveDetails.length > 0) {
+    const detailsById = new Map(objectiveDetails.map((detail) => [detail.questionId, detail]));
+    diagnostics.sectionBreakdown = (populatedExam.sections ?? []).flatMap((section) => {
+      if (section.skill === "writing") return [];
+      const items = (section.questionGroups ?? []).flatMap((group) =>
+        (group.questions ?? []).flatMap((question) => {
+          const detail = detailsById.get(question._id?.toString() ?? "");
+          return detail ? [detail] : [];
+        })
+      );
+      if (!items.length) return [];
+      const correct = items.filter((item) => item.isCorrect).length;
+      const blank = items.filter((item) => !item.studentAnswer?.trim()).length;
+      return [{
+        skill: section.skill, part: section.part, title: section.title ?? "", total: items.length,
+        correct, wrong: Math.max(0, items.length - correct - blank), blank,
+        accuracyPct: Math.round(correct / items.length * 100),
+      }];
+    });
+    if (!rawMode) {
+      diagnostics.nextHalfBandGaps = (["listening", "reading"] as const).flatMap((skill) => {
+        const currentBand = visibleScores[`${skill}Band`];
+        const skillDetails = objectiveDetails.filter((detail) => detail.skill === skill);
+        if (currentBand == null || !skillDetails.length || skillDetails.some((detail) => (detail.points ?? 1) !== 1)) {
+          return [];
+        }
+        const gap = computeNextHalfBandGap({
+          skill, currentBand,
+          currentCorrect: skillDetails.filter((detail) => detail.isCorrect).length,
+          questionCount: skillDetails.length,
+          bandConversion: attempt.bandConversionSnapshot ?? populatedExam.bandConversion,
+        });
+        return gap ? [gap] : [];
+      });
+    }
+    if (durationSeconds !== undefined) {
+      diagnostics.pacingDiagnosis = diagnoseAttemptPacing({
+        durationSeconds, durationMinutes: populatedExam.durationMinutes,
+        questionCount: objectiveDetails.length, blankCount: blankCount ?? 0, wrongCount: wrongCount ?? 0,
+      });
+    }
   }
 
   const assignmentDoc = attempt.assignmentId as unknown as {
@@ -351,15 +398,18 @@ export async function getAttemptResult(
               ? {
                   score: review.task1.score,
                   comment: review.task1.comment ?? null,
+                  ...(review.task1.criteria ? { criteria: review.task1.criteria } : {}),
                 }
               : undefined,
             task2: review.task2
               ? {
                   score: review.task2.score,
                   comment: review.task2.comment ?? null,
+                  ...(review.task2.criteria ? { criteria: review.task2.criteria } : {}),
                 }
               : undefined,
             overallWritingScore: review.overallWritingScore,
+            ...(review.errorTags ? { errorTags: review.errorTags } : {}),
             generalFeedback: review.generalFeedback ?? null,
             teacherId: review.teacherId.toString(),
             createdAt: review.createdAt,
@@ -383,6 +433,7 @@ export async function getAttemptResult(
     maxAttempts: assignmentDoc?.maxAttempts ?? null,
     attemptsUsed,
     canRetake,
+    ...diagnostics,
   };
 }
 
@@ -406,16 +457,51 @@ export async function getMyAttempts(
     }
   }
 
-  if (query.examId) {
-    if (!/^[0-9a-fA-F]{24}$/.test(query.examId)) {
-      throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
-    }
-    filter.examId = new mongoose.Types.ObjectId(query.examId);
+  if (query.examId && !/^[0-9a-fA-F]{24}$/.test(query.examId)) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
+  }
+
+  if (query.examKind === "practice") {
+    filter.examKind = "practice";
+  } else if (query.examKind === "mock") {
+    filter.$or = [{ examKind: "mock" }, { examKind: { $exists: false } }];
+  }
+
+  if (query.skill) {
+    filter.skills = query.skill;
   }
 
   const page = query.page ?? 1;
   const limit = query.limit ?? 10;
   const skip = (page - 1) * limit;
+
+  if (query.search && query.search.trim().length > 0) {
+    const regex = new RegExp(escapeRegExp(query.search.trim()), "i");
+    const matchedExams = (await ExamModel.find({ title: regex })
+      .select("_id")
+      .lean()) as unknown as Array<{ _id: Types.ObjectId }>;
+    const matchedIds = matchedExams.map((e) => e._id);
+    if (matchedIds.length === 0) {
+      return {
+        items: [],
+        pagination: { total: 0, page, limit, totalPages: 1 },
+      };
+    }
+    if (query.examId) {
+      const hasMatch = matchedIds.some((id) => id.toString() === query.examId);
+      if (!hasMatch) {
+        return {
+          items: [],
+          pagination: { total: 0, page, limit, totalPages: 1 },
+        };
+      }
+      filter.examId = new mongoose.Types.ObjectId(query.examId);
+    } else {
+      filter.examId = { $in: matchedIds };
+    }
+  } else if (query.examId) {
+    filter.examId = new mongoose.Types.ObjectId(query.examId);
+  }
 
   const [total, attempts] = await Promise.all([
     AttemptModel.countDocuments(filter),
@@ -426,6 +512,7 @@ export async function getMyAttempts(
       .limit(limit),
   ]);
 
+  const hiddenAssignmentIds = await resolveHiddenAssignmentIdSetFromAttempts(attempts);
   const items: MyAttemptItem[] = attempts.map((attempt) => {
     const examDoc = attempt.examId as unknown as {
       _id: Types.ObjectId;
@@ -463,13 +550,17 @@ export async function getMyAttempts(
         }
       : null;
 
-    return {
+    const item: MyAttemptItem = {
       id: attempt._id.toString(),
       exam: examSummary,
       assignmentId: attempt.assignmentId ? attempt.assignmentId.toString() : null,
       startedAt: attempt.startedAt,
       expiresAt: attempt.expiresAt,
       submittedAt: attempt.submittedAt ?? null,
+      ...(attempt.isLateSubmission !== undefined ? { isLateSubmission: attempt.isLateSubmission } : {}),
+      ...(attempt.submittedAt && attempt.startedAt ? { durationSeconds: Math.max(0, Math.round(
+        (attempt.submittedAt.getTime() - attempt.startedAt.getTime()) / 1000
+      )) } : {}),
       status: attempt.status,
       scores: visibleScores,
       suspicious: attempt.suspicious,
@@ -485,6 +576,9 @@ export async function getMyAttempts(
       wrongCount: attempt.wrongCount,
       blankCount: attempt.blankCount,
     };
+    return item.assignmentId && hiddenAssignmentIds.has(item.assignmentId)
+      ? maskHiddenAttemptFields(item)
+      : item;
   });
 
   return {
@@ -641,38 +735,46 @@ export async function listSubmissions(
     });
   }
 
+  if (query.gradingStatus === "pending_writing") {
+    andClauses.push({ skills: "writing" });
+  }
+
   const filter = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
 
-  const [total, rawAttempts] = await Promise.all([
-    AttemptModel.countDocuments(filter),
-    AttemptModel.find(filter)
-      .select(
-        "_id studentId examId examKind scoringMode practiceMode skills startedAt submittedAt scores suspicious totalPoints questionCount correctCount wrongCount blankCount updatedAt"
-      )
-      .populate("studentId", "fullName email")
-      .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
-      .sort({ submittedAt: -1, createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean(),
-  ]);
-
-  const attemptIds = rawAttempts.map((a) => a._id);
-  const writingReviews =
-    attemptIds.length > 0
-      ? await WritingReviewModel.find({ attemptId: { $in: attemptIds } })
-          .select("attemptId")
-          .lean()
-      : [];
-  const gradedAttemptIds = new Set(writingReviews.map((r) => String(r.attemptId)));
-
-  const items: SubmissionListItem[] = rawAttempts.map((attempt) => {
-    const studentDoc = attempt.studentId as unknown as {
+  const mapAttemptToSubmissionItem = (
+    attempt: {
+      _id: Types.ObjectId;
+      studentId?: unknown;
+      examId?: unknown;
+      examKind?: ExamKind;
+      scoringMode?: "band" | "raw";
+      practiceMode?: "free" | "premium";
+      skills?: string[];
+      startedAt?: Date;
+      submittedAt?: Date | null;
+      scores?: {
+        listeningRaw?: number;
+        readingRaw?: number;
+        overallBand?: number;
+        listeningBand?: number;
+        readingBand?: number;
+        writingBand?: number;
+      };
+      suspicious?: boolean;
+      totalPoints?: number;
+      correctCount?: number;
+      wrongCount?: number;
+      blankCount?: number;
+      questionCount?: number;
+    },
+    writingGraded: boolean
+  ): SubmissionListItem => {
+    const studentDoc = attempt.studentId as {
       _id?: Types.ObjectId;
       fullName?: string;
       email?: string;
     } | null;
-    const examDoc = attempt.examId as unknown as {
+    const examDoc = attempt.examId as {
       _id?: Types.ObjectId;
       title?: string;
       kind?: ExamKind;
@@ -692,7 +794,7 @@ export async function listSubmissions(
             new Set((examDoc?.sections ?? []).map((s) => s.skill).filter(Boolean) as string[])
           );
     const partLabels = buildExamPartLabels(examDoc?.sections, examDoc?.curriculum?.part);
-    const startedAt = attempt.startedAt;
+    const startedAt = attempt.startedAt as Date;
     const submittedAt = attempt.submittedAt ?? null;
     const durationSeconds =
       startedAt && submittedAt
@@ -740,9 +842,145 @@ export async function listSubmissions(
       questionCount: attempt.questionCount,
       percentage,
       suspicious: Boolean(attempt.suspicious),
-      writingGraded: gradedAttemptIds.has(String(attempt._id)),
+      writingGraded,
     };
-  });
+  };
+
+  if (query.gradingStatus === "pending_writing" || query.gradingStatus === "graded") {
+    const postLookupMatch: Record<string, unknown> =
+      query.gradingStatus === "pending_writing"
+        ? { _reviews: { $size: 0 } }
+        : {
+            $or: [
+              { "_reviews.0": { $exists: true } },
+              { skills: { $ne: "writing" } },
+            ],
+          };
+
+    const [aggResult] = await AttemptModel.aggregate<{
+      metadata: Array<{ total: number }>;
+      items: Array<
+        Parameters<typeof mapAttemptToSubmissionItem>[0] & {
+          writingGraded?: boolean;
+        }
+      >;
+    }>([
+      { $match: filter },
+      {
+        $lookup: {
+          from: WritingReviewModel.collection.name,
+          localField: "_id",
+          foreignField: "attemptId",
+          as: "_reviews",
+        },
+      },
+      { $match: postLookupMatch },
+      {
+        $facet: {
+          metadata: [{ $count: "total" }],
+          items: [
+            { $sort: { submittedAt: -1, createdAt: -1 } },
+            { $skip: skip },
+            { $limit: limit },
+            {
+              $lookup: {
+                from: UserModel.collection.name,
+                localField: "studentId",
+                foreignField: "_id",
+                pipeline: [{ $project: { fullName: 1, email: 1 } }],
+                as: "_student",
+              },
+            },
+            {
+              $lookup: {
+                from: ExamModel.collection.name,
+                localField: "examId",
+                foreignField: "_id",
+                pipeline: [
+                  {
+                    $project: {
+                      title: 1,
+                      kind: 1,
+                      scoringMode: 1,
+                      "sections.skill": 1,
+                      "sections.part": 1,
+                      curriculum: 1,
+                    },
+                  },
+                ],
+                as: "_exam",
+              },
+            },
+            {
+              $project: {
+                _id: 1,
+                studentId: { $arrayElemAt: ["$_student", 0] },
+                examId: { $arrayElemAt: ["$_exam", 0] },
+                examKind: 1,
+                scoringMode: 1,
+                practiceMode: 1,
+                skills: 1,
+                startedAt: 1,
+                submittedAt: 1,
+                scores: 1,
+                suspicious: 1,
+                totalPoints: 1,
+                questionCount: 1,
+                correctCount: 1,
+                wrongCount: 1,
+                blankCount: 1,
+                updatedAt: 1,
+                writingGraded: { $gt: [{ $size: "$_reviews" }, 0] },
+              },
+            },
+          ],
+        },
+      },
+    ]);
+
+    const total = aggResult?.metadata?.[0]?.total ?? 0;
+    const items = (aggResult?.items ?? []).map((attempt) =>
+      mapAttemptToSubmissionItem(attempt, Boolean(attempt.writingGraded))
+    );
+
+    return {
+      items,
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit) || 1,
+    };
+  }
+
+  const [total, rawAttempts] = await Promise.all([
+    AttemptModel.countDocuments(filter),
+    AttemptModel.find(filter)
+      .select(
+        "_id studentId examId examKind scoringMode practiceMode skills startedAt submittedAt scores suspicious totalPoints questionCount correctCount wrongCount blankCount updatedAt"
+      )
+      .populate("studentId", "fullName email")
+      .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
+      .sort({ submittedAt: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+  ]);
+
+  const attemptIds = rawAttempts.map((a) => a._id);
+  const writingReviews =
+    attemptIds.length > 0
+      ? await WritingReviewModel.find({ attemptId: { $in: attemptIds } })
+          .select("attemptId")
+          .lean()
+      : [];
+  const gradedAttemptIds = new Set(writingReviews.map((r) => String(r.attemptId)));
+
+  const items: SubmissionListItem[] = rawAttempts.map((attempt) =>
+    mapAttemptToSubmissionItem(
+      attempt,
+      gradedAttemptIds.has(String(attempt._id))
+    )
+  );
 
   return {
     items,

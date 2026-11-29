@@ -6,6 +6,8 @@ import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { UserModel } from "../users/user.model.js";
+import * as classIntelligence from "./class-intelligence.js";
+import * as studentIntelligence from "./student-intelligence.js";
 import {
   getClassAnalytics,
   getExamAnalytics,
@@ -14,6 +16,14 @@ import {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  vi.spyOn(AttemptModel, "distinct").mockResolvedValue([] as never);
+  vi.spyOn(classIntelligence, "getClassIntelligence").mockResolvedValue({
+    assignmentSeries: [], weeklySeries: [], groupTypeBottlenecks: [], studentQuadrants: [],
+    targetBand: null, bandHistogram: [], writingCriteriaAverage: null, speakingAverage: null,
+  });
+  vi.spyOn(studentIntelligence, "getStudentIntelligence").mockImplementation(async (_id, _hidden, targetBand) => ({
+    targetBand, deltaFromTarget: null,
+  }) as never);
 });
 
 describe("getExamAnalytics", () => {
@@ -72,6 +82,32 @@ describe("getExamAnalytics", () => {
     ).rejects.toThrow(ForbiddenError);
   });
 
+  it("keeps all-blank items in the denominator and breaks Band ties with objective scores for D", async () => {
+    mockExam();
+    async function* attempts() {
+      for (const [index, points] of [16, 12, 14, 18, 11, 17].entries()) {
+        yield {
+          _id: new mongoose.Types.ObjectId(),
+          answers: [{ questionId: q1, value: index === 3 || index === 5 ? "London" : "Berlin" }],
+          scores: { overallBand: 6.5, listeningRaw: points },
+        };
+      }
+    }
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(), lean: vi.fn().mockReturnThis(), cursor: attempts,
+    } as never);
+    const result = await getExamAnalytics(examId.toString(), teacherId.toString(), "teacher");
+    expect(result.sections[0]).toMatchObject({ totalQuestions: 12, correct: 2 });
+    expect(result.sections[0].accuracy).toBeCloseTo(2 / 12);
+    expect(result.allQuestionsAnalysis).toEqual(expect.arrayContaining([
+      expect.objectContaining({ questionId: q2.toString(), blankRatePct: 100, accuracy: 0, totalSubmitted: 6 }),
+      expect.objectContaining({
+        questionId: q1.toString(), acceptedAnswer: "London", discriminationIndex: 1,
+        topWrongAnswer: { value: "Berlin", count: 4, pct: 66.7 },
+      }),
+    ]));
+  });
+
   it("aggregates section accuracy, hardest questions and band distribution", async () => {
     mockExam();
     async function* attemptCursor() {
@@ -104,7 +140,7 @@ describe("getExamAnalytics", () => {
     expect(result.sections).toHaveLength(1);
     expect(result.sections[0].answered).toBe(3);
     expect(result.sections[0].correct).toBe(2);
-    expect(result.sections[0].accuracy).toBeCloseTo(2 / 3);
+    expect(result.sections[0].accuracy).toBeCloseTo(2 / 4);
     expect(result.hardestQuestions[0].questionId).toBe(q1.toString());
     expect(result.bandDistribution).toEqual([
       { band: 6.5, count: 1 },
@@ -359,7 +395,7 @@ describe("getClassAnalytics", () => {
       "teacher"
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       class: { id: classId.toString(), name: "Empty Class", code: "EMPTY" },
       totalStudents: 0,
       classAverages: { listening: null, reading: null, writing: null, overall: null },
@@ -433,7 +469,7 @@ describe("getClassAnalytics", () => {
 describe("getStudentProgress", () => {
   const studentId = new mongoose.Types.ObjectId().toString();
 
-  it("forces the authenticated student id and computes delta against targetBand", async () => {
+  it("forces the authenticated student id and avoids claiming an overall gap from partial mocks", async () => {
     vi.spyOn(UserModel, "findById").mockReturnValueOnce({
       select: vi.fn().mockReturnValue({
         lean: vi.fn().mockResolvedValue({
@@ -484,7 +520,7 @@ describe("getStudentProgress", () => {
     expect(result.latest.overall).toBe(6.5);
     expect(result.latest.listening).toBe(6);
     expect(result.latest.reading).toBe(7);
-    expect(result.deltaFromTarget).toBe(-0.5);
+    expect(result.deltaFromTarget).toBeNull();
     expect(result.points).toHaveLength(2);
   });
 

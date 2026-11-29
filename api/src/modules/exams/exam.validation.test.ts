@@ -232,6 +232,12 @@ describe("ListExamsSchema", () => {
       expect(result.data.query.limit).toBe(5);
     }
   });
+
+  it("validates hasCollection boolean string enum", () => {
+    expect(ListExamsSchema.safeParse({ query: { hasCollection: "true" } }).success).toBe(true);
+    expect(ListExamsSchema.safeParse({ query: { hasCollection: "false" } }).success).toBe(true);
+    expect(ListExamsSchema.safeParse({ query: { hasCollection: "maybe" } }).success).toBe(false);
+  });
 });
 
 describe("QuestionGroupConfigSchema allowChangeAnswer", () => {

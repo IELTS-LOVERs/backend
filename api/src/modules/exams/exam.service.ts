@@ -202,6 +202,8 @@ export function applyExamMetadataFields(
   if (data.isPremium !== undefined) {
     exam.isPremium = data.isPremium;
   }
+  if (data.difficulty !== undefined) exam.difficulty = data.difficulty ?? undefined;
+  if (data.targetBandRange !== undefined) exam.targetBandRange = data.targetBandRange ?? undefined;
   if (resolved.scoring.shouldRecomputeScoring) {
     exam.scoringMode = resolved.scoring.nextScoringMode;
     exam.bandConversion = resolved.scoring.nextBandConversion;
@@ -242,6 +244,8 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
     disableTextSelection: data.disableTextSelection ?? false,
     listeningAudioMediaId: toSafeObjectId(data.listeningAudioMediaId),
     isPremium: data.isPremium ?? false,
+    ...(data.difficulty ? { difficulty: data.difficulty } : {}),
+    ...(data.targetBandRange ? { targetBandRange: data.targetBandRange } : {}),
     curriculum: mapCurriculumInput(data.curriculum),
     postSubmissionResources: mapResourcesInput(data.postSubmissionResources),
     durationMinutes: data.durationMinutes,
@@ -262,6 +266,8 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
     bandConversion: exam.bandConversion,
     disableTextSelection: exam.disableTextSelection ?? false,
     isPremium: exam.isPremium ?? false,
+    ...(exam.difficulty ? { difficulty: exam.difficulty } : {}),
+    ...(exam.targetBandRange ? { targetBandRange: exam.targetBandRange } : {}),
     curriculum: exam.curriculum,
     sectionsCount: exam.sections.length,
     type: exam.kind,
@@ -285,6 +291,7 @@ export async function list(
     type,
     skill,
     collectionName,
+    hasCollection,
     search,
     sort,
     page,
@@ -310,6 +317,17 @@ export async function list(
   const and: Array<Record<string, unknown>> = [];
   if (collectionName?.trim()) {
     and.push(buildCollectionFilter(collectionName));
+  }
+  if (hasCollection === "true") {
+    and.push({ "curriculum.collectionName": { $exists: true, $nin: [null, ""] } });
+  } else if (hasCollection === "false") {
+    and.push({
+      $or: [
+        { "curriculum.collectionName": { $exists: false } },
+        { "curriculum.collectionName": null },
+        { "curriculum.collectionName": "" },
+      ],
+    });
   }
   if (search?.trim()) {
     const matcher = new RegExp(escapeRegExp(search.trim()), "i");
@@ -395,6 +413,8 @@ export async function list(
             : exam.scoringMode ?? "band",
         bandConversion: exam.kind === "practice" ? undefined : exam.bandConversion,
         isPremium: exam.isPremium ?? false,
+        ...(exam.difficulty ? { difficulty: exam.difficulty } : {}),
+        ...(exam.targetBandRange ? { targetBandRange: exam.targetBandRange } : {}),
         curriculum: exam.curriculum,
         sectionsCount: exam.sections?.length ?? 0,
         skills: collectExamSkills(exam.sections),
@@ -513,6 +533,8 @@ export async function getById(
       ? toCandidateMediaItem(exam.listeningAudioMediaId, mediaUrlMap)
       : null,
     isPremium: exam.isPremium ?? false,
+    ...(exam.difficulty ? { difficulty: exam.difficulty } : {}),
+    ...(exam.targetBandRange ? { targetBandRange: exam.targetBandRange } : {}),
     bandConversionDefaults: {
       listening: defaultThresholdsForSkill("listening"),
       readingAcademic: defaultThresholdsForSkill("reading", "academic"),
