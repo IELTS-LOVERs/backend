@@ -25,6 +25,13 @@ export interface ClassSummary {
   description: string | null;
   studentsCount: number;
   assignmentsCount?: number;
+  targetBand?: number;
+  level?: string;
+  schedule?: IClass["schedule"];
+  startDate?: Date;
+  endDate?: Date;
+  status?: IClass["status"];
+  lastActivityAt?: Date;
 }
 
 export interface StudentSummary {
@@ -83,6 +90,13 @@ function serializeSummary(cls: IClass): ClassSummary {
     code: cls.code,
     description: cls.description ?? null,
     studentsCount: cls.students.length,
+    ...(cls.targetBand === undefined ? {} : { targetBand: cls.targetBand }),
+    ...(cls.level === undefined ? {} : { level: cls.level }),
+    ...(cls.schedule === undefined ? {} : { schedule: cls.schedule }),
+    ...(cls.startDate === undefined ? {} : { startDate: cls.startDate }),
+    ...(cls.endDate === undefined ? {} : { endDate: cls.endDate }),
+    ...(cls.status === undefined ? {} : { status: cls.status }),
+    ...(cls.lastActivityAt === undefined ? {} : { lastActivityAt: cls.lastActivityAt }),
   };
 }
 
@@ -101,6 +115,12 @@ export async function createClass(
     name: data.name,
     code,
     description: data.description,
+    ...(data.targetBand != null ? { targetBand: data.targetBand } : {}),
+    ...(data.level != null ? { level: data.level } : {}),
+    ...(data.schedule != null ? { schedule: data.schedule } : {}),
+    ...(data.startDate ? { startDate: new Date(data.startDate) } : {}),
+    ...(data.endDate ? { endDate: new Date(data.endDate) } : {}),
+    ...(data.status ? { status: data.status } : {}),
     teacherId: new mongoose.Types.ObjectId(teacherId),
     students: [],
   });
@@ -278,6 +298,17 @@ export async function updateClass(
   if (data.description !== undefined) {
     cls.description = data.description;
   }
+  if (data.targetBand !== undefined) cls.targetBand = data.targetBand ?? undefined;
+  if (data.level !== undefined) cls.level = data.level ?? undefined;
+  if (data.schedule !== undefined) {
+    cls.schedule = data.schedule ? {
+      ...data.schedule,
+      nextSessionAt: data.schedule.nextSessionAt ? new Date(data.schedule.nextSessionAt) : undefined,
+    } : undefined;
+  }
+  if (data.startDate !== undefined) cls.startDate = data.startDate ? new Date(data.startDate) : undefined;
+  if (data.endDate !== undefined) cls.endDate = data.endDate ? new Date(data.endDate) : undefined;
+  if (data.status !== undefined) cls.status = data.status;
 
   await cls.save();
 

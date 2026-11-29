@@ -59,6 +59,9 @@ export const GetMyAttemptsSchema = z.object({
       )
       .optional(),
     examId: objectIdSchema.optional(),
+    examKind: z.enum(["practice", "mock"]).optional(),
+    skill: z.enum(["listening", "reading", "writing"]).optional(),
+    search: z.string().trim().max(120).optional(),
   }),
 });
 
@@ -71,6 +74,7 @@ export const ListSubmissionsSchema = z.object({
     examKind: z.enum(["practice", "mock"]).optional(),
     skill: z.enum(["listening", "reading", "writing"]).optional(),
     suspicious: z.enum(["true", "false"]).optional(),
+    gradingStatus: z.enum(["all", "pending_writing", "graded"]).optional(),
     studentId: objectIdSchema.optional(),
     examId: objectIdSchema.optional(),
   }),

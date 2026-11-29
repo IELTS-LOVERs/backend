@@ -4,6 +4,7 @@ import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as assignmentController from "./assignment.controller.js";
 import {
+  BulkCreateAssignmentSchema,
   CreateAssignmentSchema,
   ListAssignmentsQuerySchema,
   MyAssignmentsQuerySchema,
@@ -18,6 +19,13 @@ router.get(
   requireRoles("teacher", "admin"),
   validate(ListAssignmentsQuerySchema),
   assignmentController.getAssignments
+);
+router.post(
+  "/bulk",
+  authenticate,
+  requireRoles("teacher", "admin"),
+  validate(BulkCreateAssignmentSchema),
+  assignmentController.bulkCreateAssignments
 );
 router.post(
   "/",

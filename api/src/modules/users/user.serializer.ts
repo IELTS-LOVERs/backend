@@ -9,6 +9,7 @@ export function toSafeUser(user: IUser) {
     phone: user.phone ?? null,
     role: user.role,
     targetBand: user.targetBand ?? null,
+    examDate: user.examDate ?? null,
     status: user.status,
     accountTier: user.accountTier ?? "free",
     approvedAt: user.approvedAt ?? null,

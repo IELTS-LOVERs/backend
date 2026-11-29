@@ -2,8 +2,13 @@ import type { Types } from "mongoose";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
 import { csvEscape } from "../../common/utils/csv.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
-import { AttemptModel } from "../attempts/attempt.model.js";
+import { AttemptModel, OUTCOME_EXCLUDED_REVIEW_STATUSES } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
+import { getStudentIntelligence, summarizeMastery } from "../analytics/student-intelligence.js";
+import { WritingReviewModel } from "../grading/writing-review.model.js";
+import { serializeSpeakingEvaluation } from "../speaking/speaking.routes.js";
+import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
+import { UserModel } from "../users/user.model.js";
 import {
   addDays,
   deriveDailyPracticeStatus,
@@ -143,6 +148,7 @@ export async function getClassWeeklyReport(
       ? await AttemptModel.find({
           studentId: { $in: studentIds },
           status: { $in: ["submitted", "expired"] },
+          "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
           $or: [
             { submittedAt: { $gte: startUtc, $lte: endUtc } },
             { assignmentId: { $in: assignmentIds } },
@@ -318,6 +324,111 @@ export async function getClassWeeklyReport(
       assignmentsCompleted: totalCompletedAll,
       completionRate: totalsCompletionRate,
     },
+  };
+}
+
+export async function getIndividualWeeklyReport(
+  currentUser: { id: string; role: string }, classId: string, studentId: string, weekStart?: string
+) {
+  const report = await getClassWeeklyReport(currentUser, classId, weekStart, studentId);
+  const learner = report.students[0];
+  if (!learner) throw new NotFoundError("Học viên không thuộc lớp học này.");
+  const period = { $gte: vnDayStartUtc(report.week.from), $lte: vnDayEndUtc(report.week.to) };
+  const [student, clsMeta, attempts, speaking, intelligence] = await Promise.all([
+    UserModel.findById(studentId).select("targetBand examDate").lean(),
+    ClassModel.findById(classId)
+      .select("teacherId")
+      .populate<{ teacherId?: { fullName?: string } }>("teacherId", "fullName")
+      .lean(),
+    AttemptModel.find({
+      studentId, status: { $in: ["submitted", "expired"] }, submittedAt: period,
+      "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
+    }).select("_id assignmentId status isLateSubmission submittedAt resultDetails")
+      .populate("assignmentId", "classId studentId deadline").sort({ submittedAt: -1, _id: -1 }).lean(),
+    SpeakingEvaluationModel.findOne({ classId, studentId, evaluatedAt: period })
+      .sort({ evaluatedAt: -1, _id: -1 }).lean(),
+    getStudentIntelligence(studentId, [], null),
+  ]);
+  const writing = attempts.length ? await WritingReviewModel.findOne({
+    attemptId: { $in: attempts.map((attempt) => attempt._id) },
+  }).sort({ gradedAt: -1, updatedAt: -1 }).select("overallWritingScore generalFeedback").lean() : null;
+  const groups = new Map<string, Parameters<typeof summarizeMastery>[0]>();
+  const lateAssignments = new Set<string>();
+  for (const attempt of attempts) {
+    const assignment = attempt.assignmentId as unknown as {
+      _id: Types.ObjectId; classId?: Types.ObjectId; studentId?: Types.ObjectId; deadline?: Date;
+    } | null;
+    if (assignment && (assignment.classId?.toString() === classId || assignment.studentId?.toString() === studentId)
+      && (attempt.status === "expired" || attempt.isLateSubmission
+        || (attempt.submittedAt && assignment.deadline && attempt.submittedAt > assignment.deadline))) {
+      lateAssignments.add(assignment._id.toString());
+    }
+    for (const detail of attempt.resultDetails ?? []) {
+      if (!detail.groupType || (detail.skill !== "listening" && detail.skill !== "reading")) continue;
+      const key = `${detail.skill}:${detail.groupType}`;
+      const group = groups.get(key) ?? {
+        skill: detail.skill, groupType: detail.groupType, totalQuestions: 0, correctCount: 0, wrongCount: 0, blankCount: 0, recent: [],
+      };
+      group.totalQuestions += 1;
+      if (!detail.studentAnswer?.trim()) group.blankCount += 1;
+      else if (detail.isCorrect) group.correctCount += 1;
+      else group.wrongCount += 1;
+      if (group.recent.length < 10) group.recent.push(detail.isCorrect ? 1 : 0);
+      groups.set(key, group);
+    }
+  }
+  const weakestGroupType = [...groups.values()].map(summarizeMastery)
+    .filter((group) => group.masteryStatus === "bottleneck")
+    .sort((a, b) => a.accuracyPct - b.accuracyPct || b.totalQuestions - a.totalQuestions)[0] ?? null;
+
+  const teacherName = clsMeta?.teacherId?.fullName ?? undefined;
+  const rollingSkills = intelligence.rollingMockBand;
+  const recentWritingFeedback = writing?.generalFeedback ?? null;
+  const speakingEvaluation = speaking
+    ? {
+        ...serializeSpeakingEvaluation(speaking),
+        className: report.class.name,
+        ...(teacherName ? { teacherName } : {}),
+      }
+    : null;
+
+  const formatShortDate = (isoDate: string) => {
+    const [, month, day] = isoDate.split("-");
+    return day && month ? `${day}/${month}` : isoDate;
+  };
+  const skillsSummary = [
+    typeof rollingSkills.listening === "number" ? `L ${rollingSkills.listening}` : null,
+    typeof rollingSkills.reading === "number" ? `R ${rollingSkills.reading}` : null,
+    typeof rollingSkills.writing === "number" ? `W ${rollingSkills.writing}` : null,
+    typeof rollingSkills.speaking === "number" ? `S ${rollingSkills.speaking}` : null,
+  ].filter(Boolean).join(" · ");
+  const zaloPlainTextSummary = [
+    `Báo cáo tuần · ${learner.student.fullName}`,
+    `${report.class.name} · ${formatShortDate(report.week.from)} – ${formatShortDate(report.week.to)}`,
+    `Đã nộp ${learner.assignmentsCompleted}/${learner.assignmentsDue} bài · Luyện tập ${learner.practiceAttempts} lượt${learner.practiceAccuracy !== null ? ` (${learner.practiceAccuracy}%)` : ""}`,
+    skillsSummary ? `Phong độ gần đây: ${skillsSummary}` : null,
+    weakestGroupType ? `Dạng cần luyện: ${weakestGroupType.groupType} (${weakestGroupType.accuracyPct}%)` : null,
+    recentWritingFeedback ? `Writing: ${recentWritingFeedback}` : null,
+    speakingEvaluation
+      ? `Speaking Band ${speakingEvaluation.overallBand}${speakingEvaluation.nextFocus ? ` — ${speakingEvaluation.nextFocus}` : ""}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  return {
+    class: report.class, week: report.week, ...learner,
+    teacherName,
+    rollingSkills,
+    targetBand: student?.targetBand ?? null, examDate: student?.examDate ?? null,
+    lateCount: lateAssignments.size, writingBand: writing?.overallWritingScore ?? null,
+    writingFeedback: recentWritingFeedback,
+    recentWritingFeedback,
+    speakingBand: speaking?.overallBand ?? null,
+    speakingEvaluation,
+    nextFocus: speaking?.nextFocus ?? null, weakestGroupType,
+    suggestedPractice: weakestGroupType ? { skill: weakestGroupType.skill, questionType: weakestGroupType.groupType } : null,
+    zaloPlainTextSummary,
   };
 }
 

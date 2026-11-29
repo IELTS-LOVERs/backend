@@ -3,12 +3,27 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
+import { CollectionModel } from "../collections/collection.model.js";
 import { ExamModel } from "../exams/exam.model.js";
+import { MediaModel } from "../media/media.model.js";
+import { QuestionModel } from "../questions/question.model.js";
+import { UserModel } from "../users/user.model.js";
+import { getAdminOperations, getTeacherIntelligence } from "./dashboard-intelligence.js";
 import {
   calculateAverageBand,
+  getAdminDashboard,
+  getMaterialsSummary,
   getStudentDashboard,
   getTeacherDashboard,
 } from "./dashboard.service.js";
+
+vi.mock("../analytics/student-intelligence.js", () => ({
+  getStudentIntelligence: vi.fn().mockResolvedValue({}),
+}));
+vi.mock("./dashboard-intelligence.js", () => ({
+  getTeacherIntelligence: vi.fn().mockResolvedValue({}),
+  getAdminOperations: vi.fn().mockResolvedValue({}),
+}));
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -55,6 +70,10 @@ describe("getStudentDashboard", () => {
   const assign3Id = new mongoose.Types.ObjectId();
 
   it("computes averageBand via aggregate with ObjectId cast and excludes expired from upcomingAssignments", async () => {
+    vi.spyOn(AttemptModel, "distinct").mockResolvedValueOnce([] as never);
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(), lean: vi.fn().mockResolvedValue(null),
+    } as never);
     vi.spyOn(ClassModel, "find").mockReturnValueOnce({
       select: vi.fn().mockResolvedValue([{ _id: classId }]),
     } as never);
@@ -94,7 +113,7 @@ describe("getStudentDashboard", () => {
       skip: vi.fn().mockReturnThis(),
       limit: vi.fn().mockResolvedValue([]),
     };
-    vi.spyOn(AttemptModel, "find").mockImplementation((filter) => {
+    const attemptFindSpy = vi.spyOn(AttemptModel, "find").mockImplementation((filter) => {
       const f = filter as Record<string, unknown>;
       if ("$or" in f) {
         return {
@@ -139,6 +158,9 @@ describe("getStudentDashboard", () => {
     const matchStage = capturedAggPipeline[0].$match as Record<string, unknown>;
     expect(matchStage.studentId).toBeInstanceOf(mongoose.Types.ObjectId);
     expect((matchStage.studentId as mongoose.Types.ObjectId).toString()).toBe(studentId);
+    expect(attemptFindSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ status: { $in: ["submitted", "expired"] } })
+    );
   });
 });
 
@@ -238,6 +260,8 @@ describe("getTeacherDashboard", () => {
       { status: { $in: ["submitted", "expired"] } },
       { "scores.overallBand": { $ne: null } },
       { $or: [{ examKind: "mock" }, { examKind: { $exists: false } }] },
+      { scoringMode: { $ne: "raw" } },
+      { "antiCheatReview.status": { $nin: ["confirmed_violation", "retake_required"] } },
       {
         $or: [
           { studentId: { $in: [studentId] } },
@@ -316,5 +340,121 @@ describe("getTeacherDashboard", () => {
     expect(facetStage.items).toEqual(
       expect.arrayContaining([{ $skip: 0 }, { $limit: 5 }])
     );
+  });
+});
+
+describe("getMaterialsSummary", () => {
+  const teacherId = new mongoose.Types.ObjectId().toString();
+
+  it("scopes counts by createdBy / uploadedBy + confirmed for teachers and unscoped for admin", async () => {
+    const examSpy = vi
+      .spyOn(ExamModel, "countDocuments")
+      .mockResolvedValueOnce(4 as never)
+      .mockResolvedValueOnce(9 as never);
+    const questionSpy = vi
+      .spyOn(QuestionModel, "countDocuments")
+      .mockResolvedValueOnce(15 as never);
+    const collectionSpy = vi
+      .spyOn(CollectionModel, "countDocuments")
+      .mockResolvedValueOnce(3 as never);
+    const mediaSpy = vi
+      .spyOn(MediaModel, "countDocuments")
+      .mockResolvedValueOnce(7 as never);
+
+    const teacherRes = await getMaterialsSummary(teacherId, "teacher");
+    expect(teacherRes).toEqual({
+      examsCount: 4,
+      practicesCount: 9,
+      questionsCount: 15,
+      collectionsCount: 3,
+      mediaCount: 7,
+    });
+    expect(examSpy).toHaveBeenNthCalledWith(1, {
+      createdBy: teacherId,
+      $or: [{ kind: "mock" }, { kind: { $exists: false } }],
+    });
+    expect(examSpy).toHaveBeenNthCalledWith(2, {
+      createdBy: teacherId,
+      kind: "practice",
+    });
+    expect(questionSpy).toHaveBeenCalledWith({ createdBy: teacherId });
+    expect(collectionSpy).toHaveBeenCalledWith({ createdBy: teacherId });
+    expect(mediaSpy).toHaveBeenCalledWith({
+      uploadedBy: teacherId,
+      status: "confirmed",
+    });
+
+    vi.clearAllMocks();
+    vi.spyOn(ExamModel, "countDocuments")
+      .mockResolvedValueOnce(10 as never)
+      .mockResolvedValueOnce(20 as never);
+    vi.spyOn(QuestionModel, "countDocuments").mockResolvedValueOnce(30 as never);
+    vi.spyOn(CollectionModel, "countDocuments").mockResolvedValueOnce(5 as never);
+    vi.spyOn(MediaModel, "countDocuments").mockResolvedValueOnce(12 as never);
+
+    const adminRes = await getMaterialsSummary("admin-1", "admin");
+    expect(adminRes.examsCount).toBe(10);
+    expect(QuestionModel.countDocuments).toHaveBeenCalledWith({});
+    expect(CollectionModel.countDocuments).toHaveBeenCalledWith({});
+    expect(MediaModel.countDocuments).toHaveBeenCalledWith({ status: "confirmed" });
+  });
+});
+
+describe("getAdminDashboard", () => {
+  it("adds operational health to the admin projection without building the teacher cockpit", async () => {
+    vi.mocked(getTeacherIntelligence).mockClear();
+    vi.mocked(getAdminOperations).mockClear();
+    const adminId = new mongoose.Types.ObjectId().toString();
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+    vi.spyOn(AttemptModel, "aggregate").mockResolvedValueOnce([
+      { _id: null, averageBand: 7.2 },
+    ] as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnThis(),
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([]),
+    } as never);
+
+    const userCountSpy = vi
+      .spyOn(UserModel, "countDocuments")
+      .mockResolvedValueOnce(50 as never) // totalUsers
+      .mockResolvedValueOnce(4 as never) // pendingUsersCount
+      .mockResolvedValueOnce(42 as never) // activeUsersCount
+      .mockResolvedValueOnce(6 as never) // teachersCount
+      .mockResolvedValueOnce(43 as never); // studentsCount
+    const suspiciousSpy = vi
+      .spyOn(AttemptModel, "countDocuments")
+      .mockResolvedValueOnce(3 as never);
+
+    const result = await getAdminDashboard(adminId);
+    expect(getAdminOperations).toHaveBeenCalledOnce();
+    expect(getTeacherIntelligence).not.toHaveBeenCalled();
+
+    expect(result).toMatchObject({
+      totalClasses: 0,
+      totalStudents: 0,
+      pendingGradingCount: 0,
+      averageScore: 7.2,
+      recentSubmissions: [],
+      totalUsers: 50,
+      pendingUsersCount: 4,
+      activeUsersCount: 42,
+      teachersCount: 6,
+      studentsCount: 43,
+      suspiciousAttemptsCount: 3,
+    });
+    expect(userCountSpy).toHaveBeenNthCalledWith(1, {});
+    expect(userCountSpy).toHaveBeenNthCalledWith(2, { status: "pending" });
+    expect(userCountSpy).toHaveBeenNthCalledWith(3, { status: "active" });
+    expect(userCountSpy).toHaveBeenNthCalledWith(4, { role: "teacher" });
+    expect(userCountSpy).toHaveBeenNthCalledWith(5, { role: "student" });
+    expect(suspiciousSpy).toHaveBeenCalledWith({ suspicious: true });
   });
 });

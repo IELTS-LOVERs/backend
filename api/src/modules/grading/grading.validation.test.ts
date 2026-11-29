@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { GradeWritingSchema } from "./grading.validation.js";
+import { GradeWritingSchema, PendingGradingQuerySchema } from "./grading.validation.js";
 
 function validPayload() {
   return {
@@ -128,5 +128,47 @@ describe("GradeWritingSchema", () => {
     if (!result.success) {
       expect(result.error.issues[0].message).toBe("Phải nhập điểm cho ít nhất một Task Writing");
     }
+  });
+});
+
+describe("PendingGradingQuerySchema", () => {
+  it("accepts empty query and valid optional filters", () => {
+    expect(PendingGradingQuerySchema.safeParse({ query: {} }).success).toBe(true);
+
+    const valid = PendingGradingQuerySchema.safeParse({
+      query: {
+        page: "2",
+        limit: "25",
+        classId: "66e8601c262f3b9200000002",
+        examId: "66e8641c262f3b9200000004",
+        search: "  Alice  ",
+        suspicious: "true",
+      },
+    });
+    expect(valid.success).toBe(true);
+    if (valid.success) {
+      expect(valid.data.query.page).toBe(2);
+      expect(valid.data.query.limit).toBe(25);
+      expect(valid.data.query.search).toBe("Alice");
+      expect(valid.data.query.suspicious).toBe("true");
+    }
+  });
+
+  it("rejects invalid classId, examId, suspicious, limit, and oversized search", () => {
+    expect(
+      PendingGradingQuerySchema.safeParse({ query: { classId: "bad-id" } }).success
+    ).toBe(false);
+    expect(
+      PendingGradingQuerySchema.safeParse({ query: { examId: "bad-id" } }).success
+    ).toBe(false);
+    expect(
+      PendingGradingQuerySchema.safeParse({ query: { suspicious: "yes" } }).success
+    ).toBe(false);
+    expect(
+      PendingGradingQuerySchema.safeParse({ query: { limit: "101" } }).success
+    ).toBe(false);
+    expect(
+      PendingGradingQuerySchema.safeParse({ query: { search: "a".repeat(121) } }).success
+    ).toBe(false);
   });
 });

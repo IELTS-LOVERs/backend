@@ -1,16 +1,24 @@
 import mongoose, { type Types } from "mongoose";
 import { getTeacherAttemptScope } from "../../common/utils/attempt-access.util.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
-import { AttemptModel } from "../attempts/attempt.model.js";
+import { AttemptModel, OUTCOME_EXCLUDED_REVIEW_STATUSES } from "../attempts/attempt.model.js";
+import { resolveHiddenAssignmentIdsForStudent } from "../attempts/attempt-visibility.util.js";
 import { getMyAttempts, type MyAttemptItem } from "../attempts/attempt.service.js";
 import {
   getMyAssignments,
   type MyAssignment,
 } from "../assignments/assignment.service.js";
 import { ClassModel } from "../classes/class.model.js";
+import { CollectionModel } from "../collections/collection.model.js";
+import { ExamModel } from "../exams/exam.model.js";
 import { getPendingWritingSubmissions } from "../grading/grading.service.js";
+import { MediaModel } from "../media/media.model.js";
+import { QuestionModel } from "../questions/question.model.js";
+import { UserModel } from "../users/user.model.js";
+import { getStudentIntelligence } from "../analytics/student-intelligence.js";
+import { getAdminOperations, getTeacherIntelligence, type DashboardClass } from "./dashboard-intelligence.js";
 
-export interface StudentDashboardStats {
+export interface StudentDashboardStats extends Partial<Awaited<ReturnType<typeof getStudentIntelligence>>> {
   assignedCount: number;
   inProgressCount: number;
   submittedCount: number;
@@ -38,12 +46,30 @@ export interface TeacherRecentSubmission {
   percentage?: number;
 }
 
-export interface TeacherDashboardStats {
+export interface TeacherDashboardStats extends Partial<Awaited<ReturnType<typeof getTeacherIntelligence>>> {
   totalClasses: number;
   totalStudents: number;
   pendingGradingCount: number;
   averageScore: number | null;
   recentSubmissions: TeacherRecentSubmission[];
+}
+
+export interface MaterialsSummary {
+  examsCount: number;
+  practicesCount: number;
+  questionsCount: number;
+  collectionsCount: number;
+  mediaCount: number;
+}
+
+export interface AdminDashboardStats extends TeacherDashboardStats {
+  totalUsers: number;
+  pendingUsersCount: number;
+  activeUsersCount: number;
+  teachersCount: number;
+  studentsCount: number;
+  suspiciousAttemptsCount: number;
+  operationsHealth?: Awaited<ReturnType<typeof getAdminOperations>>;
 }
 
 /**
@@ -71,8 +97,10 @@ export async function getStudentDashboard(
   const studentObjectId = /^[0-9a-fA-F]{24}$/.test(studentId)
     ? new mongoose.Types.ObjectId(studentId)
     : studentId;
+  const hiddenIds = await resolveHiddenAssignmentIdsForStudent(studentId);
+  const hiddenAssignmentIds = hiddenIds.map((id) => new mongoose.Types.ObjectId(id));
 
-  const [assignments, inProgressCount, submittedCount, scoreAggResult, recentResult] =
+  const [assignments, inProgressCount, submittedCount, scoreAggResult, recentResult, student] =
     await Promise.all([
       getMyAssignments(studentId),
       AttemptModel.countDocuments({ studentId, status: "in_progress" }),
@@ -81,8 +109,11 @@ export async function getStudentDashboard(
         {
           $match: {
             studentId: studentObjectId,
+            assignmentId: { $nin: hiddenAssignmentIds },
             status: { $in: ["submitted", "expired"] },
             "scores.overallBand": { $ne: null },
+            scoringMode: { $ne: "raw" },
+            "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
             $or: [{ examKind: "mock" }, { examKind: { $exists: false } }],
           },
         },
@@ -93,8 +124,10 @@ export async function getStudentDashboard(
           },
         },
       ]),
-      getMyAttempts(studentId, { page: 1, limit: 5 }),
+      getMyAttempts(studentId, { page: 1, limit: 5, status: "submitted,expired" }),
+      UserModel.findById(studentId).select("targetBand examDate").lean(),
     ]);
+  const intelligence = await getStudentIntelligence(studentId, hiddenIds, student?.targetBand ?? null, student?.examDate);
 
   const assignedCount = assignments.filter(
     (item) => item.submissionStatus === "not_started"
@@ -112,6 +145,8 @@ export async function getStudentDashboard(
         item.submissionStatus === "not_started" ||
         item.submissionStatus === "in_progress"
     )
+    .filter((item) => !item.deadline || item.deadline.getTime() >= Date.now())
+    .sort((a, b) => (a.deadline?.getTime() ?? Infinity) - (b.deadline?.getTime() ?? Infinity))
     .slice(0, 5);
 
   return {
@@ -121,24 +156,30 @@ export async function getStudentDashboard(
     averageBand,
     recentAttempts: recentResult.items,
     upcomingAssignments,
+    ...intelligence,
   };
 }
 
-export async function getTeacherDashboard(
+async function getDashboardSubmissionSummary(
   userId: string,
-  role: string
+  role: string,
+  classId?: string,
+  includeTeacherIntelligence = false
 ): Promise<TeacherDashboardStats> {
   const isAdmin = role === "admin";
-  const classFilter = isAdmin ? {} : { teacherId: userId };
+  const classFilter = {
+    ...(isAdmin ? {} : { teacherId: userId }),
+    ...(classId ? { _id: classId, status: { $ne: "archived" as const } } : {}),
+  };
 
   const classesPromise = ClassModel.find(classFilter)
-    .select("_id students")
-    .lean() as Promise<Array<{ _id: Types.ObjectId; students?: Types.ObjectId[] }>>;
+    .select("_id students name code schedule targetBand status createdAt")
+    .lean<DashboardClass[]>();
 
   const [classes, scope, pendingGradingResult] = await Promise.all([
     classesPromise,
     isAdmin ? Promise.resolve(null) : getTeacherAttemptScope(userId),
-    getPendingWritingSubmissions(userId, role, { page: 1, limit: 5 }),
+    getPendingWritingSubmissions(userId, role, { page: 1, limit: 5, ...(classId ? { classId } : {}) }),
   ]);
 
   const totalClasses = classes.length;
@@ -152,14 +193,18 @@ export async function getTeacherDashboard(
   }
   const totalStudents = studentIdSet.size;
   const pendingGradingCount = pendingGradingResult.totalPending;
+  const loadIntelligence = (attemptScope: Record<string, unknown>) => includeTeacherIntelligence
+    ? getTeacherIntelligence(classes.filter((cls) => cls.status !== "archived"), isAdmin ? undefined : userId, classId, attemptScope)
+    : undefined;
 
-  if (!isAdmin && scope && scope.scopeOr.length === 0) {
+  if ((!isAdmin && scope && scope.scopeOr.length === 0) || (classId && !classes.length)) {
     return {
       totalClasses,
       totalStudents,
       pendingGradingCount,
       averageScore: null,
       recentSubmissions: [],
+      ...await loadIntelligence({ _id: { $in: [] } }),
     };
   }
 
@@ -167,6 +212,8 @@ export async function getTeacherDashboard(
     { status: { $in: ["submitted", "expired"] } },
     { "scores.overallBand": { $ne: null } },
     { $or: [{ examKind: "mock" }, { examKind: { $exists: false } }] },
+    { scoringMode: { $ne: "raw" } },
+    { "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES } },
   ];
   const recentFilter: Record<string, unknown> = {
     status: { $in: ["submitted", "expired"] },
@@ -176,8 +223,13 @@ export async function getTeacherDashboard(
     avgAndClauses.push({ $or: scope.scopeOr });
     recentFilter.$or = scope.scopeOr;
   }
+  if (classId) {
+    const classStudentIds = classes.flatMap((cls) => cls.students ?? []);
+    avgAndClauses.push({ studentId: { $in: classStudentIds } });
+    recentFilter.studentId = { $in: classStudentIds };
+  }
 
-  const [scoreAggResult, rawRecentSubmissions] = await Promise.all([
+  const [scoreAggResult, rawRecentSubmissions, intelligence] = await Promise.all([
     AttemptModel.aggregate<{ _id: null; averageBand: number | null }>([
       { $match: { $and: avgAndClauses } },
       { $group: { _id: null, averageBand: { $avg: "$scores.overallBand" } } },
@@ -191,6 +243,7 @@ export async function getTeacherDashboard(
       .sort({ submittedAt: -1 })
       .limit(5)
       .lean(),
+    loadIntelligence(recentFilter),
   ]);
 
   const rawAvg = scoreAggResult[0]?.averageBand;
@@ -257,7 +310,7 @@ export async function getTeacherDashboard(
             ? String(typedAttempt.studentId)
             : "",
         studentName: studentDoc?.fullName ?? studentDoc?.email ?? "Tài khoản đã xoá",
-        examTitle: examDoc?.title ?? "Unknown Exam",
+        examTitle: examDoc?.title ?? "Đề thi đã xoá",
         submittedAt: typedAttempt.submittedAt ?? null,
         overallBand:
           scoringMode === "raw"
@@ -289,5 +342,74 @@ export async function getTeacherDashboard(
     pendingGradingCount,
     averageScore,
     recentSubmissions,
+    ...intelligence,
+  };
+}
+
+export function getTeacherDashboard(userId: string, role: string, classId?: string) {
+  return getDashboardSubmissionSummary(userId, role, classId, true);
+}
+
+export async function getMaterialsSummary(
+  userId: string,
+  role: string
+): Promise<MaterialsSummary> {
+  const isAdmin = role === "admin";
+  const ownerFilter = isAdmin ? {} : { createdBy: userId };
+  const mediaFilter = isAdmin
+    ? { status: "confirmed" as const }
+    : { uploadedBy: userId, status: "confirmed" as const };
+
+  const [examsCount, practicesCount, questionsCount, collectionsCount, mediaCount] =
+    await Promise.all([
+      ExamModel.countDocuments({
+        ...ownerFilter,
+        $or: [{ kind: "mock" }, { kind: { $exists: false } }],
+      }),
+      ExamModel.countDocuments({ ...ownerFilter, kind: "practice" }),
+      QuestionModel.countDocuments(ownerFilter),
+      CollectionModel.countDocuments(ownerFilter),
+      MediaModel.countDocuments(mediaFilter),
+    ]);
+
+  return {
+    examsCount,
+    practicesCount,
+    questionsCount,
+    collectionsCount,
+    mediaCount,
+  };
+}
+
+export async function getAdminDashboard(userId: string): Promise<AdminDashboardStats> {
+  const [
+    teacherStats,
+    totalUsers,
+    pendingUsersCount,
+    activeUsersCount,
+    teachersCount,
+    studentsCount,
+    suspiciousAttemptsCount,
+    operationsHealth,
+  ] = await Promise.all([
+    getDashboardSubmissionSummary(userId, "admin"),
+    UserModel.countDocuments({}),
+    UserModel.countDocuments({ status: "pending" }),
+    UserModel.countDocuments({ status: "active" }),
+    UserModel.countDocuments({ role: "teacher" }),
+    UserModel.countDocuments({ role: "student" }),
+    AttemptModel.countDocuments({ suspicious: true }),
+    getAdminOperations(),
+  ]);
+
+  return {
+    ...teacherStats,
+    totalUsers,
+    pendingUsersCount,
+    activeUsersCount,
+    teachersCount,
+    studentsCount,
+    suspiciousAttemptsCount,
+    operationsHealth,
   };
 }

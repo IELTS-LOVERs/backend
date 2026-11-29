@@ -5,6 +5,7 @@ import * as antiCheatService from "./anti-cheat.service.js";
 import type {
   LogExamEventBody,
   SuspiciousReportQuery,
+  TriageAttemptBody,
 } from "./anti-cheat.validation.js";
 
 
@@ -25,11 +26,21 @@ export async function getEvents(req: Request, res: Response): Promise<void> {
 export async function getSuspiciousReport(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const query = req.query as unknown as SuspiciousReportQuery;
-  const result = await antiCheatService.getSuspiciousAttempts(
+  const result = await antiCheatService.getTriageAttempts(
     user.id,
     user.role,
-    query.limit
+    req.path === "/suspicious" && query.riskTier === undefined && query.reviewStatus === undefined
+      ? { ...query, riskTier: "actionable" }
+      : query
   );
-  sendSuccess(res, result.items, 200, { total: result.total });
+  sendSuccess(res, result.items, 200, result.pagination);
+}
+
+export async function reviewAttempt(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const result = await antiCheatService.reviewAttempt(
+    req.params.attemptId as string, user.id, req.body as TriageAttemptBody
+  );
+  sendSuccess(res, result);
 }
 

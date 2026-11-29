@@ -2,9 +2,27 @@ import mongoose, { type Types } from "mongoose";
 
 const { Schema, model } = mongoose;
 
-export interface ITaskGrade {
+export interface WritingCriteria {
+  cc: number;
+  lr: number;
+  gra: number;
+}
+
+export type Task1Criteria = WritingCriteria & { ta: number };
+export type Task2Criteria = WritingCriteria & { tr: number };
+
+export const WRITING_ERROR_TAGS = [
+  "missing_overview", "no_data_comparison", "under_length", "partial_prompt_addressed",
+  "unclear_position", "weak_paragraphing", "mechanical_linkers", "unclear_referencing",
+  "weak_topic_sentence", "word_repetition", "collocation_error", "informal_tone",
+  "inaccurate_paraphrase", "run_on_sentence", "sva_tense_error",
+  "limited_complex_structures", "punctuation_article_error",
+] as const;
+
+export interface ITaskGrade<T = Task1Criteria | Task2Criteria> {
   score: number;
   comment?: string;
+  criteria?: T;
 }
 
 export interface IWritingReview extends mongoose.Document {
@@ -12,8 +30,11 @@ export interface IWritingReview extends mongoose.Document {
   attemptId: Types.ObjectId;
   studentId: Types.ObjectId;
   teacherId: Types.ObjectId;
-  task1?: ITaskGrade;
-  task2?: ITaskGrade;
+  task1?: ITaskGrade<Task1Criteria>;
+  task2?: ITaskGrade<Task2Criteria>;
+  errorTags?: string[];
+  gradedBy?: Types.ObjectId;
+  gradedAt?: Date;
   overallWritingScore: number;
   generalFeedback?: string;
   createdAt: Date;
@@ -25,12 +46,15 @@ const halfBandValidator = {
   message: "Điểm Writing phải theo bước 0.5.",
 };
 
-const TaskGradeSchema = new Schema<ITaskGrade>(
-  {
-    score: { type: Number, required: true, min: 0, max: 9.0, validate: halfBandValidator },
-    comment: { type: String },
-  },
-  { _id: false }
+const bandField = { type: Number, required: true, min: 0, max: 9, validate: halfBandValidator };
+const commonCriteria = { cc: bandField, lr: bandField, gra: bandField };
+const task1CriteriaSchema = new Schema<Task1Criteria>({ ...commonCriteria, ta: bandField }, { _id: false });
+const task2CriteriaSchema = new Schema<Task2Criteria>({ ...commonCriteria, tr: bandField }, { _id: false });
+const task1Schema = new Schema<ITaskGrade<Task1Criteria>>(
+  { score: bandField, comment: String, criteria: task1CriteriaSchema }, { _id: false }
+);
+const task2Schema = new Schema<ITaskGrade<Task2Criteria>>(
+  { score: bandField, comment: String, criteria: task2CriteriaSchema }, { _id: false }
 );
 
 const WritingReviewSchema = new Schema<IWritingReview>(
@@ -38,8 +62,11 @@ const WritingReviewSchema = new Schema<IWritingReview>(
     attemptId: { type: Schema.Types.ObjectId, ref: "Attempt", required: true },
     studentId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     teacherId: { type: Schema.Types.ObjectId, ref: "User", required: true },
-    task1: { type: TaskGradeSchema, required: false },
-    task2: { type: TaskGradeSchema, required: false },
+    task1: task1Schema,
+    task2: task2Schema,
+    errorTags: { type: [String], enum: WRITING_ERROR_TAGS, default: undefined },
+    gradedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    gradedAt: Date,
     overallWritingScore: {
       type: Number,
       required: true,
@@ -61,6 +88,7 @@ WritingReviewSchema.pre("validate", function () {
 WritingReviewSchema.index({ attemptId: 1 }, { unique: true });
 WritingReviewSchema.index({ teacherId: 1 });
 WritingReviewSchema.index({ studentId: 1 });
+WritingReviewSchema.index({ studentId: 1, gradedAt: -1 });
 
 export const WritingReviewModel = model<IWritingReview>(
   "WritingReview",

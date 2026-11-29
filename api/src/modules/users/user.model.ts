@@ -40,6 +40,9 @@ export interface IUser extends mongoose.Document {
   phone?: string;
   role: UserRole;
   targetBand?: number;
+  examDate?: Date;
+  lastLoginAt?: Date;
+  lastActiveAt?: Date;
   avatarMediaId?: Types.ObjectId;
   status: UserStatus;
   accountTier: AccountTier;
@@ -87,6 +90,9 @@ const UserSchema = new Schema<IUser>(
     phone: { type: String, trim: true },
     role: { type: String, enum: ["student", "teacher", "admin"], default: "student" },
     targetBand: { type: Number, min: 0, max: 9.0 },
+    examDate: Date,
+    lastLoginAt: Date,
+    lastActiveAt: Date,
     avatarMediaId: { type: Schema.Types.ObjectId, ref: "Media" },
     status: {
       type: String,
@@ -111,5 +117,6 @@ const UserSchema = new Schema<IUser>(
 
 UserSchema.index({ email: 1 }, { unique: true });
 UserSchema.index({ role: 1, status: 1 });
+UserSchema.index({ role: 1, lastActiveAt: -1 });
 
 export const UserModel = model<IUser>("User", UserSchema);

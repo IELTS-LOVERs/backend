@@ -8,6 +8,7 @@ import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { CollectionModel } from "../collections/collection.model.js";
 import { ExamModel } from "../exams/exam.model.js";
+import { WritingReviewModel } from "../grading/writing-review.model.js";
 import {
   exportWeeklyReportCsv,
   getClassWeeklyReport,
@@ -20,6 +21,9 @@ import {
 beforeEach(() => {
   vi.restoreAllMocks();
   clearPresignCache();
+  vi.spyOn(WritingReviewModel, "find").mockReturnValue({
+    select: vi.fn().mockReturnThis(), lean: vi.fn().mockResolvedValue([]),
+  } as never);
 });
 
 function mockCatalogExamQuery(exams: unknown[], total = exams.length) {
@@ -234,8 +238,9 @@ describe("Practice Catalog", () => {
     expect(result.items).toHaveLength(1);
     expect(result.items[0].skills).toEqual(["writing"]);
     expect(result.items[0].progress.status).toBe("completed");
-    expect(result.items[0].progress.rawScore).toBe(0);
-    expect(result.items[0].progress.percentage).toBe(0);
+    expect(result.items[0].progress.rawScore).toBeUndefined();
+    expect(result.items[0].progress.percentage).toBeUndefined();
+    expect(result.items[0].progress.writingReviewStatus).toBe("pending");
   });
 
   it("treats expired attempts as completed, clamps legacy writing totalPoints to 0, presigns private banners, and supports bounded pagination", async () => {
@@ -331,13 +336,156 @@ describe("Practice Catalog", () => {
     }
     expect(result.items[1].bannerUrl).toBe("https://images.unsplash.com/photo-12345");
     expect(result.items[1].progress.status).toBe("completed");
-    expect(result.items[1].progress.totalPoints).toBe(0);
-    expect(result.items[1].progress.percentage).toBe(0);
+    expect(result.items[1].progress.totalPoints).toBeUndefined();
+    expect(result.items[1].progress.percentage).toBeUndefined();
+  });
+
+  it("filters by questionType, part, and status pre-pagination with in_progress > completed > not_started priority", async () => {
+    const inProgressExamId = new mongoose.Types.ObjectId();
+    const completedExamId = new mongoose.Types.ObjectId();
+
+    // First call: status=in_progress (exam has both submitted and in_progress attempts -> must qualify for in_progress)
+    vi.spyOn(AttemptModel, "find")
+      .mockReturnValueOnce({
+        select: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValue([
+            { examId: inProgressExamId, status: "submitted" },
+            { examId: inProgressExamId, status: "in_progress" },
+            { examId: completedExamId, status: "expired" },
+          ]),
+        }),
+      } as never)
+      .mockReturnValueOnce({
+        select: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValue([
+            { _id: new mongoose.Types.ObjectId(), examId: inProgressExamId, status: "in_progress" },
+          ]),
+        }),
+      } as never);
+
+    let capturedFilter: Record<string, unknown> | undefined;
+    vi.spyOn(ExamModel, "find").mockImplementationOnce((filter: unknown) => {
+      capturedFilter = filter as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnValue({
+          skip: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockReturnThis(),
+          lean: vi.fn().mockResolvedValue([
+            {
+              _id: inProgressExamId,
+              title: "TFNG Practice",
+              durationMinutes: 20,
+              kind: "practice",
+              sections: [
+                {
+                  skill: "reading",
+                  part: 1,
+                  questionGroups: [{ groupType: "true_false_not_given", questions: [{ points: 1 }] }],
+                },
+              ],
+            },
+          ]),
+        }),
+      } as never;
+    });
+    vi.spyOn(ExamModel, "countDocuments").mockResolvedValueOnce(1 as never);
+
+    const res = await getPracticeCatalog(studentId, {
+      questionType: "true_false_not_given",
+      part: 1,
+      status: "in_progress",
+      page: 1,
+      limit: 10,
+    });
+
+    expect(capturedFilter?.["sections.questionGroups.groupType"]).toBe("true_false_not_given");
+    expect(capturedFilter?.$and).toHaveLength(2);
+    expect((capturedFilter?.$and as Array<Record<string, unknown>>)[1]).toEqual({
+      _id: { $in: [inProgressExamId] },
+    });
+    expect(res.pagination.total).toBe(1);
+    expect(res.items[0].progress.status).toBe("in_progress");
+
+    // Second call: status=completed must exclude inProgressExamId and only include completedExamId
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          { examId: inProgressExamId, status: "submitted" },
+          { examId: inProgressExamId, status: "in_progress" },
+          { examId: completedExamId, status: "expired" },
+        ]),
+      }),
+    } as never);
+
+    let completedFilter: Record<string, unknown> | undefined;
+    vi.spyOn(ExamModel, "find").mockImplementationOnce((filter: unknown) => {
+      completedFilter = filter as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnValue({
+          skip: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockReturnThis(),
+          lean: vi.fn().mockResolvedValue([]),
+        }),
+      } as never;
+    });
+    vi.spyOn(ExamModel, "countDocuments").mockResolvedValueOnce(0 as never);
+
+    await getPracticeCatalog(studentId, { status: "completed" });
+    expect(completedFilter?.$and).toEqual([{ _id: { $in: [completedExamId] } }]);
+
+    // Third call: status=not_started excludes both touched exam IDs
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          { examId: inProgressExamId, status: "in_progress" },
+          { examId: completedExamId, status: "submitted" },
+        ]),
+      }),
+    } as never);
+    let notStartedFilter: Record<string, unknown> | undefined;
+    vi.spyOn(ExamModel, "find").mockImplementationOnce((filter: unknown) => {
+      notStartedFilter = filter as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnValue({
+          skip: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockReturnThis(),
+          lean: vi.fn().mockResolvedValue([]),
+        }),
+      } as never;
+    });
+    vi.spyOn(ExamModel, "countDocuments").mockResolvedValueOnce(0 as never);
+
+    await getPracticeCatalog(studentId, { status: "not_started" });
+    expect(notStartedFilter?.$and).toEqual([
+      { _id: { $nin: [inProgressExamId, completedExamId] } },
+    ]);
   });
 });
 
 describe("Practice Heatmap", () => {
   const studentId = new mongoose.Types.ObjectId().toString();
+
+  it("keeps dismissed false positives in the streak and excludes confirmed violations and required retakes", async () => {
+    const day = toVnDateKey(new Date());
+    const attempts = ["dismissed_false_positive", "confirmed_violation", "retake_required"].map((status) => ({
+      examKind: "practice", skills: ["reading"], submittedAt: new Date(), suspicious: true,
+      antiCheatReview: { status },
+    }));
+    const find = vi.spyOn(AttemptModel, "find").mockImplementationOnce((filter) => {
+      const excluded = (filter as { "antiCheatReview.status": { $nin: string[] } })["antiCheatReview.status"].$nin;
+      return {
+        select: vi.fn().mockReturnThis(), populate: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue(attempts.filter((attempt) => !excluded.includes(attempt.antiCheatReview.status))),
+      } as never;
+    });
+    const result = await getPracticeHeatmap({ id: studentId, role: "student" }, { from: day, to: day });
+    expect(find.mock.calls[0]?.[0]).not.toHaveProperty("suspicious");
+    expect(result.days[0]).toMatchObject({ reading: 1, status: "reading_only" });
+    expect(result.streak.current).toBe(1);
+  });
 
   it("throws ForbiddenError when a student tries to view another student's heatmap", async () => {
     await expect(

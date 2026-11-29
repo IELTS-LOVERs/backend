@@ -46,6 +46,46 @@ export interface IAttemptScores {
   overallBand?: number;
 }
 
+export const ANTI_CHEAT_REVIEW_STATUSES = [
+  "pending", "confirmed_violation", "dismissed_false_positive", "retake_required",
+] as const;
+export const OUTCOME_EXCLUDED_REVIEW_STATUSES = ["confirmed_violation", "retake_required"] as const;
+export type AntiCheatReviewStatus = typeof ANTI_CHEAT_REVIEW_STATUSES[number];
+export type RiskTier = "low" | "medium" | "high";
+export interface AttemptAntiCheatReview {
+  status: AntiCheatReviewStatus;
+  riskScore?: number;
+  riskTier?: RiskTier;
+  reasonTags?: string[];
+  riskReasons?: string[];
+  riskContributions?: Array<{ code: string; points: number }>;
+  clusterCount?: number;
+  evaluatedEventCount?: number;
+  studentBaselineBand?: number;
+  reviewedBy?: Types.ObjectId;
+  reviewedAt?: Date;
+  note?: string;
+}
+export interface WordJump { questionId: Types.ObjectId; wordDelta: number; detectedAt: Date }
+
+const AntiCheatReviewSchema = new Schema<AttemptAntiCheatReview>({
+  status: { type: String, enum: ANTI_CHEAT_REVIEW_STATUSES, required: true, default: "pending" },
+  riskScore: { type: Number, min: 0, max: 100 },
+  riskTier: { type: String, enum: ["low", "medium", "high"] },
+  reasonTags: { type: [String], default: undefined },
+  riskReasons: { type: [String], default: undefined },
+  riskContributions: {
+    type: [new Schema({ code: String, points: Number }, { _id: false })],
+    default: undefined,
+  },
+  clusterCount: Number,
+  evaluatedEventCount: Number,
+  studentBaselineBand: Number,
+  reviewedBy: { type: Schema.Types.ObjectId, ref: "User" },
+  reviewedAt: Date,
+  note: { type: String, maxlength: 1000 },
+}, { _id: false });
+
 export interface IAttempt extends mongoose.Document {
   _id: Types.ObjectId;
   examId: Types.ObjectId;
@@ -54,11 +94,14 @@ export interface IAttempt extends mongoose.Document {
   startedAt: Date;
   expiresAt: Date;
   submittedAt?: Date;
+  isLateSubmission?: boolean;
   status: AttemptStatus;
   isSubmitting?: boolean;
   answers: IAttemptAnswer[];
   scores: IAttemptScores;
   suspicious: boolean;
+  antiCheatReview?: AttemptAntiCheatReview;
+  sameQuestionWordJumps?: WordJump[];
   questionOrder: string[];
   examKind: ExamKind;
   practiceMode?: "free" | "premium";
@@ -112,6 +155,7 @@ const AttemptSchema = new Schema<IAttempt>(
     startedAt: { type: Date, required: true, default: Date.now },
     expiresAt: { type: Date, required: true },
     submittedAt: { type: Date },
+    isLateSubmission: { type: Boolean },
     status: {
       type: String,
       enum: ["in_progress", "submitted", "expired"],
@@ -130,6 +174,10 @@ const AttemptSchema = new Schema<IAttempt>(
       overallBand: { type: Number },
     },
     suspicious: { type: Boolean, default: false },
+    antiCheatReview: AntiCheatReviewSchema,
+    sameQuestionWordJumps: { type: [new Schema<WordJump>({
+      questionId: Schema.Types.ObjectId, wordDelta: Number, detectedAt: Date,
+    }, { _id: false })], default: undefined },
     questionOrder: { type: [String], default: [] },
     examKind: {
       type: String,
@@ -160,6 +208,8 @@ AttemptSchema.index({ status: 1, expiresAt: 1 });
 AttemptSchema.index({ studentId: 1, status: 1, submittedAt: -1 });
 AttemptSchema.index({ studentId: 1, examKind: 1, status: 1, submittedAt: 1 });
 AttemptSchema.index({ suspicious: 1, updatedAt: -1 });
+AttemptSchema.index({ "antiCheatReview.status": 1, "antiCheatReview.riskTier": 1, "antiCheatReview.riskScore": -1, submittedAt: -1 });
+AttemptSchema.index({ assignmentId: 1, status: 1, submittedAt: -1 });
 AttemptSchema.index(
   { studentId: 1, examId: 1 },
   {

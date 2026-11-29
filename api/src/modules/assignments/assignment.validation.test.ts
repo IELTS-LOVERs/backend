@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  BulkCreateAssignmentSchema,
   CreateAssignmentSchema,
   ListAssignmentsQuerySchema,
   MyAssignmentsQuerySchema,
@@ -184,5 +185,43 @@ describe("MyAssignmentsQuerySchema", () => {
         query: { classId: "66e8601c262f3b9200000002" },
       }).success
     ).toBe(true);
+  });
+});
+
+describe("BulkCreateAssignmentSchema", () => {
+  it("accepts a valid bulk payload and applies defaults", () => {
+    const result = BulkCreateAssignmentSchema.safeParse({
+      body: {
+        examId: "66e8641c262f3b9200000004",
+        classIds: ["66e8601c262f3b9200000002", "66e8601c262f3b9200000003"],
+      },
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.body.maxAttempts).toBe(1);
+      expect(result.data.body.shuffleQuestions).toBe(false);
+      expect(result.data.body.showScoreAfterSubmit).toBe(true);
+    }
+  });
+
+  it("rejects empty classIds, >50 classIds, or malformed ObjectIds", () => {
+    expect(
+      BulkCreateAssignmentSchema.safeParse({
+        body: { examId: "66e8641c262f3b9200000004", classIds: [] },
+      }).success
+    ).toBe(false);
+    expect(
+      BulkCreateAssignmentSchema.safeParse({
+        body: {
+          examId: "66e8641c262f3b9200000004",
+          classIds: Array.from({ length: 51 }, () => "66e8601c262f3b9200000002"),
+        },
+      }).success
+    ).toBe(false);
+    expect(
+      BulkCreateAssignmentSchema.safeParse({
+        body: { examId: "66e8641c262f3b9200000004", classIds: ["bad-id"] },
+      }).success
+    ).toBe(false);
   });
 });

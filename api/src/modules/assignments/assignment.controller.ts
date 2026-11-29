@@ -2,13 +2,27 @@ import { requireUser } from "../../common/middlewares/auth.middleware.js";
 import type { Request, Response } from "express";
 import { sendSuccess } from "../../common/utils/response.util.js";
 import * as assignmentService from "./assignment.service.js";
-import type { ListAssignmentsQuery, MyAssignmentsQuery } from "./assignment.validation.js";
+import type {
+  BulkCreateAssignmentBody,
+  ListAssignmentsQuery,
+  MyAssignmentsQuery,
+} from "./assignment.validation.js";
 
 
 export async function createAssignment(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const assignment = await assignmentService.create(req.body, user.id, user.role);
   sendSuccess(res, assignment, 201);
+}
+
+export async function bulkCreateAssignments(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const result = await assignmentService.bulkCreate(
+    req.body as BulkCreateAssignmentBody,
+    user.id,
+    user.role
+  );
+  sendSuccess(res, result, 201);
 }
 
 export async function getMyAssignments(req: Request, res: Response): Promise<void> {

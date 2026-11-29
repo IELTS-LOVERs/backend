@@ -8,9 +8,13 @@ import {
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
+import { WritingReviewModel } from "../grading/writing-review.model.js";
+import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
+import { UserModel } from "../users/user.model.js";
 import {
   exportWeeklyReportCsv,
   getClassWeeklyReport,
+  getIndividualWeeklyReport,
   type WeeklyReportResponse,
 } from "./weekly-report.js";
 
@@ -164,5 +168,177 @@ describe("weekly-report", () => {
     expect(lines[0]).toContain("Học sinh,Thứ 2,Thứ 3");
     expect(lines[1]).toContain("'=cmd|' /C calc'!A0");
     expect(lines[1]).toContain("L2/R1,W2,,,,,,0,0,—,5,—,—");
+  });
+
+  it("returns aligned IndividualWeeklyReport fields alongside backward-compatible fields", async () => {
+    const attemptId = new mongoose.Types.ObjectId();
+    const speakingId = new mongoose.Types.ObjectId();
+    const evaluatedAt = new Date("2026-10-22T09:00:00Z");
+
+    // 1. getClassWeeklyReport ClassModel.findById
+    mockClassFind({
+      _id: classId,
+      name: "IELTS Pro K14",
+      code: "K14",
+      teacherId,
+      students: [{ _id: s1, fullName: "Nguyen Van A", email: "a@test.com" }],
+    });
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    } as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        populate: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValue([]),
+        }),
+      }),
+    } as never);
+
+    // 2. getIndividualWeeklyReport parallel queries
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({
+          targetBand: 7.0,
+          examDate: new Date("2026-12-20T00:00:00Z"),
+        }),
+      }),
+    } as never);
+    vi.spyOn(ClassModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        populate: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValue({
+            _id: classId,
+            teacherId: { _id: teacherId, fullName: "Co Minh Thu" },
+          }),
+        }),
+      }),
+    } as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        populate: vi.fn().mockReturnValueOnce({
+          sort: vi.fn().mockReturnValueOnce({
+            lean: vi.fn().mockResolvedValue([
+              {
+                _id: attemptId,
+                status: "submitted",
+                submittedAt: new Date("2026-10-21T08:00:00Z"),
+                assignmentId: null,
+                resultDetails: [
+                  { skill: "reading", groupType: "tfng", studentAnswer: "TRUE", isCorrect: false },
+                  { skill: "reading", groupType: "tfng", studentAnswer: "FALSE", isCorrect: false },
+                  { skill: "reading", groupType: "tfng", studentAnswer: "TRUE", isCorrect: true },
+                  { skill: "reading", groupType: "tfng", studentAnswer: "NG", isCorrect: false },
+                  { skill: "reading", groupType: "tfng", studentAnswer: "TRUE", isCorrect: false },
+                ],
+              },
+            ]),
+          }),
+        }),
+      }),
+    } as never);
+    vi.spyOn(SpeakingEvaluationModel, "findOne").mockReturnValueOnce({
+      sort: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({
+          _id: speakingId,
+          studentId: s1,
+          classId,
+          teacherId,
+          evaluatedAt,
+          topic: "Technology in education",
+          overallBand: 6.5,
+          notes: "Clear ideas",
+          nextFocus: "Use more complex relative clauses",
+        }),
+      }),
+    } as never);
+
+    // getStudentIntelligence mocks
+    vi.spyOn(AttemptModel, "aggregate").mockResolvedValueOnce([
+      {
+        listening: [{ scores: { listeningBand: 7.0 }, submittedAt: new Date("2026-10-20T00:00:00Z") }],
+        reading: [{ scores: { readingBand: 6.5 }, submittedAt: new Date("2026-10-20T00:00:00Z") }],
+        writing: [{ scores: { writingBand: 6.0 }, submittedAt: new Date("2026-10-20T00:00:00Z") }],
+        overall: [{ scores: { overallBand: 6.5 }, submittedAt: new Date("2026-10-20T00:00:00Z") }],
+        baseline: [],
+        counts: [{ count: 1 }],
+        summary: [],
+        practiceDays: [],
+        mastery: [],
+        skillAccuracy: [],
+        pacing: [],
+      },
+    ] as never);
+    vi.spyOn(WritingReviewModel, "aggregate").mockResolvedValueOnce([] as never);
+    vi.spyOn(SpeakingEvaluationModel, "find").mockReturnValueOnce({
+      sort: vi.fn().mockReturnValueOnce({
+        limit: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValue([
+            {
+              _id: speakingId,
+              studentId: s1,
+              classId,
+              teacherId,
+              evaluatedAt,
+              overallBand: 6.5,
+            },
+          ]),
+        }),
+      }),
+    } as never);
+    vi.spyOn(SpeakingEvaluationModel, "countDocuments").mockResolvedValueOnce(1 as never);
+
+    // WritingReviewModel.findOne for week attempts
+    vi.spyOn(WritingReviewModel, "findOne").mockReturnValueOnce({
+      sort: vi.fn().mockReturnValueOnce({
+        select: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValue({
+            overallWritingScore: 6.0,
+            generalFeedback: "Cần tách đoạn rõ ràng hơn ở Task 2.",
+          }),
+        }),
+      }),
+    } as never);
+
+    const individual = await getIndividualWeeklyReport(
+      { id: teacherId.toString(), role: "teacher" },
+      classId.toString(),
+      s1.toString(),
+      "2026-10-19"
+    );
+
+    expect(individual.teacherName).toBe("Co Minh Thu");
+    expect(individual.rollingSkills).toMatchObject({
+      listening: 7,
+      reading: 6.5,
+      writing: 6,
+      speaking: 6.5,
+      overall: 6.5,
+      mockAttemptsCount: 1,
+    });
+    expect(individual.recentWritingFeedback).toBe("Cần tách đoạn rõ ràng hơn ở Task 2.");
+    expect(individual.writingFeedback).toBe("Cần tách đoạn rõ ràng hơn ở Task 2.");
+    expect(individual.writingBand).toBe(6.0);
+    expect(individual.speakingBand).toBe(6.5);
+    expect(individual.nextFocus).toBe("Use more complex relative clauses");
+    expect(individual.speakingEvaluation).toMatchObject({
+      id: speakingId.toString(),
+      overallBand: 6.5,
+      topic: "Technology in education",
+      notes: "Clear ideas",
+      nextFocus: "Use more complex relative clauses",
+      className: "IELTS Pro K14",
+      teacherName: "Co Minh Thu",
+    });
+    expect(individual.weakestGroupType).toMatchObject({
+      skill: "reading",
+      groupType: "tfng",
+      accuracyPct: 20,
+      masteryStatus: "bottleneck",
+    });
+    expect(individual.zaloPlainTextSummary).toContain("Nguyen Van A");
+    expect(individual.zaloPlainTextSummary).toContain("Cần tách đoạn rõ ràng hơn ở Task 2.");
+    expect(individual.zaloPlainTextSummary).toContain("Speaking Band 6.5");
   });
 });

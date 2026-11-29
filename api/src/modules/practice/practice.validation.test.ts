@@ -17,6 +17,24 @@ describe("CatalogQuerySchema", () => {
     expect(CatalogQuerySchema.safeParse({ query: { page: "0" } }).success).toBe(false);
     expect(CatalogQuerySchema.safeParse({ query: { limit: "201" } }).success).toBe(false);
   });
+
+  it("accepts valid questionType and status filters and rejects invalid ones", () => {
+    expect(
+      CatalogQuerySchema.safeParse({
+        query: { questionType: "true_false_not_given", status: "in_progress" },
+      }).success
+    ).toBe(true);
+    expect(
+      CatalogQuerySchema.safeParse({
+        query: { questionType: "nonexistent_type" },
+      }).success
+    ).toBe(false);
+    expect(
+      CatalogQuerySchema.safeParse({
+        query: { status: "archived" },
+      }).success
+    ).toBe(false);
+  });
 });
 
 describe("WeeklyReportQuerySchema", () => {

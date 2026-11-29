@@ -8,6 +8,7 @@ import { ExamModel } from "../exams/exam.model.js";
 import { ExamEventModel } from "./exam-event.model.js";
 import {
   evaluateSuspicious,
+  computeAttemptRiskScore,
   getAttemptEvents,
   getSuspiciousAttempts,
   logEvent,
@@ -19,6 +20,25 @@ afterEach(() => {
 });
 
 const thresholds = { tabSwitch: 5, fullscreenExit: 2, paste: 3 };
+
+describe("computeAttemptRiskScore", () => {
+  it("treats interruptions as noise but raises Paste combined with a Band spike", () => {
+    const startedAt = new Date("2026-10-12T10:00:00.000Z");
+    const submittedAt = new Date(+startedAt + 35 * 60_000);
+    const signal = (type: string, second: number) => ({ type, timestamp: new Date(+startedAt + second * 1000) });
+    const attempt = { skills: ["writing"], startedAt, submittedAt, durationMinutes: 60, overallBand: 8 };
+    const noise = computeAttemptRiskScore({
+      attempt, studentRollingBaseline: 6,
+      events: [...Array.from({ length: 10 }, (_, second) => signal("INTERRUPTION", second)), signal("RELOAD", 10)],
+    });
+    expect(noise).toMatchObject({ riskScore: 0, riskTier: "low", suspicious: false });
+    const compound = computeAttemptRiskScore({
+      attempt, studentRollingBaseline: 6, events: [signal("PASTE", 5), signal("PASTE", 28)],
+    });
+    expect(compound.riskScore).toBeGreaterThanOrEqual(70);
+    expect(compound.reasonTags).toEqual(expect.arrayContaining(["PASTE_WRITING_OR_LARGE", "SCORE_SPIKE"]));
+  });
+});
 
 describe("evaluateSuspicious", () => {
   it("returns false when every counter is at zero", () => {

@@ -121,6 +121,8 @@ export interface AutosaveResult {
 }
 
 export interface SubmitAttemptResult {
+  showScore?: boolean;
+  isLateSubmission?: boolean;
   attemptId: string;
   status: AttemptStatus;
   submittedAt: Date;
@@ -149,12 +151,15 @@ export interface AttemptWritingReview {
   task1?: {
     score: number;
     comment: string | null;
+    criteria?: { ta: number; cc: number; lr: number; gra: number };
   };
   task2?: {
     score: number;
     comment: string | null;
+    criteria?: { tr: number; cc: number; lr: number; gra: number };
   };
   overallWritingScore: number;
+  errorTags?: string[];
   generalFeedback: string | null;
   teacherId: string;
   createdAt: Date;
@@ -162,6 +167,12 @@ export interface AttemptWritingReview {
 }
 
 export interface AttemptResult {
+  nextHalfBandGaps?: Array<NonNullable<ReturnType<typeof import("./attempt-diagnostics.js").computeNextHalfBandGap>>>;
+  sectionBreakdown?: Array<{
+    skill: "listening" | "reading"; part: number; title: string;
+    total: number; correct: number; wrong: number; blank: number; accuracyPct: number;
+  }>;
+  pacingDiagnosis?: ReturnType<typeof import("./attempt-diagnostics.js").diagnoseAttemptPacing>;
   attemptId: string;
   examId: string;
   examTitle?: string;
@@ -294,6 +305,9 @@ export interface MyAttemptExamSummary {
 }
 
 export interface MyAttemptItem {
+  showScore?: boolean;
+  durationSeconds?: number;
+  isLateSubmission?: boolean;
   id: string;
   exam: MyAttemptExamSummary | null;
   assignmentId: string | null;

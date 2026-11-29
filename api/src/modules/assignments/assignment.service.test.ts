@@ -4,8 +4,11 @@ import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/err
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel } from "../exams/exam.model.js";
+import * as analyticsService from "../analytics/analytics.service.js";
+import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { AssignmentModel } from "./assignment.model.js";
 import {
+  bulkCreate,
   deleteAssignment,
   exportAssignmentCsv,
   getAssignmentById,
@@ -19,6 +22,10 @@ import {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  vi.spyOn(analyticsService, "getAssignmentExamAnalytics").mockResolvedValue({
+    bandDistribution: [], practiceDistribution: [], hardestQuestions: [],
+  } as never);
+  vi.spyOn(WritingReviewModel, "distinct").mockResolvedValue([] as never);
 });
 
 describe("resolveSubmissionStatuses", () => {
@@ -979,5 +986,133 @@ describe("exportAssignmentCsv", () => {
     expect(lines[1]).toContain("s1@test.com");
     expect(lines[1]).toContain("6.5");
     expect(lines[1].endsWith(",yes")).toBe(true);
+  });
+});
+
+describe("bulkCreate", () => {
+  const teacherId = new mongoose.Types.ObjectId();
+  const examId = new mongoose.Types.ObjectId();
+  const class1Id = new mongoose.Types.ObjectId();
+  const class2Id = new mongoose.Types.ObjectId();
+
+  it("deduplicates classIds, validates ownership, and inserts assignments via insertMany", async () => {
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+      _id: examId,
+      status: "published",
+      kind: "mock",
+    } as never);
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          { _id: class1Id, teacherId },
+          { _id: class2Id, teacherId },
+        ]),
+      }),
+    } as never);
+
+    let insertedDocs: Array<Record<string, unknown>> = [];
+    vi.spyOn(AssignmentModel, "insertMany").mockImplementationOnce((docs: unknown) => {
+      insertedDocs = docs as Array<Record<string, unknown>>;
+      return Promise.resolve(
+        insertedDocs.map((doc) => ({
+          _id: new mongoose.Types.ObjectId(),
+          ...doc,
+        }))
+      ) as never;
+    });
+
+    const result = await bulkCreate(
+      {
+        examId: examId.toString(),
+        classIds: [class1Id.toString(), class2Id.toString(), class1Id.toString()],
+        maxAttempts: 2,
+        shuffleQuestions: true,
+        showScoreAfterSubmit: false,
+      },
+      teacherId.toString(),
+      "teacher"
+    );
+
+    expect(result.createdCount).toBe(2);
+    expect(result.assignments).toHaveLength(2);
+    expect(insertedDocs).toHaveLength(2);
+    expect(result.assignments[0]).toMatchObject({
+      examId: examId.toString(),
+      classId: class1Id.toString(),
+      maxAttempts: 2,
+      shuffleQuestions: true,
+      showScoreAfterSubmit: false,
+    });
+  });
+
+  it("rejects practice exams, missing classes, and classes owned by another teacher", async () => {
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+      _id: examId,
+      status: "published",
+      kind: "practice",
+    } as never);
+    await expect(
+      bulkCreate(
+        {
+          examId: examId.toString(),
+          classIds: [class1Id.toString()],
+          maxAttempts: 1,
+          shuffleQuestions: false,
+          showScoreAfterSubmit: true,
+        },
+        teacherId.toString(),
+        "teacher"
+      )
+    ).rejects.toMatchObject({ errorCode: "PRACTICE_NOT_ASSIGNABLE" });
+
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+      _id: examId,
+      status: "published",
+      kind: "mock",
+    } as never);
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ _id: class1Id, teacherId }]),
+      }),
+    } as never);
+    await expect(
+      bulkCreate(
+        {
+          examId: examId.toString(),
+          classIds: [class1Id.toString(), class2Id.toString()],
+          maxAttempts: 1,
+          shuffleQuestions: false,
+          showScoreAfterSubmit: true,
+        },
+        teacherId.toString(),
+        "teacher"
+      )
+    ).rejects.toThrow(NotFoundError);
+
+    vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
+      _id: examId,
+      status: "published",
+      kind: "mock",
+    } as never);
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          { _id: class1Id, teacherId: new mongoose.Types.ObjectId() },
+        ]),
+      }),
+    } as never);
+    await expect(
+      bulkCreate(
+        {
+          examId: examId.toString(),
+          classIds: [class1Id.toString()],
+          maxAttempts: 1,
+          shuffleQuestions: false,
+          showScoreAfterSubmit: true,
+        },
+        teacherId.toString(),
+        "teacher"
+      )
+    ).rejects.toThrow(ForbiddenError);
   });
 });

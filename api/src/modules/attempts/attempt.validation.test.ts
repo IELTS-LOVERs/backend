@@ -136,6 +136,34 @@ describe("GetMyAttemptsSchema", () => {
       expect(result.data.query.status).toBe("submitted,expired");
     }
   });
+
+  it("accepts optional examKind, skill, and trimmed search filters", () => {
+    const result = GetMyAttemptsSchema.safeParse({
+      query: {
+        examKind: "practice",
+        skill: "reading",
+        search: "  Cam 18  ",
+      },
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.query.examKind).toBe("practice");
+      expect(result.data.query.skill).toBe("reading");
+      expect(result.data.query.search).toBe("Cam 18");
+    }
+  });
+
+  it("rejects invalid examKind, skill, or oversized search", () => {
+    expect(
+      GetMyAttemptsSchema.safeParse({ query: { examKind: "quiz" } }).success
+    ).toBe(false);
+    expect(
+      GetMyAttemptsSchema.safeParse({ query: { skill: "speaking" } }).success
+    ).toBe(false);
+    expect(
+      GetMyAttemptsSchema.safeParse({ query: { search: "x".repeat(121) } }).success
+    ).toBe(false);
+  });
 });
 
 describe("ListSubmissionsSchema", () => {
@@ -155,9 +183,21 @@ describe("ListSubmissionsSchema", () => {
           classId: "66e8641c262f3b9200000004",
           studentId: "66e8651c262f3b9200000005",
           examId: "66e8661c262f3b9200000006",
+          gradingStatus: "pending_writing",
         },
       }).success
     ).toBe(true);
+  });
+
+  it("validates gradingStatus enum values", () => {
+    for (const gradingStatus of ["all", "pending_writing", "graded"]) {
+      expect(
+        ListSubmissionsSchema.safeParse({ query: { gradingStatus } }).success
+      ).toBe(true);
+    }
+    expect(
+      ListSubmissionsSchema.safeParse({ query: { gradingStatus: "ungraded" } }).success
+    ).toBe(false);
   });
 });
 

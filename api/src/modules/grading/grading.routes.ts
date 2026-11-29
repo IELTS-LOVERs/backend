@@ -3,7 +3,7 @@ import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as gradingController from "./grading.controller.js";
-import { GradeWritingSchema } from "./grading.validation.js";
+import { GradeWritingSchema, PendingGradingQuerySchema } from "./grading.validation.js";
 
 const gradingRouter = Router();
 
@@ -11,6 +11,7 @@ gradingRouter.get(
   "/pending",
   authenticate,
   requireRoles("teacher", "admin"),
+  validate(PendingGradingQuerySchema),
   gradingController.getPending
 );
 

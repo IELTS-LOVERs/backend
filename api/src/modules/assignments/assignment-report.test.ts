@@ -215,7 +215,12 @@ describe("assignment-report", () => {
         inProgressCount: 1,
         notStartedCount: 1,
         averageBand: 7,
+        submittedOnTimeCount: 1,
+        submittedLateCount: 1,
+        expiredNotSubmittedCount: 1,
       });
+      expect(overview.submittedOnTimeCount + overview.submittedLateCount + overview.inProgressCount
+        + overview.notStartedCount + overview.expiredNotSubmittedCount).toBe(overview.totalStudents);
     });
 
     it("returns null averageBand when no valid bands exist", () => {

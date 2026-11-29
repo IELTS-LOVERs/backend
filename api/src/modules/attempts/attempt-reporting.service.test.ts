@@ -1091,4 +1091,141 @@ describe("getMyAttempts & listSubmissions", () => {
     expect(res.items[1].writingGraded).toBe(false);
     expect(res.items[0].durationSeconds).toBe(1800);
   });
+
+  it("filters getMyAttempts by examKind, skill, search, and combined examId + search", async () => {
+    const matchedExamId = new mongoose.Types.ObjectId();
+    const otherExamId = new mongoose.Types.ObjectId();
+    const capturedFilters: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ _id: matchedExamId }]),
+      }),
+    } as never);
+    vi.spyOn(AttemptModel, "countDocuments").mockImplementationOnce((f: unknown) => {
+      capturedFilters.push(f as Record<string, unknown>);
+      return Promise.resolve(0) as never;
+    });
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      populate: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      skip: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([]),
+    } as never);
+
+    await getMyAttempts(studentId, {
+      page: 1,
+      limit: 10,
+      examKind: "mock",
+      skill: "writing",
+      search: "Cam 18",
+    });
+
+    expect(capturedFilters[0].$or).toEqual([
+      { examKind: "mock" },
+      { examKind: { $exists: false } },
+    ]);
+    expect(capturedFilters[0].skills).toBe("writing");
+    expect(capturedFilters[0].examId).toEqual({ $in: [matchedExamId] });
+
+    // Empty search result short-circuits cleanly without querying AttemptModel
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    } as never);
+    const countSpy = vi.spyOn(AttemptModel, "countDocuments");
+    countSpy.mockClear();
+    const emptySearchRes = await getMyAttempts(studentId, {
+      page: 2,
+      limit: 10,
+      search: "missing-title",
+    });
+    expect(emptySearchRes).toEqual({
+      items: [],
+      pagination: { total: 0, page: 2, limit: 10, totalPages: 1 },
+    });
+    expect(countSpy).not.toHaveBeenCalled();
+
+    // Disjoint examId + search short-circuits cleanly
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ _id: matchedExamId }]),
+      }),
+    } as never);
+    const disjointRes = await getMyAttempts(studentId, {
+      page: 1,
+      limit: 10,
+      examId: otherExamId.toString(),
+      search: "Cam 18",
+    });
+    expect(disjointRes.items).toEqual([]);
+    expect(disjointRes.pagination.total).toBe(0);
+  });
+
+  it("uses $lookup + $facet in listSubmissions when gradingStatus is pending_writing or graded", async () => {
+    const attempt1 = new mongoose.Types.ObjectId();
+    const student1 = new mongoose.Types.ObjectId();
+    const exam1 = new mongoose.Types.ObjectId();
+
+    const capturedPipelines: Array<Array<Record<string, unknown>>> = [];
+    vi.spyOn(AttemptModel, "aggregate").mockImplementation((pipeline: unknown) => {
+      capturedPipelines.push(pipeline as Array<Record<string, unknown>>);
+      return Promise.resolve([
+        {
+          metadata: [{ total: 3 }],
+          items: [
+            {
+              _id: attempt1,
+              studentId: { _id: student1, fullName: "Bob", email: "bob@test.com" },
+              examId: { _id: exam1, title: "Mock Writing", kind: "mock", sections: [{ skill: "writing", part: 1 }] },
+              examKind: "mock",
+              skills: ["writing"],
+              startedAt: new Date("2026-11-26T08:00:00Z"),
+              submittedAt: new Date("2026-11-26T09:00:00Z"),
+              scores: {},
+              suspicious: false,
+              totalPoints: 0,
+              writingGraded: false,
+            },
+          ],
+        },
+      ]) as never;
+    });
+
+    const pendingRes = await listSubmissions(
+      { id: "admin-1", role: "admin" },
+      { page: 2, limit: 1, gradingStatus: "pending_writing" }
+    );
+
+    expect(pendingRes.total).toBe(3);
+    expect(pendingRes.totalPages).toBe(3);
+    expect(pendingRes.items[0]).toMatchObject({
+      attemptId: attempt1.toString(),
+      studentName: "Bob",
+      examTitle: "Mock Writing",
+      writingGraded: false,
+      durationSeconds: 3600,
+    });
+    const pendingMatch = capturedPipelines[0][0].$match as {
+      $and?: Array<Record<string, unknown>>;
+    };
+    expect(pendingMatch.$and).toEqual(
+      expect.arrayContaining([{ skills: "writing" }])
+    );
+    expect(capturedPipelines[0][2]).toEqual({ $match: { _reviews: { $size: 0 } } });
+
+    await listSubmissions(
+      { id: "admin-1", role: "admin" },
+      { page: 1, limit: 20, gradingStatus: "graded" }
+    );
+    expect(capturedPipelines[1][2]).toEqual({
+      $match: {
+        $or: [
+          { "_reviews.0": { $exists: true } },
+          { skills: { $ne: "writing" } },
+        ],
+      },
+    });
+  });
 });

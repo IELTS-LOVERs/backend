@@ -1,7 +1,24 @@
 import { z } from "zod";
 
+const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/, "Giờ không hợp lệ");
+const classMetadata = {
+  targetBand: z.number().min(0).max(9).multipleOf(0.5).nullable().optional(),
+  level: z.string().trim().max(60).nullable().optional(),
+  schedule: z.object({
+    daysOfWeek: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+    startTime: time.optional(),
+    endTime: time.optional(),
+    timezone: z.string().max(60).optional(),
+    nextSessionAt: z.iso.datetime().optional(),
+  }).nullable().optional(),
+  startDate: z.union([z.iso.date(), z.iso.datetime()]).nullable().optional(),
+  endDate: z.union([z.iso.date(), z.iso.datetime()]).nullable().optional(),
+  status: z.enum(["active", "archived"]).optional(),
+};
+
 export const CreateClassSchema = z.object({
   body: z.object({
+    ...classMetadata,
     name: z.string().min(2, "Tên lớp tối thiểu 2 ký tự"),
     description: z.string().optional(),
   }),
@@ -11,10 +28,11 @@ export const UpdateClassSchema = z.object({
   params: z.object({ id: z.string().min(1, "Thiếu ID lớp học") }),
   body: z
     .object({
+      ...classMetadata,
       name: z.string().min(2, "Tên lớp tối thiểu 2 ký tự").optional(),
       description: z.string().optional(),
     })
-    .refine((data) => data.name !== undefined || data.description !== undefined, {
+    .refine((data) => Object.values(data).some((value) => value !== undefined), {
       message: "Cần cung cấp ít nhất một trường để cập nhật",
     }),
 });

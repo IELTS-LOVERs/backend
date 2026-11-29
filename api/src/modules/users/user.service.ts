@@ -125,6 +125,9 @@ export async function updateProfile(
   if (data.targetBand !== undefined) {
     user.targetBand = data.targetBand === null ? undefined : data.targetBand;
   }
+  if (data.examDate !== undefined) {
+    user.examDate = data.examDate === null ? undefined : new Date(data.examDate);
+  }
   if (data.avatarMediaId !== undefined) {
     if (!data.avatarMediaId) {
       user.avatarMediaId = undefined;
@@ -218,7 +221,7 @@ export async function listUsers(filters: ListUsersQuery): Promise<ListUsersResul
   const [users, total, summaryRows] = await Promise.all([
     UserModel.find(query)
       .select("-passwordHash -refreshSessions -activeSessionId")
-      .sort({ createdAt: -1 })
+      .sort(filters.sort === "created_asc" ? { createdAt: 1, _id: 1 } : { createdAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(limit),
     UserModel.countDocuments(query),

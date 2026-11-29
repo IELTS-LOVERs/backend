@@ -18,6 +18,25 @@ export async function getTeacherDashboard(
   res: Response
 ): Promise<void> {
   const user = requireUser(req);
-  const result = await dashboardService.getTeacherDashboard(user.id, user.role);
+  const classId = typeof req.query.classId === "string" ? req.query.classId : undefined;
+  const result = await dashboardService.getTeacherDashboard(user.id, user.role, classId);
+  sendSuccess(res, result);
+}
+
+export async function getMaterialsSummary(
+  req: Request,
+  res: Response
+): Promise<void> {
+  const user = requireUser(req);
+  const result = await dashboardService.getMaterialsSummary(user.id, user.role);
+  sendSuccess(res, result);
+}
+
+export async function getAdminDashboard(
+  req: Request,
+  res: Response
+): Promise<void> {
+  const user = requireUser(req);
+  const result = await dashboardService.getAdminDashboard(user.id);
   sendSuccess(res, result);
 }

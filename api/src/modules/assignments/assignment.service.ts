@@ -1,6 +1,9 @@
 import mongoose, { type Types } from "mongoose";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../common/errors/AppError.js";
 import { AttemptModel, type IAttempt, type IAttemptScores } from "../attempts/attempt.model.js";
+import { isHiddenStudentAttempt } from "../attempts/attempt-visibility.util.js";
+import { getAssignmentExamAnalytics } from "../analytics/analytics.service.js";
+import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import {
   ExamModel,
@@ -25,7 +28,11 @@ import {
   type SubmissionStatus,
   type TeacherAssignmentSummary,
 } from "./assignment-report.js";
-import type { CreateAssignmentBody, UpdateAssignmentBody } from "./assignment.validation.js";
+import type {
+  BulkCreateAssignmentBody,
+  CreateAssignmentBody,
+  UpdateAssignmentBody,
+} from "./assignment.validation.js";
 
 export {
   SUBMISSION_STATUS_PRIORITY,
@@ -48,7 +55,16 @@ export interface AssignmentSummary {
   showScoreAfterSubmit: boolean;
 }
 
+export interface BulkCreateAssignmentsResult {
+  createdCount: number;
+  assignments: AssignmentSummary[];
+}
+
 export interface MyAssignment {
+  showScore?: boolean;
+  skills?: string[];
+  maxAttempts?: number | null;
+  attemptsUsed?: number;
   id: string;
   examId: string;
   examTitle: string;
@@ -195,7 +211,7 @@ export async function create(
     throw new BadRequestError("EXAM_NOT_PUBLISHED", "Đề thi chưa được xuất bản.");
   }
 
-  if (exam.kind === "practice") {
+  if (exam.kind === "practice" && data.allowPractice !== true) {
     throw new BadRequestError(
       "PRACTICE_NOT_ASSIGNABLE",
       "Bài luyện tập được làm tự do, không thể giao như bài tập/đề thi."
@@ -244,6 +260,80 @@ export async function create(
     maxAttempts: assignment.maxAttempts,
     shuffleQuestions: assignment.shuffleQuestions,
     showScoreAfterSubmit: assignment.showScoreAfterSubmit,
+  };
+}
+
+export async function bulkCreate(
+  data: BulkCreateAssignmentBody,
+  teacherId: string,
+  role: string
+): Promise<BulkCreateAssignmentsResult> {
+  const exam = await ExamModel.findById(data.examId);
+
+  if (!exam) {
+    throw new NotFoundError("Đề thi không tồn tại.");
+  }
+
+  if (exam.status !== "published") {
+    throw new BadRequestError("EXAM_NOT_PUBLISHED", "Đề thi chưa được xuất bản.");
+  }
+
+  if (exam.kind === "practice" && data.allowPractice !== true) {
+    throw new BadRequestError(
+      "PRACTICE_NOT_ASSIGNABLE",
+      "Bài luyện tập được làm tự do, không thể giao như bài tập/đề thi."
+    );
+  }
+
+  const uniqueClassIds = Array.from(new Set(data.classIds));
+  const classes = (await ClassModel.find({
+    _id: { $in: uniqueClassIds.map((id) => new mongoose.Types.ObjectId(id)) },
+  })
+    .select("_id teacherId")
+    .lean()) as unknown as Array<{ _id: Types.ObjectId; teacherId: Types.ObjectId }>;
+
+  if (classes.length !== uniqueClassIds.length) {
+    throw new NotFoundError("Một hoặc nhiều lớp học không tồn tại.");
+  }
+
+  if (role !== "admin") {
+    const unauthorized = classes.some((cls) => cls.teacherId.toString() !== teacherId);
+    if (unauthorized) {
+      throw new ForbiddenError("FORBIDDEN", "Người dùng không đủ quyền thực hiện hành động.");
+    }
+  }
+
+  const examObjectId = new mongoose.Types.ObjectId(data.examId);
+  const teacherObjectId = new mongoose.Types.ObjectId(teacherId);
+  const deadlineDate = data.deadline ? new Date(data.deadline) : undefined;
+
+  const docsToInsert = uniqueClassIds.map((classId) => ({
+    examId: examObjectId,
+    teacherId: teacherObjectId,
+    classId: new mongoose.Types.ObjectId(classId),
+    deadline: deadlineDate,
+    status: "active" as const,
+    maxAttempts: data.maxAttempts,
+    shuffleQuestions: data.shuffleQuestions,
+    showScoreAfterSubmit: data.showScoreAfterSubmit,
+  }));
+
+  const created = await AssignmentModel.insertMany(docsToInsert);
+  const assignments: AssignmentSummary[] = created.map((assignment) => ({
+    id: assignment._id.toString(),
+    examId: assignment.examId.toString(),
+    classId: assignment.classId ? assignment.classId.toString() : null,
+    studentId: assignment.studentId ? assignment.studentId.toString() : null,
+    deadline: assignment.deadline ?? null,
+    status: assignment.status,
+    maxAttempts: assignment.maxAttempts,
+    shuffleQuestions: assignment.shuffleQuestions,
+    showScoreAfterSubmit: assignment.showScoreAfterSubmit,
+  }));
+
+  return {
+    createdCount: assignments.length,
+    assignments,
   };
 }
 
@@ -430,8 +520,8 @@ export async function getMyAssignments(
       };
 
   const assignments = await AssignmentModel.find(assignmentQuery)
-    .select("_id examId teacherId classId deadline")
-    .populate("examId", "title durationMinutes kind type curriculum")
+    .select("_id examId teacherId classId deadline showScoreAfterSubmit maxAttempts")
+    .populate("examId", "title durationMinutes kind type curriculum sections.skill")
     .populate("teacherId", "fullName")
     .populate("classId", "name")
     .sort({ assignedAt: -1 })
@@ -450,10 +540,16 @@ export async function getMyAssignments(
     kind: ExamKind;
     type: ExamKind;
     curriculum?: IExamCurriculum;
+    showScoreAfterSubmit?: boolean;
+    maxAttempts?: number | null;
+    skills?: string[];
   }> = [];
 
   for (const assignment of assignments) {
-    const exam = assignment.examId as unknown as (PopulatedExam & { kind?: ExamKind }) | null;
+    const exam = assignment.examId as unknown as (PopulatedExam & {
+      kind?: ExamKind;
+      sections?: Array<{ skill: string }>;
+    }) | null;
 
     if (!exam) continue;
 
@@ -482,6 +578,9 @@ export async function getMyAssignments(
       kind: examKind,
       type: examType,
       curriculum: exam.curriculum,
+      showScoreAfterSubmit: assignment.showScoreAfterSubmit,
+      maxAttempts: assignment.maxAttempts ?? null,
+      skills: [...new Set(exam.sections?.map(({ skill }) => skill) ?? [])],
     });
   }
 
@@ -514,6 +613,7 @@ export async function getMyAssignments(
           );
     const selected = selectAssignmentAttempt(candidates);
     const resolvedStatus: SubmissionStatus = selected ? selected.status : "not_started";
+    const showScore = !isHiddenStudentAttempt("student", entry);
     const deadlinePassed = Boolean(
       entry.deadline && entry.deadline.getTime() < Date.now()
     );
@@ -530,8 +630,14 @@ export async function getMyAssignments(
       classId: entry.classId,
       className: entry.className,
       attemptId: selected ? selected._id.toString() : null,
+      ...(showScore ? {} : { showScore: false }),
+      skills: entry.skills,
+      maxAttempts: entry.maxAttempts,
+      attemptsUsed: directAttempts.filter(
+        ({ status }) => status === "submitted" || status === "expired"
+      ).length,
       scores:
-        selected && (selected.status === "submitted" || selected.status === "expired")
+        showScore && selected && (selected.status === "submitted" || selected.status === "expired")
           ? entry.kind === "practice"
             ? {
                 ...selected.scores,
@@ -685,7 +791,7 @@ export async function getAssignmentProgress(
   role: string
 ): Promise<AssignmentProgressResult> {
   const assignment = await AssignmentModel.findById(assignmentId)
-    .populate("examId", "title durationMinutes sections.skill")
+    .populate("examId", "title durationMinutes kind scoringMode sections.skill")
     .populate("classId", "name code students");
 
   if (!assignment) {
@@ -734,11 +840,32 @@ export async function getAssignmentProgress(
           assignmentId: assignment._id,
           studentId: { $in: studentIds },
         })
-          .select("_id studentId assignmentId status scores submittedAt updatedAt createdAt suspicious")
+          .select("_id studentId assignmentId status scores startedAt submittedAt updatedAt createdAt suspicious isLateSubmission totalPoints")
           .lean()) as unknown as IAttempt[])
       : [];
 
-  return formatAssignmentProgressResult(assignment, studentList, attempts);
+  const progress = formatAssignmentProgressResult(assignment, studentList, attempts);
+  const hydratedAssignment = assignment as unknown as { examId?: { _id?: Types.ObjectId; kind?: ExamKind } | null };
+  const hasWriting = progress.assignment.examSkills.includes("writing");
+  const writingIds = hasWriting ? progress.students.flatMap((row) =>
+    (row.status === "submitted" || row.status === "expired") && row.attemptId ? [row.attemptId] : []
+  ) : [];
+  const [analysis, gradedIds] = await Promise.all([
+    hydratedAssignment.examId?._id && attempts.length
+      ? getAssignmentExamAnalytics(hydratedAssignment.examId._id.toString(), assignment._id, studentIds) : null,
+    writingIds.length ? WritingReviewModel.distinct("attemptId", { attemptId: { $in: writingIds } }) : [],
+  ]);
+  const graded = new Set(gradedIds.map(String));
+  for (const row of progress.students) {
+    if (row.attemptId && writingIds.includes(row.attemptId)) row.writingGraded = graded.has(row.attemptId);
+  }
+  return {
+    ...progress,
+    overview: { ...progress.overview, pendingWritingCount: writingIds.length - graded.size },
+    bandDistribution: analysis?.bandDistribution ?? [],
+    practiceDistribution: analysis?.practiceDistribution ?? [],
+    topMissedQuestions: analysis?.hardestQuestions ?? [],
+  };
 }
 
 export async function exportAssignmentCsv(

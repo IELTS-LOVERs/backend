@@ -7,8 +7,10 @@ import {
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { buildResultDetails } from "../attempts/attempt-grading.js";
+import { resolveHiddenAssignmentIdsForStudent } from "../attempts/attempt-visibility.util.js";
 import {
   AttemptModel,
+  OUTCOME_EXCLUDED_REVIEW_STATUSES,
   type IAttemptResultDetail,
   type IAttemptScores,
 } from "../attempts/attempt.model.js";
@@ -18,6 +20,8 @@ import { ExamModel } from "../exams/exam.model.js";
 import { assertOwnership } from "../exams/exam.service.js";
 import type { SkillType } from "../questions/question.model.js";
 import { UserModel } from "../users/user.model.js";
+import { getStudentIntelligence, summarizeMastery } from "./student-intelligence.js";
+import { getClassIntelligence, type ClassAnalyticsRange, type ClassLearningAttempt } from "./class-intelligence.js";
 import type {
   BandDistributionBucket,
   ClassAnalytics,
@@ -37,11 +41,12 @@ interface AnalyticsExamAttempt {
   answers?: { questionId: Types.ObjectId; value: string }[];
   resultDetails?: IAttemptResultDetail[];
   scores?: IAttemptScores;
-}
-
-interface ClassAttemptDoc {
-  studentId: Types.ObjectId;
-  scores?: IAttemptScores;
+  correctCount?: number;
+  totalPoints?: number;
+  startedAt?: Date;
+  submittedAt?: Date;
+  examKind?: "mock" | "practice";
+  scoringMode?: "band" | "raw";
 }
 
 interface SkillAccumulator {
@@ -98,7 +103,19 @@ function averageFromAccumulator(acc: SkillAccumulator | undefined): number | nul
 export async function getExamAnalytics(
   examId: string,
   userId: string,
-  role: string
+  role: string,
+  classId?: string
+): Promise<ExamAnalytics> {
+  return analyzeExam(examId, { userId, role, classId });
+}
+
+export async function getAssignmentExamAnalytics(examId: string, assignmentId: Types.ObjectId, studentIds: string[]) {
+  return analyzeExam(examId, { assignmentId, studentIds });
+}
+
+async function analyzeExam(examId: string, scope:
+  { userId: string; role: string; classId?: string } |
+  { assignmentId: Types.ObjectId; studentIds: string[] }
 ): Promise<ExamAnalytics> {
   if (!OBJECT_ID_REGEX.test(examId)) {
     throw new BadRequestError("INVALID_EXAM_ID", "Mã đề thi không hợp lệ.");
@@ -106,12 +123,14 @@ export async function getExamAnalytics(
 
   const exam = (await ExamModel.findById(examId)
     .select(
-      "title status createdBy sections.skill sections.part sections.title sections.questionGroups._id sections.questionGroups.groupType sections.questionGroups.config sections.questionGroups.questions._id sections.questionGroups.questions.questionNumber sections.questionGroups.questions.prompt sections.questionGroups.questions.acceptedAnswers sections.questionGroups.questions.points"
+      "title status createdBy kind scoringMode sections.skill sections.part sections.title sections.questionGroups._id sections.questionGroups.groupType sections.questionGroups.config sections.questionGroups.questions._id sections.questionGroups.questions.questionNumber sections.questionGroups.questions.prompt sections.questionGroups.questions.acceptedAnswers sections.questionGroups.questions.points"
     )
     .lean()) as
     | (RawExamObject & {
         status: string;
         createdBy: Types.ObjectId | string;
+        kind?: "mock" | "practice";
+        scoringMode?: "band" | "raw";
       })
     | null;
 
@@ -119,14 +138,25 @@ export async function getExamAnalytics(
     throw new NotFoundError("Đề thi không tồn tại.");
   }
 
-  assertOwnership(exam as unknown as Parameters<typeof assertOwnership>[0], userId, role);
+  let attemptScope: Record<string, unknown> = {};
+  if ("userId" in scope) {
+    assertOwnership(exam as unknown as Parameters<typeof assertOwnership>[0], scope.userId, scope.role);
+    if (scope.classId) attemptScope = {
+      studentId: { $in: await getExamClassStudents(scope.classId, scope.userId, scope.role) },
+    };
+  } else {
+    attemptScope = { assignmentId: scope.assignmentId, studentId: { $in: scope.studentIds } };
+  }
 
   const examObj: RawExamObject = exam;
 
   const sectionStats = new Map<string, SectionAccuracy>();
   const questionMetaMap = new Map<
     string,
-    { skill: SkillType; part: number; sectionKey: string; prompt: string }
+    {
+      skill: SkillType; part: number; sectionKey: string; prompt: string;
+      questionNumber?: number; groupType?: string; acceptedAnswer?: string;
+    }
   >();
   const singleSectionCountBySkill = new Map<SkillType, number>();
   const singleSectionKeyBySkill = new Map<SkillType, string>();
@@ -172,6 +202,9 @@ export async function getExamAnalytics(
           part: section.part,
           sectionKey,
           prompt: q.prompt ?? "",
+          questionNumber: q.questionNumber,
+          groupType: group.groupType,
+          acceptedAnswer: q.acceptedAnswers?.[0],
         });
       }
     }
@@ -180,21 +213,33 @@ export async function getExamAnalytics(
   const attemptsCursor = AttemptModel.find({
     examId: exam._id,
     status: { $in: ["submitted", "expired"] },
+    "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
+    ...attemptScope,
   })
-    .select("scores resultDetails answers")
+    .select("_id scores resultDetails answers correctCount examKind scoringMode totalPoints startedAt submittedAt")
     .lean()
     .cursor() as AsyncIterable<AnalyticsExamAttempt>;
 
-  const questionStats = new Map<string, HardestQuestion>();
+  const questionStats = new Map<string, HardestQuestion & {
+    opportunities: DiscriminationSample[];
+    wrongAnswers: Map<string, { value: string; count: number }>;
+  }>();
   const bandCounts = new Map<number, number>();
   let totalAttempts = 0;
   let overallBandSum = 0;
   let overallBandCount = 0;
+  let durationSum = 0;
+  let durationSamples = 0;
+  let blankSum = 0;
+  let blankSamples = 0;
+  const practiceBins = [0, 0, 0, 0];
 
   for await (const attempt of attemptsCursor) {
     totalAttempts += 1;
 
-    const overall = attempt.scores?.overallBand;
+    const rawMode = exam.kind === "practice" || exam.scoringMode === "raw" ||
+      attempt.examKind === "practice" || attempt.scoringMode === "raw";
+    const overall = rawMode ? undefined : attempt.scores?.overallBand;
     if (typeof overall === "number" && !Number.isNaN(overall)) {
       overallBandSum += overall;
       overallBandCount += 1;
@@ -206,10 +251,33 @@ export async function getExamAnalytics(
       Array.isArray(attempt.resultDetails) && attempt.resultDetails.length > 0
         ? attempt.resultDetails
         : buildResultDetails(examObj, attempt.answers ?? []).details;
+    const raw = (attempt.scores?.listeningRaw ?? 0) + (attempt.scores?.readingRaw ?? 0);
+    if (attempt.startedAt && attempt.submittedAt) {
+      durationSum += Math.max(0, (+attempt.submittedAt - +attempt.startedAt) / 1000);
+      durationSamples += 1;
+    }
+    const objective = details.filter((row) => row.skill !== "writing" && !row.groupType?.startsWith("writing"));
+    if (objective.length) {
+      blankSum += objective.filter((row) => !row.studentAnswer?.trim()).length / objective.length * 100;
+      blankSamples += 1;
+    }
+    if (rawMode && attempt.totalPoints && attempt.totalPoints > 0) {
+      practiceBins[Math.max(0, Math.min(3, Math.floor(raw / attempt.totalPoints * 5) - 1))] += 1;
+    }
+    const rank = {
+      rankScore: overall,
+      raw,
+      objectiveRank: rawMode && attempt.totalPoints && attempt.totalPoints > 0 ? raw / attempt.totalPoints : raw,
+      submittedAt: attempt.submittedAt ?? attempt.startedAt,
+      correctCount: attempt.correctCount ?? details.filter((item) => item.isCorrect).length,
+      id: attempt._id?.toString() ?? String(totalAttempts),
+    };
+    const countedIds = new Set<string>();
 
     for (const detail of details) {
       const qId = detail.questionId ? detail.questionId.toString() : "";
-      if (!qId) continue;
+      if (!qId || countedIds.has(qId)) continue;
+      countedIds.add(qId);
 
       if (
         detail.skill === "writing" ||
@@ -231,7 +299,7 @@ export async function getExamAnalytics(
         detail.studentAnswer !== null &&
         detail.studentAnswer !== undefined &&
         detail.studentAnswer.trim() !== "";
-      const isCorrect = Boolean(detail.isCorrect);
+      const isCorrect = answered && Boolean(detail.isCorrect);
 
       const sectionKey = meta?.sectionKey ?? singleSectionKeyBySkill.get(skill);
       if (sectionKey) {
@@ -250,13 +318,25 @@ export async function getExamAnalytics(
           prompt: detail.prompt || meta?.prompt || "",
           skill,
           part: meta?.part ?? 1,
+          questionNumber: detail.questionNumber ?? meta?.questionNumber,
+          groupType: detail.groupType ?? meta?.groupType,
+          acceptedAnswer: detail.acceptedAnswers?.[0] ?? meta?.acceptedAnswer ?? "",
           answered: 0,
           correct: 0,
           accuracy: 0,
-        } satisfies HardestQuestion);
+          opportunities: [],
+          wrongAnswers: new Map<string, { value: string; count: number }>(),
+        });
 
       if (answered) existingQuestion.answered += 1;
       if (isCorrect) existingQuestion.correct += 1;
+      existingQuestion.opportunities.push({ ...rank, correct: isCorrect });
+      if (answered && !isCorrect && detail.studentAnswer) {
+        const value = detail.studentAnswer.trim();
+        const key = value.toLocaleLowerCase("vi");
+        const wrong = existingQuestion.wrongAnswers.get(key);
+        existingQuestion.wrongAnswers.set(key, { value: wrong?.value ?? value, count: (wrong?.count ?? 0) + 1 });
+      }
       questionStats.set(qId, existingQuestion);
     }
   }
@@ -266,17 +346,52 @@ export async function getExamAnalytics(
       ? []
       : [...sectionStats.values()].map((section) => ({
           ...section,
-          accuracy: section.answered > 0 ? section.correct / section.answered : 0,
+          accuracy: section.totalQuestions > 0 ? section.correct / section.totalQuestions : 0,
         }));
 
-  const hardestQuestions = [...questionStats.values()]
-    .filter((question) => question.answered > 0)
-    .map((question) => ({
-      ...question,
-      accuracy: question.correct / question.answered,
-    }))
-    .sort((a, b) => a.accuracy - b.accuracy || b.answered - a.answered)
-    .slice(0, 10);
+  const allQuestionsAnalysis: HardestQuestion[] = [...questionStats.values()]
+    .map(({ opportunities, wrongAnswers, ...question }): HardestQuestion => {
+      const totalSubmitted = opportunities.length;
+      const blankCount = totalSubmitted - question.answered;
+      const wrongCount = question.answered - question.correct;
+      const topWrong = [...wrongAnswers.values()].sort((a, b) =>
+        b.count - a.count || a.value.localeCompare(b.value, "vi")
+      )[0];
+      const discriminationIndex = computeDiscriminationIndex(opportunities);
+      return {
+        ...question,
+        totalSubmitted,
+        blankCount,
+        wrongCount,
+        accuracy: question.correct / totalSubmitted,
+        accuracyPct: Math.round(question.correct / totalSubmitted * 100),
+        wrongRatePct: Math.round((wrongCount + blankCount) / totalSubmitted * 100),
+        blankRatePct: Math.round(blankCount / totalSubmitted * 100),
+        topWrongAnswer: topWrong ? {
+          ...topWrong, pct: roundToOneDecimal(topWrong.count / totalSubmitted * 100),
+        } : null,
+        discriminationIndex,
+        discriminationFlag: discriminationIndex === null ? null
+          : discriminationIndex >= 0.3 ? "good"
+          : discriminationIndex > 0 ? "moderate" : "poor_review_key",
+      };
+    })
+    .sort((a, b) => a.accuracy - b.accuracy || b.answered - a.answered);
+  const hardestQuestions = allQuestionsAnalysis.slice(0, 10);
+  const mastery = new Map<string, Parameters<typeof summarizeMastery>[0]>();
+  for (const row of allQuestionsAnalysis) {
+    if (!row.groupType || !row.totalSubmitted || row.skill === "writing") continue;
+    const key = `${row.skill}:${row.groupType}`;
+    const counts = mastery.get(key) ?? {
+      skill: row.skill, groupType: row.groupType, totalQuestions: 0, correctCount: 0,
+      wrongCount: 0, blankCount: 0, recent: [],
+    };
+    counts.totalQuestions += row.totalSubmitted;
+    counts.correctCount += row.correct;
+    counts.wrongCount += row.wrongCount ?? 0;
+    counts.blankCount += row.blankCount ?? 0;
+    mastery.set(key, counts);
+  }
 
   const bandDistribution: BandDistributionBucket[] = [...bandCounts.entries()]
     .map(([band, count]) => ({ band, count }))
@@ -289,32 +404,68 @@ export async function getExamAnalytics(
       status: exam.status,
     },
     totalAttempts,
+    totalSubmittedAttempts: totalAttempts,
+    examKind: exam.kind ?? "mock",
     averageOverallBand:
       overallBandCount > 0
         ? roundToOneDecimal(overallBandSum / overallBandCount)
         : null,
     sections,
     hardestQuestions,
+    allQuestionsAnalysis,
     bandDistribution,
+    avgDurationSeconds: durationSamples ? Math.round(durationSum / durationSamples) : null,
+    avgBlankRatePct: blankSamples ? roundToOneDecimal(blankSum / blankSamples) : null,
+    practiceDistribution: ["<40%", "40–59%", "60–79%", "80–100%"]
+      .map((bucket, index) => ({ bucket, count: practiceBins[index] })),
+    groupTypeBreakdown: [...mastery.values()].map(summarizeMastery).sort((a, b) => a.accuracyPct - b.accuracyPct),
   };
+}
+
+async function getExamClassStudents(classId: string, userId: string, role: string) {
+  const cls = await ClassModel.findById(classId).select("teacherId students").lean();
+  if (!cls) throw new NotFoundError("Lớp học không tồn tại.");
+  if (role !== "admin" && cls.teacherId.toString() !== userId) {
+    throw new ForbiddenError("FORBIDDEN", "Bạn không có quyền phân tích lớp học này.");
+  }
+  return cls.students;
+}
+
+type DiscriminationSample = {
+  rankScore?: number; raw: number; objectiveRank?: number;
+  submittedAt?: Date; correctCount: number; id: string; correct: boolean;
+};
+
+export function computeDiscriminationIndex(samples: ReadonlyArray<DiscriminationSample>): number | null {
+  if (samples.length < 6) return null;
+  const count = Math.max(2, Math.ceil(samples.length * 0.27));
+  const rankByBand = samples.every(({ rankScore }) => rankScore !== undefined);
+  const ranked = [...samples].sort((a, b) =>
+    (rankByBand ? (b.rankScore ?? 0) - (a.rankScore ?? 0) : 0)
+    || (b.objectiveRank ?? b.raw) - (a.objectiveRank ?? a.raw) || b.correctCount - a.correctCount
+    || (a.submittedAt?.getTime() ?? 0) - (b.submittedAt?.getTime() ?? 0) || a.id.localeCompare(b.id));
+  const rate = (items: typeof ranked) => items.filter(({ correct }) => correct).length / count;
+  return Math.round((rate(ranked.slice(0, count)) - rate(ranked.slice(-count))) * 100) / 100;
 }
 
 export async function getClassAnalytics(
   classId: string,
   userId: string,
-  role: string
+  role: string,
+  range: ClassAnalyticsRange = "all"
 ): Promise<ClassAnalytics> {
   if (!OBJECT_ID_REGEX.test(classId)) {
     throw new BadRequestError("INVALID_CLASS_ID", "Mã lớp học không hợp lệ.");
   }
 
   const cls = (await ClassModel.findById(classId)
-    .select("name code teacherId students")
+    .select("name code teacherId students targetBand")
     .lean()) as {
     _id: Types.ObjectId;
     name: string;
     code: string;
     teacherId: Types.ObjectId | string;
+    targetBand?: number;
     students?: Array<Types.ObjectId | { _id?: Types.ObjectId }>;
   } | null;
 
@@ -341,29 +492,38 @@ export async function getClassAnalytics(
       totalStudents: 0,
       classAverages: emptySkillAverages(),
       students: [],
+      targetBand: cls.targetBand ?? null,
+      assignmentSeries: [], weeklySeries: [], bandHistogram: [], groupTypeBottlenecks: [],
+      writingCriteriaAverage: null, speakingAverage: null, studentQuadrants: [],
     };
   }
 
   const students = (await UserModel.find({ _id: { $in: studentIds } })
-    .select("fullName email")
+    .select("fullName email targetBand")
     .lean()) as Array<{
     _id: Types.ObjectId;
     fullName?: string;
     email?: string;
+    targetBand?: number;
   }>;
 
   const attemptsCursor = AttemptModel.find({
     studentId: { $in: studentIds },
     status: { $in: ["submitted", "expired"] },
+    "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
   })
-    .select("studentId scores")
+    .select("_id studentId assignmentId status submittedAt isLateSubmission examKind scoringMode totalPoints scores resultDetails")
     .lean()
-    .cursor() as AsyncIterable<ClassAttemptDoc>;
+    .cursor() as AsyncIterable<ClassLearningAttempt>;
 
   const scoreMap = new Map<string, StudentScoreAccumulator>();
-
+  const history: ClassLearningAttempt[] = [];
   for await (const attempt of attemptsCursor) {
     if (!attempt.studentId) continue;
+    history.push(attempt);
+  }
+  history.sort((a, b) => (b.submittedAt?.getTime() ?? 0) - (a.submittedAt?.getTime() ?? 0));
+  for (const attempt of history) {
     const sId = attempt.studentId.toString();
     let acc = scoreMap.get(sId);
     if (!acc) {
@@ -377,10 +537,11 @@ export async function getClassAnalytics(
       scoreMap.set(sId, acc);
     }
     acc.attempts += 1;
-    addBandToAccumulator(acc.listening, attempt.scores?.listeningBand);
-    addBandToAccumulator(acc.reading, attempt.scores?.readingBand);
-    addBandToAccumulator(acc.writing, attempt.scores?.writingBand);
-    addBandToAccumulator(acc.overall, attempt.scores?.overallBand);
+    if (attempt.examKind === "practice" || attempt.scoringMode === "raw") continue;
+    if (acc.listening.count < 3) addBandToAccumulator(acc.listening, attempt.scores?.listeningBand);
+    if (acc.reading.count < 3) addBandToAccumulator(acc.reading, attempt.scores?.readingBand);
+    if (acc.writing.count < 3) addBandToAccumulator(acc.writing, attempt.scores?.writingBand);
+    if (acc.overall.count < 3) addBandToAccumulator(acc.overall, attempt.scores?.overallBand);
   }
 
   const rows: ClassStudentRow[] = students.map((student) => {
@@ -415,6 +576,7 @@ export async function getClassAnalytics(
       overall: averageBand(rows.map((row) => row.overall)),
     },
     students: rows,
+    ...await getClassIntelligence(classId, students, history, cls.targetBand ?? null, range),
   };
 }
 
@@ -457,13 +619,14 @@ export async function getStudentProgress(
   }
 
   const student = (await UserModel.findById(studentId)
-    .select("fullName email role targetBand")
+    .select("fullName email role targetBand examDate")
     .lean()) as {
     _id: Types.ObjectId;
     role: string;
     fullName?: string;
     email?: string;
     targetBand?: number;
+    examDate?: Date;
   } | null;
 
   if (!student || student.role !== "student") {
@@ -475,7 +638,7 @@ export async function getStudentProgress(
     status: { $in: ["submitted", "expired"] },
   })
     .select(
-      "_id examId submittedAt scores examKind scoringMode skills questionCount totalPoints correctCount wrongCount blankCount"
+      "_id examId assignmentId startedAt submittedAt scores examKind scoringMode skills questionCount totalPoints correctCount wrongCount blankCount antiCheatReview"
     )
     .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
     .sort({ submittedAt: -1, _id: -1 })
@@ -483,6 +646,8 @@ export async function getStudentProgress(
     .lean()) as unknown as Array<{
     _id: Types.ObjectId;
     examId: unknown;
+    assignmentId?: Types.ObjectId | null;
+    startedAt?: Date;
     submittedAt?: Date;
     scores?: IAttemptScores;
     examKind?: "practice" | "mock";
@@ -493,7 +658,11 @@ export async function getStudentProgress(
     correctCount?: number;
     wrongCount?: number;
     blankCount?: number;
+    antiCheatReview?: { status: string };
   }>;
+  const hiddenIds = currentUser.role === "student" ? await resolveHiddenAssignmentIdsForStudent(studentId) : [];
+  const hiddenAssignmentIds = new Set(hiddenIds);
+  const intelligence = await getStudentIntelligence(studentId, hiddenIds, student.targetBand ?? null, student.examDate);
 
   // Sort chronologically (oldest -> newest) among the latest N attempts so trend charts flow left-to-right.
   const attempts = [...rawAttempts].sort((a, b) => {
@@ -515,6 +684,24 @@ export async function getStudentProgress(
     const examKind = attempt.examKind ?? exam?.kind;
     const scoringMode =
       examKind === "practice" ? "raw" : (attempt.scoringMode ?? exam?.scoringMode);
+    if (
+      (attempt.assignmentId && hiddenAssignmentIds.has(attempt.assignmentId.toString()))
+      || OUTCOME_EXCLUDED_REVIEW_STATUSES.some((status) => status === attempt.antiCheatReview?.status)
+    ) {
+      return {
+        attemptId: attempt._id.toString(),
+        examId: exam?._id?.toString() ?? null,
+        examTitle: exam?.title ?? "",
+        submittedAt: attempt.submittedAt ?? null,
+        listening: null,
+        reading: null,
+        writing: null,
+        overall: null,
+        examKind,
+        scoringMode,
+        showScore: false,
+      };
+    }
     const rawScore =
       attempt.scores?.listeningRaw !== undefined || attempt.scores?.readingRaw !== undefined
         ? (attempt.scores?.listeningRaw ?? 0) + (attempt.scores?.readingRaw ?? 0)
@@ -533,10 +720,10 @@ export async function getStudentProgress(
       examId: exam?._id ? exam._id.toString() : null,
       examTitle: exam?.title ?? "",
       submittedAt: attempt.submittedAt ?? null,
-      listening: attempt.scores?.listeningBand ?? null,
-      reading: attempt.scores?.readingBand ?? null,
+      listening: scoringMode === "raw" ? null : attempt.scores?.listeningBand ?? null,
+      reading: scoringMode === "raw" ? null : attempt.scores?.readingBand ?? null,
       writing: attempt.scores?.writingBand ?? null,
-      overall: attempt.scores?.overallBand ?? null,
+      overall: scoringMode === "raw" ? null : attempt.scores?.overallBand ?? null,
       ...(examKind ? { examKind } : {}),
       ...(scoringMode ? { scoringMode } : {}),
       ...(attempt.skills && attempt.skills.length > 0 ? { skills: attempt.skills } : {}),
@@ -548,6 +735,9 @@ export async function getStudentProgress(
       ...(rawScore !== undefined ? { rawScore } : {}),
       ...(totalPoints !== undefined ? { totalPoints } : {}),
       ...(percentage !== undefined ? { percentage } : {}),
+      ...(attempt.startedAt && attempt.submittedAt ? { durationSeconds:
+        Math.max(0, Math.round((+attempt.submittedAt - +attempt.startedAt) / 1000)),
+      } : {}),
     };
   });
 
@@ -560,12 +750,6 @@ export async function getStudentProgress(
     if (latest.overall === null && point.overall !== null) latest.overall = point.overall;
   }
 
-  const targetBand = student.targetBand ?? null;
-  const deltaFromTarget =
-    targetBand !== null && latest.overall !== null
-      ? roundToOneDecimal(latest.overall - targetBand)
-      : null;
-
   return {
     studentId,
     student: {
@@ -573,9 +757,8 @@ export async function getStudentProgress(
       fullName: student.fullName ?? "",
       email: student.email ?? "",
     },
-    targetBand,
     latest,
-    deltaFromTarget,
     points,
+    ...intelligence,
   };
 }

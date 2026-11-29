@@ -5,6 +5,7 @@ import { collectExamSkills } from "../exams/exam.mapper.js";
 import type { ExamKind, IExamCurriculum } from "../exams/exam.model.js";
 import type { SkillType } from "../questions/question.model.js";
 import type { AssignmentStatus, IAssignment } from "./assignment.model.js";
+import type { BandDistributionBucket, HardestQuestion } from "../analytics/analytics.model.js";
 
 export type SubmissionStatus = "not_started" | "in_progress" | "submitted" | "expired";
 
@@ -21,6 +22,13 @@ export interface TeacherAssignmentOverview {
   inProgressCount: number;
   notStartedCount: number;
   averageBand: number | null;
+  submittedOnTimeCount: number;
+  submittedLateCount: number;
+  expiredNotSubmittedCount: number;
+  pendingWritingCount?: number;
+  meanAccuracyPct?: number | null;
+  examKind?: ExamKind;
+  scoringMode?: "band" | "raw";
 }
 
 export interface AssignmentProgressStudent {
@@ -34,6 +42,12 @@ export interface AssignmentProgressStudent {
   scores?: IAttemptScores;
   submittedAt?: Date;
   suspicious?: boolean;
+  isLateSubmission?: boolean;
+  durationSeconds?: number;
+  rawScore?: number;
+  totalPoints?: number;
+  percentage?: number;
+  writingGraded?: boolean;
 }
 
 export interface AssignmentProgressResult {
@@ -53,6 +67,9 @@ export interface AssignmentProgressResult {
   };
   overview: TeacherAssignmentOverview;
   students: AssignmentProgressStudent[];
+  bandDistribution?: BandDistributionBucket[];
+  practiceDistribution?: Array<{ bucket: string; count: number }>;
+  topMissedQuestions?: HardestQuestion[];
 }
 
 export interface TeacherAssignmentSummary {
@@ -244,6 +261,19 @@ export function buildAssignmentStudentProgress(
     }
     if (bestAttempt.submittedAt) {
       item.submittedAt = bestAttempt.submittedAt;
+      item.isLateSubmission = bestAttempt.status === "expired" ||
+        (bestAttempt.isLateSubmission ?? Boolean(deadline && bestAttempt.submittedAt > deadline));
+      if (bestAttempt.startedAt) {
+        item.durationSeconds = Math.max(0, Math.round(
+          (bestAttempt.submittedAt.getTime() - bestAttempt.startedAt.getTime()) / 1000
+        ));
+      }
+    }
+    if (bestAttempt.totalPoints > 0 &&
+      (bestAttempt.scores?.listeningRaw != null || bestAttempt.scores?.readingRaw != null)) {
+      item.rawScore = (bestAttempt.scores.listeningRaw ?? 0) + (bestAttempt.scores.readingRaw ?? 0);
+      item.totalPoints = bestAttempt.totalPoints;
+      item.percentage = Math.round(item.rawScore / item.totalPoints * 100);
     }
     if (typeof bestAttempt.suspicious === "boolean") {
       item.suspicious = bestAttempt.suspicious;
@@ -258,6 +288,9 @@ export function buildAssignmentOverview(
 ): TeacherAssignmentOverview {
   const totalStudents = students.length;
   let submittedCount = 0;
+  let submittedOnTimeCount = 0;
+  let submittedLateCount = 0;
+  let expiredNotSubmittedCount = 0;
   let inProgressCount = 0;
   let notStartedCount = 0;
 
@@ -267,10 +300,14 @@ export function buildAssignmentOverview(
       (item.status === "expired" && item.attemptId !== null)
     ) {
       submittedCount += 1;
+      if (item.status === "expired" || item.isLateSubmission) submittedLateCount += 1;
+      else submittedOnTimeCount += 1;
     } else if (item.status === "in_progress") {
       inProgressCount += 1;
     } else if (item.status === "not_started") {
       notStartedCount += 1;
+    } else if (item.status === "expired") {
+      expiredNotSubmittedCount += 1;
     }
   }
 
@@ -296,6 +333,9 @@ export function buildAssignmentOverview(
     inProgressCount,
     notStartedCount,
     averageBand,
+    submittedOnTimeCount,
+    submittedLateCount,
+    expiredNotSubmittedCount,
   };
 }
 
@@ -322,9 +362,14 @@ export function formatAssignmentProgressResult(
   const examObj = assignment.examId as {
     _id?: Types.ObjectId;
     title?: string;
+    kind?: ExamKind;
+    scoringMode?: "band" | "raw";
     sections?: Array<{ skill?: string | null }>;
   } | null;
   const targetExamId = examObj?._id ?? (assignment.examId as Types.ObjectId | undefined);
+  const kind = examObj?.kind ?? "mock";
+  const scoringMode = kind === "practice" ? "raw" : examObj?.scoringMode ?? "band";
+  const percentages = students.flatMap((item) => item.percentage == null ? [] : [item.percentage]);
   const classObj = assignment.classId as {
     _id?: Types.ObjectId;
     name?: string;
@@ -349,7 +394,13 @@ export function formatAssignmentProgressResult(
             }
           : null,
     },
-    overview,
+    overview: {
+      ...overview,
+      averageBand: scoringMode === "raw" ? null : overview.averageBand,
+      examKind: kind,
+      scoringMode,
+      meanAccuracyPct: percentages.length ? Math.round(percentages.reduce((sum, val) => sum + val, 0) / percentages.length) : null,
+    },
     students,
   };
 }
