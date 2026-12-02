@@ -7,6 +7,7 @@ import { toStoredBannerUrl } from "../../config/minio.js";
 import { ExamModel } from "../exams/exam.model.js";
 import {
   CollectionModel,
+  type CollectionSkill,
   type ICollection,
 } from "./collection.model.js";
 import type {
@@ -28,6 +29,7 @@ export interface CollectionWithStats {
   bannerUrl?: string;
   orderIndex: number;
   isPremium?: boolean;
+  skills?: CollectionSkill[];
   childCount: number;
   examCount: number;
   readingCount: number;
@@ -44,6 +46,7 @@ export interface CollectionTreeNode {
   bannerUrl?: string;
   orderIndex: number;
   isPremium?: boolean;
+  skills?: CollectionSkill[];
   examCount: number;
   directExamCount: number;
   readingCount: number;
@@ -57,6 +60,7 @@ export interface CollectionTreeNode {
     bannerUrl?: string;
     orderIndex: number;
     isPremium?: boolean;
+    skills?: CollectionSkill[];
     examCount: number;
     readingCount: number;
     listeningCount: number;
@@ -191,7 +195,7 @@ export async function listCollections(
 
   const [pagedDocs, total] = await Promise.all([
     CollectionModel.find(filter)
-      .select("_id name parentId description bannerUrl orderIndex isPremium createdAt updatedAt")
+      .select("_id name parentId description bannerUrl orderIndex isPremium skills createdAt updatedAt")
       .collation({ locale: "vi", numericOrdering: true })
       .sort({ orderIndex: 1, name: 1, createdAt: -1 })
       .skip(skip)
@@ -275,6 +279,7 @@ export async function listCollections(
         bannerUrl: await resolveBannerUrl(doc.bannerUrl),
         orderIndex: doc.orderIndex,
         isPremium: Boolean(doc.isPremium),
+        skills: doc.skills?.length ? doc.skills : undefined,
         childCount: childCountMap.get(String(doc._id)) || 0,
         examCount: stats.totalExams,
         readingCount: stats.readingCount,
@@ -297,7 +302,7 @@ export async function listCollections(
 
 export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
   const allCollections = await CollectionModel.find({})
-    .select("_id name parentId description bannerUrl orderIndex isPremium")
+    .select("_id name parentId description bannerUrl orderIndex isPremium skills")
     .lean()
     .exec();
 
@@ -379,6 +384,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
             bannerUrl: await resolveBannerUrl(c.bannerUrl),
             orderIndex: c.orderIndex,
             isPremium: Boolean(c.isPremium),
+            skills: c.skills?.length ? c.skills : undefined,
             examCount: cStats.totalExams,
             readingCount: cStats.readingCount,
             listeningCount: cStats.listeningCount,
@@ -400,6 +406,7 @@ export async function getCollectionTree(): Promise<CollectionTreeNode[]> {
         bannerUrl: await resolveBannerUrl(root.bannerUrl),
         orderIndex: root.orderIndex,
         isPremium: Boolean(root.isPremium),
+        skills: root.skills?.length ? root.skills : undefined,
         examCount: totalExamCount,
         directExamCount: rootStats.totalExams,
         readingCount: totalReadingCount,
@@ -527,6 +534,7 @@ export async function createCollection(
     bannerUrl: toStoredBannerUrl(data.bannerUrl),
     orderIndex,
     isPremium: data.isPremium ?? false,
+    ...(data.skills !== undefined ? { skills: Array.from(new Set(data.skills)) } : {}),
     createdBy: userId,
   });
 
@@ -605,6 +613,9 @@ export async function updateCollection(
   }
   if (data.isPremium !== undefined) {
     collection.isPremium = data.isPremium;
+  }
+  if (data.skills !== undefined) {
+    collection.skills = Array.from(new Set(data.skills));
   }
 
   await collection.save();

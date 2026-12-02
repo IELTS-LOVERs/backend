@@ -50,6 +50,13 @@ export async function addStudent(req: Request, res: Response): Promise<void> {
   sendSuccess(res, result);
 }
 
+export async function batchAddStudents(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const classId = req.params.id as string;
+  const result = await classService.batchAddStudents(classId, user.id, user.role, req.body);
+  sendSuccess(res, result);
+}
+
 export async function removeStudent(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const classId = req.params.id as string;

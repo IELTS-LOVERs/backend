@@ -557,6 +557,10 @@ export async function getMyAttempts(
       startedAt: attempt.startedAt,
       expiresAt: attempt.expiresAt,
       submittedAt: attempt.submittedAt ?? null,
+      ...(attempt.isUnlimitedTime ? { isUnlimitedTime: true } : {}),
+      ...(attempt.customDurationMinutes !== undefined
+        ? { customDurationMinutes: attempt.customDurationMinutes }
+        : {}),
       ...(attempt.isLateSubmission !== undefined ? { isLateSubmission: attempt.isLateSubmission } : {}),
       ...(attempt.submittedAt && attempt.startedAt ? { durationSeconds: Math.max(0, Math.round(
         (attempt.submittedAt.getTime() - attempt.startedAt.getTime()) / 1000

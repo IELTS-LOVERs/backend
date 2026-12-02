@@ -30,6 +30,8 @@ export interface IAttemptResultDetail {
   explanation: string | null;
   prompt?: string;
   promptDoc?: RichDocValue | null;
+  instructions?: string;
+  instructionsDoc?: RichDocValue | null;
   mediaIds?: Types.ObjectId[];
   /** Maximum points of the question at snapshot time. */
   points?: number;
@@ -105,6 +107,8 @@ export interface IAttempt extends mongoose.Document {
   questionOrder: string[];
   examKind: ExamKind;
   practiceMode?: "free" | "premium";
+  isUnlimitedTime?: boolean;
+  customDurationMinutes?: number;
   scoringMode?: "band" | "raw";
   bandConversionSnapshot?: IBandConversion;
   skills: Array<"listening" | "reading" | "writing">;
@@ -141,6 +145,8 @@ const AttemptResultDetailSchema = new Schema<IAttemptResultDetail>(
     explanation: { type: String, default: null },
     prompt: { type: String },
     promptDoc: { type: Schema.Types.Mixed },
+    instructions: { type: String },
+    instructionsDoc: { type: Schema.Types.Mixed },
     mediaIds: { type: [Schema.Types.ObjectId], default: undefined },
     points: { type: Number },
   },
@@ -187,6 +193,8 @@ const AttemptSchema = new Schema<IAttempt>(
       index: true,
     },
     practiceMode: { type: String, enum: ["free", "premium"] },
+    isUnlimitedTime: { type: Boolean, default: false },
+    customDurationMinutes: { type: Number },
     // Snapshot để đổi scoringMode trên Exam không làm thay đổi kết quả cũ.
     scoringMode: { type: String, enum: ["band", "raw"] },
     bandConversionSnapshot: { type: Schema.Types.Mixed },

@@ -45,6 +45,35 @@ export const ListUsersSchema = z.object({
  * `unassigned=true` lọc ra những bạn chưa thuộc lớp nào — đây là nhóm giáo viên
  * cần thêm vào lớp.
  */
+export const MILESTONE_KEYS = [
+  "entrance",
+  "midterm_1",
+  "final_1",
+  "midterm_2",
+  "final_course",
+] as const;
+
+const nullableDateSchema = z
+  .union([
+    z.iso.datetime(),
+    z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Ngày không hợp lệ (YYYY-MM-DD)"),
+    z.null(),
+  ])
+  .optional();
+
+const bandScoreNullable = z.number().min(0).max(9).nullable().optional();
+
+export const MilestoneTestEntrySchema = z.object({
+  milestoneKey: z.enum(MILESTONE_KEYS),
+  label: z.string().trim().max(60).optional(),
+  testDate: nullableDateSchema,
+  listening: bandScoreNullable,
+  reading: bandScoreNullable,
+  writing: bandScoreNullable,
+  speaking: bandScoreNullable,
+  notes: z.string().trim().max(500).optional(),
+});
+
 export const ListStudentsSchema = z.object({
   query: z.object({
     status: z.enum(ALL_USER_STATUSES).optional(),
@@ -54,8 +83,37 @@ export const ListStudentsSchema = z.object({
       .enum(["true", "false"])
       .optional()
       .transform((value) => value === "true"),
+    forClassPicker: z
+      .enum(["true", "false"])
+      .optional()
+      .transform((value) => value === "true"),
+    examSoon: z
+      .enum(["true", "false"])
+      .optional()
+      .transform((value) => value === "true"),
+    includeUpcomingCount: z
+      .enum(["true", "false"])
+      .optional()
+      .transform((value) => value === "true"),
+    excludeClassId: z.string().regex(/^[0-9a-fA-F]{24}$/).optional(),
     page: z.coerce.number().int().positive().default(1),
-    limit: z.coerce.number().int().positive().max(100).default(20),
+    limit: z.coerce.number().int().positive().max(200).default(20),
+  }),
+});
+
+export const UpdateStudentTrackingSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Thiếu ID người dùng"),
+  }),
+  body: z.object({
+    phone: z.string().trim().max(30).nullable().optional(),
+    parentPhone: z.string().trim().max(30).nullable().optional(),
+    classLevelLabel: z.string().trim().max(80).nullable().optional(),
+    targetBand: z.number().min(0).max(9).nullable().optional(),
+    examDate: nullableDateSchema,
+    tuitionFee: z.string().trim().max(120).nullable().optional(),
+    academicNotes: z.string().trim().max(2000).nullable().optional(),
+    milestoneTests: z.array(MilestoneTestEntrySchema).max(10).optional(),
   }),
 });
 
@@ -113,6 +171,7 @@ export type AdminResetPasswordBody = z.infer<typeof AdminResetPasswordSchema>["b
 export type UpdateProfileBody = z.infer<typeof UpdateProfileSchema>["body"];
 export type ListUsersQuery = z.infer<typeof ListUsersSchema>["query"];
 export type ListStudentsQuery = z.infer<typeof ListStudentsSchema>["query"];
+export type UpdateStudentTrackingBody = z.infer<typeof UpdateStudentTrackingSchema>["body"];
 export type CreateUserBody = z.infer<typeof CreateUserSchema>["body"];
 export type UpdateUserStatusBody = z.infer<typeof UpdateUserStatusSchema>["body"];
 export type ApproveUserBody = z.infer<typeof ApproveUserSchema>["body"];

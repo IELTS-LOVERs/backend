@@ -137,6 +137,16 @@ export interface HeatmapResponse {
   };
 }
 
+const WRITING_SUBTYPE_SET = new Set([
+  "dynamic",
+  "static",
+  "maps",
+  "process",
+  "opinion",
+  "discussion",
+  "two_part_questions",
+]);
+
 /**
  * Student Practice Catalog with individual progress
  */
@@ -160,8 +170,14 @@ export async function getPracticeCatalog(
     filter["sections.skill"] = query.skill;
   }
 
-  if (query.questionType) {
-    filter["sections.questionGroups.groupType"] = query.questionType;
+  if (query.writingTaskType) {
+    filter["sections.questionGroups.config.writingTaskType"] = query.writingTaskType;
+  } else if (query.questionType) {
+    if (WRITING_SUBTYPE_SET.has(query.questionType)) {
+      filter["sections.questionGroups.config.writingTaskType"] = query.questionType;
+    } else {
+      filter["sections.questionGroups.groupType"] = query.questionType;
+    }
   }
 
   if (query.search) {
@@ -245,7 +261,7 @@ export async function getPracticeCatalog(
   const [exams, total] = await Promise.all([
     ExamModel.find(filter)
       .select(
-        "_id title bannerUrl durationMinutes createdAt kind isPremium difficulty targetBandRange curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
+        "_id title bannerUrl durationMinutes createdAt kind isPremium difficulty targetBandRange curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.writingTaskType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
       )
       .sort({
         "curriculum.collectionName": 1,
@@ -396,6 +412,10 @@ export async function getPracticeCatalog(
         for (const group of section.questionGroups || []) {
           if (group.groupType && !questionTypes.includes(group.groupType)) {
             questionTypes.push(group.groupType);
+          }
+          const wt = (group.config as { writingTaskType?: unknown } | undefined)?.writingTaskType;
+          if (typeof wt === "string" && wt && !questionTypes.includes(wt)) {
+            questionTypes.push(wt);
           }
         }
       }

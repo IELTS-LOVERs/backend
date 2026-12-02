@@ -120,9 +120,36 @@ export interface StudentProgressStudent {
   email: string;
 }
 
+import type { MilestoneKey } from "../users/user.model.js";
+
+export interface StudentMilestoneEntryView {
+  milestoneKey: MilestoneKey;
+  label: string | null;
+  testDate: Date | null;
+  listening: number | null;
+  reading: number | null;
+  writing: number | null;
+  speaking: number | null;
+  notes: string | null;
+}
+
+export interface StudentTrackingSummary {
+  phone: string | null;
+  parentPhone: string | null;
+  classLevelLabel: string | null;
+  targetBand: number | null;
+  examDate: Date | null;
+  daysToExam: number | null;
+  isExamWithinTwoMonths: boolean;
+  tuitionFee: string | null;
+  academicNotes: string | null;
+  milestoneTests: StudentMilestoneEntryView[];
+}
+
 export interface StudentProgress extends Partial<Awaited<ReturnType<typeof import("./student-intelligence.js").getStudentIntelligence>>> {
   studentId: string;
   student: StudentProgressStudent;
+  studentTracking?: StudentTrackingSummary;
   targetBand: number | null;
   latest: ClassSkillAverages;
   deltaFromTarget: number | null;

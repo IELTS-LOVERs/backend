@@ -13,6 +13,7 @@ import {
   ListUsersSchema,
   RejectUserSchema,
   UpdateProfileSchema,
+  UpdateStudentTrackingSchema,
   UpdateUserStatusSchema,
   UpdateUserTierSchema,
 } from "./user.validation.js";
@@ -75,6 +76,13 @@ router.patch(
   requireRoles("teacher", "admin"),
   validate(UpdateUserStatusSchema),
   userController.updateUserStatus
+);
+router.patch(
+  "/:id/tracking",
+  authenticate,
+  requireRoles("teacher", "admin"),
+  validate(UpdateStudentTrackingSchema),
+  userController.updateStudentTracking
 );
 router.delete(
   "/:id",

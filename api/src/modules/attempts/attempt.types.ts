@@ -81,6 +81,8 @@ export interface StartAttemptResult {
   startedAt: Date;
   expiresAt: Date;
   remainingSeconds: number;
+  isUnlimitedTime?: boolean;
+  customDurationMinutes?: number;
   status: AttemptStatus;
   exam: CandidateExam;
   /** Current content revision of the exam (see `Exam.contentRevision`). */
@@ -95,7 +97,10 @@ export interface RecoveryAnswer {
 export interface AttemptRecoveryResult {
   attemptId: string;
   status: AttemptStatus;
+  startedAt?: Date;
   remainingSeconds: number;
+  isUnlimitedTime?: boolean;
+  customDurationMinutes?: number;
   answers: RecoveryAnswer[];
   exam: CandidateExam;
   /** Current content revision of the exam (see `Exam.contentRevision`). */
@@ -106,18 +111,21 @@ export interface AttemptRevisionResult {
   revision: number;
   status: AttemptStatus;
   remainingSeconds: number;
+  isUnlimitedTime?: boolean;
 }
 
 export interface AttemptExamResult {
   exam: CandidateExam;
   revision: number;
   remainingSeconds: number;
+  isUnlimitedTime?: boolean;
   updatedAt: Date;
 }
 
 export interface AutosaveResult {
   savedCount: number;
   serverRemainingSeconds: number;
+  isUnlimitedTime?: boolean;
 }
 
 export interface SubmitAttemptResult {
@@ -314,6 +322,8 @@ export interface MyAttemptItem {
   startedAt: Date;
   expiresAt: Date;
   submittedAt: Date | null;
+  isUnlimitedTime?: boolean;
+  customDurationMinutes?: number;
   status: AttemptStatus;
   scores: IAttemptScores;
   suspicious: boolean;

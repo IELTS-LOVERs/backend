@@ -14,6 +14,7 @@ import { ExamModel } from "../exams/exam.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { addDays, getMondayKey, toVnDateKey, vnDayStartUtc } from "../practice/vn-date.util.js";
+import { computeExamDeadlineMeta } from "../users/student-tracking.util.js";
 import { UserModel } from "../users/user.model.js";
 
 const HOUR = 3_600_000;
@@ -228,7 +229,7 @@ export async function getTeacherIntelligence(
         .select("examId classId studentId deadline assignedAt")
         .lean(),
       UserModel.find({ _id: { $in: studentIds } })
-        .select("fullName email targetBand")
+        .select("fullName email targetBand examDate parentPhone phone classLevelLabel")
         .lean(),
       getWritingSla(now, teacherId, classId),
       AttemptModel.find({
@@ -484,8 +485,46 @@ export async function getTeacherIntelligence(
     );
 
   const triageByClass = bucketBy(assignmentTriage, (row) => row.classId ?? undefined);
+
+  // Students whose IELTS exam is within the upcoming 2-month (0..60 day) window.
+  const upcomingExamStudents = students
+    .flatMap((student) => {
+      const id = String(student._id);
+      const examMeta = computeExamDeadlineMeta(student.examDate, now);
+      if (!examMeta.isExamWithinTwoMonths || examMeta.daysToExam === null) return [];
+      const studentClasses = classes.filter((cls) =>
+        (cls.students ?? []).some((sId) => String(sId) === id)
+      );
+      const studentHistory = attemptsByStudent.get(id) ?? [];
+      const rollingBand = average(
+        studentHistory
+          .filter((row) => !isRaw(row) && typeof row.scores?.overallBand === "number")
+          .slice(0, 5)
+          .map((row) => row.scores?.overallBand as number)
+      );
+      return [
+        {
+          studentId: id,
+          fullName: student.fullName ?? "Học viên",
+          email: student.email ?? "",
+          targetBand: student.targetBand ?? studentClasses[0]?.targetBand ?? null,
+          examDate: student.examDate ?? null,
+          daysToExam: examMeta.daysToExam,
+          parentPhone: student.parentPhone ?? null,
+          phone: student.phone ?? null,
+          classLevelLabel: student.classLevelLabel ?? null,
+          classIds: studentClasses.map((cls) => String(cls._id)),
+          classNames: studentClasses.map((cls) => cls.name),
+          rollingBand,
+        },
+      ];
+    })
+    .sort((a, b) => a.daysToExam - b.daysToExam || a.fullName.localeCompare(b.fullName, "vi"));
+
   return {
     suspiciousAttemptsCount,
+    upcomingExamStudents,
+    upcomingExamCount: upcomingExamStudents.length,
     classSummaries: classes.map((cls) => {
       const id = String(cls._id);
       const active = (triageByClass.get(id) ?? []).filter(

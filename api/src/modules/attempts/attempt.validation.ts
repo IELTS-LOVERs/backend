@@ -13,6 +13,8 @@ export const StartAttemptSchema = z.object({
     examId: objectIdSchema,
     assignmentId: objectIdSchema.optional(),
     practiceMode: z.enum(["free", "premium"]).optional(),
+    timerMode: z.enum(["default", "unlimited", "custom"]).optional(),
+    customDurationMinutes: z.number().int().min(1).max(300).optional(),
   }),
 });
 

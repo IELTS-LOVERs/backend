@@ -154,6 +154,35 @@ export function mapSections(sections: ExamSectionInput[]): IExamSection[] {
       .map(toSafeObjectId)
       .filter((mediaId): mediaId is Types.ObjectId => mediaId !== undefined);
 
+    let questionGroups = (section.questionGroups ?? []).map(
+      mapQuestionGroupInput
+    ) as IQuestionGroup[];
+
+    // Simplified Writing authoring: if a Writing section is saved without manual
+    // questionGroups, synthesize the backing writing_task_1 / writing_task_2
+    // group automatically so exams & attempts stay structurally uniform.
+    if (section.skill === "writing" && questionGroups.length === 0) {
+      const isTask2 = section.part === 2;
+      questionGroups = [
+        {
+          groupType: isTask2 ? "writing_task_2" : "writing_task_1",
+          instructions: section.instructions ?? "",
+          ...(section.instructionsDoc ? { instructionsDoc: section.instructionsDoc } : {}),
+          config: { minWords: isTask2 ? 250 : 150 },
+          questions: [
+            {
+              questionNumber: 1,
+              prompt: section.passageText ?? "",
+              ...(section.passageDoc ? { promptDoc: section.passageDoc } : {}),
+              acceptedAnswers: [],
+              points: 1,
+              mediaIds,
+            } as unknown as IQuestionItem,
+          ],
+        } as unknown as IQuestionGroup,
+      ];
+    }
+
     return {
       ...(safeId ? { _id: safeId } : {}),
       skill: section.skill,
@@ -165,7 +194,7 @@ export function mapSections(sections: ExamSectionInput[]): IExamSection[] {
       passageDoc: section.passageDoc ?? undefined,
       transcript: section.transcript ?? undefined,
       mediaIds,
-      questionGroups: (section.questionGroups ?? []).map(mapQuestionGroupInput) as IQuestionGroup[],
+      questionGroups,
     } as IExamSection;
   });
 

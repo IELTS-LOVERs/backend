@@ -19,7 +19,9 @@ import { ClassModel } from "../classes/class.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { assertOwnership } from "../exams/exam.service.js";
 import type { SkillType } from "../questions/question.model.js";
-import { UserModel } from "../users/user.model.js";
+import { computeExamDeadlineMeta } from "../users/student-tracking.util.js";
+import { UserModel, type IMilestoneTestEntry } from "../users/user.model.js";
+import { serializeMilestoneTests } from "../users/user.serializer.js";
 import { getStudentIntelligence, summarizeMastery } from "./student-intelligence.js";
 import { getClassIntelligence, type ClassAnalyticsRange, type ClassLearningAttempt } from "./class-intelligence.js";
 import type {
@@ -619,7 +621,9 @@ export async function getStudentProgress(
   }
 
   const student = (await UserModel.findById(studentId)
-    .select("fullName email role targetBand examDate")
+    .select(
+      "fullName email role targetBand examDate phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests"
+    )
     .lean()) as {
     _id: Types.ObjectId;
     role: string;
@@ -627,6 +631,12 @@ export async function getStudentProgress(
     email?: string;
     targetBand?: number;
     examDate?: Date;
+    phone?: string;
+    parentPhone?: string;
+    classLevelLabel?: string;
+    tuitionFee?: string;
+    academicNotes?: string;
+    milestoneTests?: IMilestoneTestEntry[];
   } | null;
 
   if (!student || student.role !== "student") {
@@ -750,12 +760,26 @@ export async function getStudentProgress(
     if (latest.overall === null && point.overall !== null) latest.overall = point.overall;
   }
 
+  const examMeta = computeExamDeadlineMeta(student.examDate);
+
   return {
     studentId,
     student: {
       id: student._id.toString(),
       fullName: student.fullName ?? "",
       email: student.email ?? "",
+    },
+    studentTracking: {
+      phone: student.phone ?? null,
+      parentPhone: student.parentPhone ?? null,
+      classLevelLabel: student.classLevelLabel ?? null,
+      targetBand: student.targetBand ?? null,
+      examDate: student.examDate ?? null,
+      daysToExam: examMeta.daysToExam,
+      isExamWithinTwoMonths: examMeta.isExamWithinTwoMonths,
+      tuitionFee: student.tuitionFee ?? null,
+      academicNotes: student.academicNotes ?? null,
+      milestoneTests: serializeMilestoneTests(student.milestoneTests),
     },
     latest,
     points,

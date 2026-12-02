@@ -32,12 +32,38 @@ export interface IRefreshSession {
   consumedTokenHashes: IConsumedRefreshHash[];
 }
 
+export const MILESTONE_KEYS = [
+  "entrance",
+  "midterm_1",
+  "final_1",
+  "midterm_2",
+  "final_course",
+] as const;
+
+export type MilestoneKey = (typeof MILESTONE_KEYS)[number];
+
+export interface IMilestoneTestEntry {
+  milestoneKey: MilestoneKey;
+  label?: string;
+  testDate?: Date | null;
+  listening?: number | null;
+  reading?: number | null;
+  writing?: number | null;
+  speaking?: number | null;
+  notes?: string;
+}
+
 export interface IUser extends mongoose.Document {
   _id: Types.ObjectId;
   email: string;
   passwordHash: string;
   fullName: string;
   phone?: string;
+  parentPhone?: string;
+  classLevelLabel?: string;
+  tuitionFee?: string;
+  academicNotes?: string;
+  milestoneTests?: IMilestoneTestEntry[];
   role: UserRole;
   targetBand?: number;
   examDate?: Date;
@@ -82,12 +108,35 @@ const RefreshSessionSchema = new Schema<IRefreshSession>(
   { _id: false }
 );
 
+const milestoneTestSchema = new Schema<IMilestoneTestEntry>(
+  {
+    milestoneKey: {
+      type: String,
+      enum: MILESTONE_KEYS,
+      required: true,
+    },
+    label: { type: String, trim: true, maxlength: 60 },
+    testDate: { type: Date, default: null },
+    listening: { type: Number, min: 0, max: 9.0, default: null },
+    reading: { type: Number, min: 0, max: 9.0, default: null },
+    writing: { type: Number, min: 0, max: 9.0, default: null },
+    speaking: { type: Number, min: 0, max: 9.0, default: null },
+    notes: { type: String, trim: true, maxlength: 500 },
+  },
+  { _id: false }
+);
+
 const UserSchema = new Schema<IUser>(
   {
     email: { type: String, required: true, lowercase: true, trim: true },
     passwordHash: { type: String, required: true },
     fullName: { type: String, required: true, trim: true },
     phone: { type: String, trim: true },
+    parentPhone: { type: String, trim: true, maxlength: 30 },
+    classLevelLabel: { type: String, trim: true, maxlength: 80 },
+    tuitionFee: { type: String, trim: true, maxlength: 120 },
+    academicNotes: { type: String, trim: true, maxlength: 2000 },
+    milestoneTests: { type: [milestoneTestSchema], default: [] },
     role: { type: String, enum: ["student", "teacher", "admin"], default: "student" },
     targetBand: { type: Number, min: 0, max: 9.0 },
     examDate: Date,

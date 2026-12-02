@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { QuestionGroupTypeEnum } from "../exams/exam.validation.js";
+import {
+  QuestionGroupTypeEnum,
+  WritingTaskTypeEnum,
+} from "../exams/exam.validation.js";
 
 const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
 
@@ -8,7 +11,8 @@ export const CatalogQuerySchema = z.object({
     collectionName: z.string().max(120).optional(),
     skill: z.enum(["listening", "reading", "writing"]).optional(),
     part: z.coerce.number().int().min(1).max(4).optional(),
-    questionType: QuestionGroupTypeEnum.optional(),
+    questionType: z.union([QuestionGroupTypeEnum, WritingTaskTypeEnum]).optional(),
+    writingTaskType: WritingTaskTypeEnum.optional(),
     status: z.enum(["not_started", "in_progress", "completed"]).optional(),
     search: z.string().max(200).optional(),
     page: z.coerce.number().int().min(1).optional(),

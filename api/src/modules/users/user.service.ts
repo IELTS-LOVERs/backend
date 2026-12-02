@@ -13,6 +13,7 @@ import {
   assertTeacherCanManageStudent,
   getTeacherStudentScope,
 } from "../../common/utils/student-access.js";
+import { toVnDateKey, vnDayStartUtc } from "../practice/vn-date.util.js";
 import { ClassModel } from "../classes/class.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { resolveMediaUrlsByIds } from "../media/media.service.js";
@@ -20,9 +21,12 @@ import {
   deleteWarningsByStudent,
   getWarningCountsByStudent,
 } from "../warnings/warning.service.js";
+import { UPCOMING_EXAM_ALERT_DAYS } from "./student-tracking.util.js";
 import {
+  MILESTONE_KEYS,
   UserModel,
   type AccountTier,
+  type IMilestoneTestEntry,
   type IUser,
   type UserStatus,
 } from "./user.model.js";
@@ -32,6 +36,7 @@ import type {
   ListStudentsQuery,
   ListUsersQuery,
   UpdateProfileBody,
+  UpdateStudentTrackingBody,
 } from "./user.validation.js";
 
 export {
@@ -292,6 +297,24 @@ export interface ListStudentsResult {
   limit: number;
   total: number;
   totalPages: number;
+  upcomingExamCount: number;
+}
+
+function getUpcomingExamWindow(now = new Date()): { $gte: Date; $lte: Date } {
+  const start = vnDayStartUtc(toVnDateKey(now));
+  const end = new Date(
+    start.getTime() + UPCOMING_EXAM_ALERT_DAYS * 86_400_000 + 86_399_999
+  );
+  return { $gte: start, $lte: end };
+}
+
+function parseOptionalTrackingDate(raw: string | null | undefined): Date | undefined {
+  if (!raw) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return vnDayStartUtc(raw);
+  }
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
 }
 
 /**
@@ -302,18 +325,28 @@ export async function listRegisteredStudents(
   actor?: ActorContext
 ): Promise<ListStudentsResult> {
   const query: Record<string, unknown> = { role: "student" };
+  const andConditions: Record<string, unknown>[] = [];
 
   if (filters.status) query.status = filters.status;
   if (filters.accountTier) query.accountTier = filters.accountTier;
 
   if (filters.search && filters.search.trim().length > 0) {
     const searchRegex = new RegExp(escapeRegExp(filters.search.trim()), "i");
-    query.$or = [{ email: searchRegex }, { fullName: searchRegex }];
+    const searchOr = [
+      { email: searchRegex },
+      { fullName: searchRegex },
+      { phone: searchRegex },
+      { parentPhone: searchRegex },
+    ];
+    if (!query.$or) {
+      query.$or = searchOr;
+    } else {
+      andConditions.push({ $or: searchOr });
+    }
   }
 
-  if (actor?.role === "teacher") {
+  if (actor?.role === "teacher" && !filters.forClassPicker) {
     const scope = await getTeacherStudentScope(actor.id);
-    const andConditions: Record<string, unknown>[] = [];
     const excludedIds = [
       ...scope.allEnrolledStudentIds,
       ...scope.foreignAssignedStudentIds,
@@ -344,30 +377,50 @@ export async function listRegisteredStudents(
         ],
       });
     }
-
-    if (andConditions.length > 0) {
-      query.$and = andConditions;
-    }
   } else if (filters.unassigned) {
     // Chỉ lấy học sinh chưa thuộc bất kỳ lớp nào.
     const enrolledStudentIds = await ClassModel.distinct("students");
     query._id = { $nin: enrolledStudentIds };
   }
 
+  if (filters.excludeClassId && OBJECT_ID_REGEX.test(filters.excludeClassId)) {
+    const cls = await ClassModel.findById(filters.excludeClassId)
+      .select("students")
+      .lean<{ students?: mongoose.Types.ObjectId[] }>();
+    if (cls?.students?.length) {
+      andConditions.push({ _id: { $nin: cls.students } });
+    }
+  }
+
+  const examWindow = getUpcomingExamWindow();
+  const baseQuery: Record<string, unknown> =
+    andConditions.length > 0 ? { ...query, $and: andConditions } : query;
+  const listQuery: Record<string, unknown> = filters.examSoon
+    ? { ...query, $and: [...andConditions, { examDate: examWindow }] }
+    : baseQuery;
+
   const { page, limit } = filters;
 
-  const [users, total] = await Promise.all([
-    UserModel.find(query)
+  const [users, total, upcomingExamCount] = await Promise.all([
+    UserModel.find(listQuery)
       .select("-passwordHash -refreshSessions -activeSessionId")
-      .sort({ createdAt: -1 })
+      .sort(filters.examSoon ? { examDate: 1, createdAt: -1 } : { createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit),
-    UserModel.countDocuments(query),
+    UserModel.countDocuments(listQuery),
+    filters.examSoon
+      ? Promise.resolve<number | null>(null)
+      : filters.includeUpcomingCount
+        ? UserModel.countDocuments({
+            ...query,
+            $and: [...andConditions, { examDate: examWindow }],
+          })
+        : Promise.resolve<number>(0),
   ]);
 
   const userIds = users.map((user) => user._id.toString());
   const [classesByStudent, , warningCounts] = await Promise.all([
-    getClassesByStudent(userIds, actor),
+    getClassesByStudent(userIds, filters.forClassPicker ? undefined : actor),
     attachAvatarUrls(users),
     getWarningCountsByStudent(userIds),
   ]);
@@ -385,6 +438,7 @@ export async function listRegisteredStudents(
     limit,
     total,
     totalPages: Math.ceil(total / limit) || 1,
+    upcomingExamCount: upcomingExamCount ?? total,
   };
 }
 
@@ -555,6 +609,73 @@ export async function updateUserTier(
     accountTier,
     updatedBy: actor.id,
   });
+
+  return attachAvatarUrl(user);
+}
+
+/**
+ * Updates academic foundation / milestone tracking fields for a student.
+ */
+export async function updateStudentTracking(
+  userId: string,
+  data: UpdateStudentTrackingBody,
+  actor: ActorContext
+): Promise<IUser> {
+  const user = await UserModel.findById(userId);
+  if (!user) {
+    throw new NotFoundError("Người dùng không tồn tại.");
+  }
+
+  if (user.role !== "student") {
+    throw new BadRequestError("VALIDATION_ERROR", "Chỉ có thể cập nhật hồ sơ theo dõi cho tài khoản học viên.");
+  }
+
+  await assertTeacherCanManageStudent(actor, user, { allowUnassigned: true });
+
+  if (data.phone !== undefined) {
+    user.phone = data.phone?.trim() || undefined;
+  }
+  if (data.parentPhone !== undefined) {
+    user.parentPhone = data.parentPhone?.trim() || undefined;
+  }
+  if (data.classLevelLabel !== undefined) {
+    user.classLevelLabel = data.classLevelLabel?.trim() || undefined;
+  }
+  if (data.targetBand !== undefined) {
+    user.targetBand = data.targetBand === null ? undefined : data.targetBand;
+  }
+  if (data.examDate !== undefined) {
+    user.examDate = parseOptionalTrackingDate(data.examDate);
+  }
+  if (data.tuitionFee !== undefined) {
+    user.tuitionFee = data.tuitionFee?.trim() || undefined;
+  }
+  if (data.academicNotes !== undefined) {
+    user.academicNotes = data.academicNotes?.trim() || undefined;
+  }
+  if (data.milestoneTests !== undefined) {
+    const byKey = new Map<string, IMilestoneTestEntry>();
+    for (const entry of data.milestoneTests) {
+      byKey.set(entry.milestoneKey, {
+        milestoneKey: entry.milestoneKey,
+        label: entry.label?.trim() || undefined,
+        testDate: parseOptionalTrackingDate(entry.testDate) ?? null,
+        listening: entry.listening ?? null,
+        reading: entry.reading ?? null,
+        writing: entry.writing ?? null,
+        speaking: entry.speaking ?? null,
+        notes: entry.notes?.trim() || undefined,
+      });
+    }
+    user.milestoneTests = MILESTONE_KEYS
+      .map((key) => byKey.get(key))
+      .filter((item): item is IMilestoneTestEntry => Boolean(item));
+  }
+
+  await user.save();
+  invalidateAuthUserCache(userId);
+
+  logger.info("users.tracking_updated", { userId, updatedBy: actor.id });
 
   return attachAvatarUrl(user);
 }

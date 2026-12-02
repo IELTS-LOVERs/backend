@@ -2,6 +2,16 @@ import { z } from "zod";
 
 const SkillEnum = z.enum(["listening", "reading", "writing"]);
 
+export const WritingTaskTypeEnum = z.enum([
+  "dynamic",
+  "static",
+  "maps",
+  "process",
+  "opinion",
+  "discussion",
+  "two_part_questions",
+]);
+
 export const QuestionGroupTypeEnum = z.enum([
   "multiple_choice_single",
   "multiple_choice_multiple",
@@ -133,6 +143,7 @@ export const QuestionGroupConfigObjectSchema = z.object({
     )
     .optional(),
   minWords: z.number().int().min(1).optional(),
+  writingTaskType: WritingTaskTypeEnum.optional().nullable(),
   sampleAnswer: z.string().optional(),
   bandDescriptors: z.string().optional(),
   topics: z
