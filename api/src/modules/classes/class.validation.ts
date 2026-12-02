@@ -52,7 +52,26 @@ export const AddStudentSchema = z.object({
   }),
 });
 
+export const BatchAddStudentsSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Thiếu ID lớp học"),
+  }),
+  body: z
+    .object({
+      studentIds: z
+        .array(z.string().regex(/^[0-9a-fA-F]{24}$/, "ID học sinh không hợp lệ"))
+        .max(100)
+        .optional(),
+      emails: z.array(z.email("Email không hợp lệ")).max(100).optional(),
+    })
+    .refine(
+      (body) => (body.studentIds?.length ?? 0) > 0 || (body.emails?.length ?? 0) > 0,
+      { message: "Cần chọn ít nhất một học sinh hoặc nhập email." }
+    ),
+});
+
 export type CreateClassBody = z.infer<typeof CreateClassSchema>["body"];
 export type UpdateClassBody = z.infer<typeof UpdateClassSchema>["body"];
 export type JoinClassBody = z.infer<typeof JoinClassSchema>["body"];
 export type AddStudentBody = z.infer<typeof AddStudentSchema>["body"];
+export type BatchAddStudentsBody = z.infer<typeof BatchAddStudentsSchema>["body"];

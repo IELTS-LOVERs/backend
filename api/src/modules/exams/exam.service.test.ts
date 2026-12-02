@@ -662,7 +662,7 @@ describe("Exam kind immutability & scoringMode immutability", () => {
     ).rejects.toThrow("Không thể thay đổi loại đề thi sau khi đã có bài tập hoặc lượt làm bài.");
   });
 
-  it("blocks changing scoringMode once attempts exist", async () => {
+  it("allows updating scoringMode even when attempts exist (attempts keep their snapshot)", async () => {
     const mockExam = {
       _id: examId,
       createdBy: teacherId,
@@ -670,16 +670,16 @@ describe("Exam kind immutability & scoringMode immutability", () => {
       status: "published",
       scoringMode: "band",
       sections: [],
-      save: vi.fn(),
+      save: vi.fn().mockResolvedValue(undefined),
     };
     vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
     vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce({
       _id: new mongoose.Types.ObjectId(),
     } as never);
 
-    await expect(
-      updateMetadata(examId.toString(), { scoringMode: "raw" }, teacherId.toString(), "teacher")
-    ).rejects.toThrow("Không thể thay đổi cách chấm điểm sau khi đã có lượt làm bài.");
+    await updateMetadata(examId.toString(), { scoringMode: "raw" }, teacherId.toString(), "teacher");
+    expect(mockExam.scoringMode).toBe("raw");
+    expect(mockExam.save).toHaveBeenCalled();
   });
 });
 
@@ -932,43 +932,41 @@ describe("editing live exams (update & updateMetadata)", () => {
     expect(mockExam.save).not.toHaveBeenCalled();
   });
 
-  it("blocks sections/content edits on a published exam when attempts exist (BE-HIGH-04)", async () => {
+  it("allows sections/content edits on a published exam even when attempts exist and bumps contentRevision", async () => {
     const mockExam = buildLiveExam();
     vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
     vi.spyOn(AttemptModel, "exists").mockResolvedValueOnce({
       _id: new mongoose.Types.ObjectId(),
     } as never);
 
-    await expect(
-      update(
-        examId.toString(),
-        { sections: inputSections("Q1 edited key") },
-        teacherId.toString(),
-        "teacher"
-      )
-    ).rejects.toMatchObject({ errorCode: "EXAM_CANNOT_EDIT_PUBLISHED" });
+    await update(
+      examId.toString(),
+      { sections: inputSections("Q1 edited key") },
+      teacherId.toString(),
+      "teacher"
+    );
 
-    expect(mockExam.save).not.toHaveBeenCalled();
-    expect(mockExam.contentRevision).toBe(5);
+    expect(mockExam.save).toHaveBeenCalled();
+    expect(mockExam.contentRevision).toBe(6);
+    expect(mockExam.sections[0].questionGroups[0].questions[0].prompt).toBe("Q1 edited key");
   });
 
-  it("blocks durationMinutes edits on published or closed exams (BE-HIGH-04)", async () => {
+  it("allows durationMinutes edits on published or closed exams", async () => {
     const mockExam = buildLiveExam({ status: "published", durationMinutes: 60 });
     vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(mockExam as never);
 
-    await expect(
-      update(
-        examId.toString(),
-        { durationMinutes: 45 },
-        teacherId.toString(),
-        "teacher"
-      )
-    ).rejects.toMatchObject({ errorCode: "EXAM_CANNOT_EDIT_PUBLISHED" });
+    await update(
+      examId.toString(),
+      { durationMinutes: 45 },
+      teacherId.toString(),
+      "teacher"
+    );
 
-    expect(mockExam.save).not.toHaveBeenCalled();
+    expect(mockExam.durationMinutes).toBe(45);
+    expect(mockExam.save).toHaveBeenCalled();
   });
 
-  it("blocks listeningAudioMediaId changes via updateMetadata when published exam has attempts (BE-HIGH-04)", async () => {
+  it("allows listeningAudioMediaId changes via updateMetadata even when published exam has attempts and bumps contentRevision", async () => {
     const oldAudioId = new mongoose.Types.ObjectId();
     const newAudioId = new mongoose.Types.ObjectId();
     const mockExam = buildLiveExam({
@@ -981,18 +979,16 @@ describe("editing live exams (update & updateMetadata)", () => {
       _id: new mongoose.Types.ObjectId(),
     } as never);
 
-    await expect(
-      updateMetadata(
-        examId.toString(),
-        { listeningAudioMediaId: newAudioId.toString() },
-        teacherId.toString(),
-        "teacher"
-      )
-    ).rejects.toMatchObject({ errorCode: "EXAM_CANNOT_EDIT_PUBLISHED" });
+    await updateMetadata(
+      examId.toString(),
+      { listeningAudioMediaId: newAudioId.toString() },
+      teacherId.toString(),
+      "teacher"
+    );
 
-    expect(mockExam.listeningAudioMediaId).toBe(oldAudioId);
-    expect(mockExam.contentRevision).toBe(3);
-    expect(mockExam.save).not.toHaveBeenCalled();
+    expect(mockExam.listeningAudioMediaId?.toString()).toBe(newAudioId.toString());
+    expect(mockExam.contentRevision).toBe(4);
+    expect(mockExam.save).toHaveBeenCalled();
   });
 
   it("updates listeningAudioMediaId and bumps contentRevision via updateMetadata when published exam has 0 attempts (BE-HIGH-04)", async () => {

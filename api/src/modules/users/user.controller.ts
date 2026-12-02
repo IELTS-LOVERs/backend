@@ -10,6 +10,7 @@ import type {
   ListStudentsQuery,
   ListUsersQuery,
   RejectUserBody,
+  UpdateStudentTrackingBody,
   UpdateUserStatusBody,
   UpdateUserTierBody,
 } from "./user.validation.js";
@@ -74,19 +75,34 @@ export async function listStudents(req: Request, res: Response): Promise<void> {
     role: actor.role,
   });
 
+  const hideTrackingForCrossClassPicker =
+    Boolean(query.forClassPicker) && actor.role === "teacher";
+
   sendSuccess(
     res,
-    result.students.map(({ user, classes, warningCount }) => ({
-      ...toSafeUser(user),
-      classes,
-      warningCount,
-    })),
+    result.students.map(({ user, classes, warningCount }) => {
+      const safe = toSafeUser(user);
+      return {
+        ...safe,
+        ...(hideTrackingForCrossClassPicker
+          ? {
+              parentPhone: null,
+              tuitionFee: null,
+              academicNotes: null,
+              milestoneTests: [],
+            }
+          : {}),
+        classes,
+        warningCount,
+      };
+    }),
     200,
     {
       page: result.page,
       limit: result.limit,
       total: result.total,
       totalPages: result.totalPages,
+      upcomingExamCount: result.upcomingExamCount,
     }
   );
 }
@@ -135,6 +151,17 @@ export async function updateUserStatus(req: Request, res: Response): Promise<voi
   const userId = req.params.id as string;
   const body = req.body as UpdateUserStatusBody;
   const user = await userService.updateUserStatus(userId, body.status, {
+    id: actor.id,
+    role: actor.role,
+  });
+  sendSuccess(res, toSafeUser(user));
+}
+
+export async function updateStudentTracking(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const userId = req.params.id as string;
+  const body = req.body as UpdateStudentTrackingBody;
+  const user = await userService.updateStudentTracking(userId, body, {
     id: actor.id,
     role: actor.role,
   });

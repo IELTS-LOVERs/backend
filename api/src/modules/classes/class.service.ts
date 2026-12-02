@@ -9,9 +9,11 @@ import {
 } from "../../common/errors/AppError.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
-import { UserModel } from "../users/user.model.js";
+import { computeExamDeadlineMeta } from "../users/student-tracking.util.js";
+import { UserModel, type IMilestoneTestEntry } from "../users/user.model.js";
+import { serializeMilestoneTests } from "../users/user.serializer.js";
 import { ClassModel, type IClass } from "./class.model.js";
-import type { CreateClassBody, UpdateClassBody } from "./class.validation.js";
+import type { BatchAddStudentsBody, CreateClassBody, UpdateClassBody } from "./class.validation.js";
 
 // Excludes visually confusing characters: 0, O, 1, I, L.
 const CLASS_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -39,6 +41,15 @@ export interface StudentSummary {
   email: string;
   fullName: string;
   targetBand: number | null;
+  phone?: string | null;
+  parentPhone?: string | null;
+  classLevelLabel?: string | null;
+  tuitionFee?: string | null;
+  academicNotes?: string | null;
+  examDate?: Date | null;
+  daysToExam?: number | null;
+  isExamWithinTwoMonths?: boolean;
+  milestoneTests?: ReturnType<typeof serializeMilestoneTests>;
 }
 
 // REQ-003: thông tin bổ sung cho học sinh khi liệt kê lớp của mình.
@@ -58,6 +69,13 @@ interface PopulatedStudent {
   email: string;
   fullName: string;
   targetBand?: number;
+  phone?: string;
+  parentPhone?: string;
+  classLevelLabel?: string;
+  tuitionFee?: string;
+  academicNotes?: string;
+  examDate?: Date;
+  milestoneTests?: IMilestoneTestEntry[];
 }
 
 interface PopulatedTeacher {
@@ -227,7 +245,10 @@ export async function getClassDetail(
   role: string
 ): Promise<ClassDetail> {
   const cls = await ClassModel.findById(classId)
-    .populate("students", "email fullName targetBand")
+    .populate(
+      "students",
+      "email fullName phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests targetBand examDate"
+    )
     .populate("teacherId", "fullName");
 
   if (!cls) {
@@ -258,12 +279,24 @@ export async function getClassDetail(
 
   const students = ((cls.students ?? []) as unknown as (PopulatedStudent | null)[])
     .filter((student): student is PopulatedStudent => Boolean(student && student._id))
-    .map((student) => ({
-      id: student._id.toString(),
-      email: student.email,
-      fullName: student.fullName,
-      targetBand: student.targetBand ?? null,
-    }));
+    .map((student) => {
+      const examMeta = computeExamDeadlineMeta(student.examDate);
+      return {
+        id: student._id.toString(),
+        email: student.email,
+        fullName: student.fullName,
+        targetBand: student.targetBand ?? null,
+        phone: student.phone ?? null,
+        parentPhone: student.parentPhone ?? null,
+        classLevelLabel: student.classLevelLabel ?? null,
+        tuitionFee: student.tuitionFee ?? null,
+        academicNotes: student.academicNotes ?? null,
+        examDate: student.examDate ?? null,
+        daysToExam: examMeta.daysToExam,
+        isExamWithinTwoMonths: examMeta.isExamWithinTwoMonths,
+        milestoneTests: serializeMilestoneTests(student.milestoneTests),
+      };
+    });
 
   const teacher = cls.teacherId as unknown as PopulatedTeacher | null;
 
@@ -400,6 +433,86 @@ export async function addStudentByEmail(
   return {
     message: "Đã thêm học sinh vào lớp",
     student: { id: student._id.toString(), email: student.email, fullName: student.fullName },
+  };
+}
+
+export interface BatchAddStudentsResult {
+  message: string;
+  addedCount: number;
+  alreadyEnrolledCount: number;
+  notFoundEmails: string[];
+  addedStudents: Array<{ id: string; email: string; fullName: string }>;
+}
+
+/**
+ * Adds multiple students into a class by student IDs and/or emails.
+ */
+export async function batchAddStudents(
+  classId: string,
+  userId: string,
+  role: string,
+  data: BatchAddStudentsBody
+): Promise<BatchAddStudentsResult> {
+  const cls = await ClassModel.findById(classId);
+  if (!cls) {
+    throw new NotFoundError("Lớp học không tồn tại.");
+  }
+
+  assertOwnership(cls, userId, role);
+
+  const normalizedEmails = [
+    ...new Set((data.emails ?? []).map((e) => e.toLowerCase().trim()).filter(Boolean)),
+  ];
+  const validIds = [
+    ...new Set((data.studentIds ?? []).filter((id) => mongoose.isValidObjectId(id))),
+  ].map((id) => new mongoose.Types.ObjectId(id));
+
+  const orConditions: Array<Record<string, unknown>> = [];
+  if (validIds.length > 0) {
+    orConditions.push({ _id: { $in: validIds } });
+  }
+  if (normalizedEmails.length > 0) {
+    orConditions.push({ email: { $in: normalizedEmails } });
+  }
+
+  if (orConditions.length === 0) {
+    throw new BadRequestError("VALIDATION_ERROR", "Cần chọn ít nhất một học sinh.");
+  }
+
+  const matchedStudents = (await UserModel.find({
+    role: "student",
+    $or: orConditions,
+  })
+    .select("_id email fullName")
+    .lean()) as Array<{ _id: Types.ObjectId; email: string; fullName: string }>;
+
+  const matchedEmailSet = new Set(matchedStudents.map((s) => s.email.toLowerCase()));
+  const notFoundEmails = normalizedEmails.filter((e) => !matchedEmailSet.has(e));
+
+  const enrolledSet = new Set((cls.students ?? []).map((id) => id.toString()));
+  const toAdd = matchedStudents.filter((s) => !enrolledSet.has(s._id.toString()));
+  const alreadyEnrolledCount = matchedStudents.length - toAdd.length;
+
+  if (toAdd.length > 0) {
+    await ClassModel.updateOne(
+      { _id: cls._id },
+      { $addToSet: { students: { $each: toAdd.map((s) => s._id) } } }
+    );
+  }
+
+  return {
+    message:
+      toAdd.length > 0
+        ? `Đã thêm ${toAdd.length} học sinh vào lớp`
+        : "Tất cả học sinh được chọn đã có trong lớp hoặc không tìm thấy",
+    addedCount: toAdd.length,
+    alreadyEnrolledCount,
+    notFoundEmails,
+    addedStudents: toAdd.map((s) => ({
+      id: s._id.toString(),
+      email: s.email,
+      fullName: s.fullName,
+    })),
   };
 }
 

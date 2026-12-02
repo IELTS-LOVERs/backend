@@ -7,6 +7,7 @@ import { IndividualWeeklyReportQuerySchema, WeeklyReportQuerySchema } from "../p
 import * as classController from "./class.controller.js";
 import {
   AddStudentSchema,
+  BatchAddStudentsSchema,
   CreateClassSchema,
   JoinClassSchema,
   UpdateClassSchema,
@@ -72,6 +73,13 @@ router.delete(
   authenticate,
   requireRoles("teacher", "admin"),
   classController.deleteClass
+);
+router.post(
+  "/:id/students/batch",
+  authenticate,
+  requireRoles("teacher", "admin"),
+  validate(BatchAddStudentsSchema),
+  classController.batchAddStudents
 );
 router.post(
   "/:id/students",

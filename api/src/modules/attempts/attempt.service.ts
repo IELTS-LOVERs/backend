@@ -24,9 +24,20 @@ export async function startAttempt(
   examId: string,
   assignmentId?: string,
   practiceMode?: "free" | "premium",
-  actor?: { role: string; accountTier?: "free" | "premium" }
+  actor?: { role: string; accountTier?: "free" | "premium" },
+  timerOptions?: {
+    timerMode?: "default" | "unlimited" | "custom";
+    customDurationMinutes?: number;
+  }
 ): Promise<StartAttemptResult> {
-  return lifecycle.startAttempt(studentId, examId, assignmentId, practiceMode, actor);
+  return lifecycle.startAttempt(
+    studentId,
+    examId,
+    assignmentId,
+    practiceMode,
+    actor,
+    timerOptions
+  );
 }
 
 export async function finalizeAttempt(

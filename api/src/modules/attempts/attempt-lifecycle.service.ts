@@ -91,12 +91,19 @@ function serializeStartResult(
   exam: CandidateExam,
   revision: number
 ): StartAttemptResult {
+  const isUnlimitedTime = Boolean(attempt.isUnlimitedTime);
   return {
     attemptId: attempt._id.toString(),
     examId: attempt.examId.toString(),
     startedAt: attempt.startedAt,
     expiresAt: attempt.expiresAt,
-    remainingSeconds: computeRemainingSeconds(attempt.expiresAt),
+    remainingSeconds: isUnlimitedTime
+      ? 0
+      : computeRemainingSeconds(attempt.expiresAt),
+    ...(isUnlimitedTime ? { isUnlimitedTime: true } : {}),
+    ...(attempt.customDurationMinutes !== undefined
+      ? { customDurationMinutes: attempt.customDurationMinutes }
+      : {}),
     status: attempt.status,
     exam,
     revision,
@@ -108,7 +115,11 @@ export async function startAttempt(
   examId: string,
   assignmentId?: string,
   practiceMode?: "free" | "premium",
-  actor?: { role: string; accountTier?: "free" | "premium" }
+  actor?: { role: string; accountTier?: "free" | "premium" },
+  timerOptions?: {
+    timerMode?: "default" | "unlimited" | "custom";
+    customDurationMinutes?: number;
+  }
 ): Promise<StartAttemptResult> {
   if (!/^[0-9a-fA-F]{24}$/.test(String(examId).trim())) {
     throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
@@ -236,10 +247,24 @@ export async function startAttempt(
     assignmentDoc = assignment;
   }
 
+  const isUnlimitedRequest =
+    isPractice && !assignmentId && timerOptions?.timerMode === "unlimited";
+  const customDurationMinutes =
+    isPractice &&
+    !assignmentId &&
+    timerOptions?.timerMode === "custom" &&
+    typeof timerOptions.customDurationMinutes === "number" &&
+    Number.isFinite(timerOptions.customDurationMinutes)
+      ? Math.max(1, Math.min(300, Math.round(timerOptions.customDurationMinutes)))
+      : undefined;
+  const effectiveDurationForPresign = isUnlimitedRequest
+    ? Math.max(exam.durationMinutes, 24 * 60)
+    : customDurationMinutes ?? exam.durationMinutes;
+
   const populatedExam = await loadPopulatedExam(examId);
   const mediaUrlMap = await presignMediaMap(
     populatedExam,
-    examMediaPresignTtl(exam.durationMinutes)
+    examMediaPresignTtl(effectiveDurationForPresign)
   );
   const candidateExam = buildCandidateExam(populatedExam, mediaUrlMap);
 
@@ -270,6 +295,7 @@ export async function startAttempt(
 
   if (
     existingAttempt &&
+    !existingAttempt.isUnlimitedTime &&
     existingAttempt.expiresAt &&
     existingAttempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000 <=
       Date.now()
@@ -321,7 +347,12 @@ export async function startAttempt(
   }
 
   const startedAt = new Date();
-  const expiresAt = new Date(startedAt.getTime() + exam.durationMinutes * 60 * 1000);
+  const expiresAt = isUnlimitedRequest
+    ? new Date(startedAt.getTime() + 365 * 24 * 3600 * 1000)
+    : new Date(
+        startedAt.getTime() +
+          (customDurationMinutes ?? exam.durationMinutes) * 60 * 1000
+      );
   const questionOrder = assignmentDoc?.shuffleQuestions
     ? shuffleQuestionIds(collectCandidateQuestionIds(candidateExam), startedAt.getTime())
     : [];
@@ -350,6 +381,8 @@ export async function startAttempt(
       questionOrder,
       examKind: (exam.kind ?? "mock") as ExamKind,
       ...(effectivePracticeMode ? { practiceMode: effectivePracticeMode } : {}),
+      ...(isUnlimitedRequest ? { isUnlimitedTime: true } : {}),
+      ...(customDurationMinutes !== undefined ? { customDurationMinutes } : {}),
       scoringMode: examScoringMode,
       bandConversionSnapshot,
       skills,
@@ -632,10 +665,13 @@ export async function getAttemptForRecovery(
 ): Promise<AttemptRecoveryResult> {
   const attempt = await findOwnedAttempt(attemptId, studentId);
   const populatedExam = await loadPopulatedExam(attempt.examId);
+  const isUnlimitedTime = Boolean(attempt.isUnlimitedTime);
 
-  const remainingSeconds = computeRemainingSeconds(attempt.expiresAt);
+  const remainingSeconds = isUnlimitedTime
+    ? 0
+    : computeRemainingSeconds(attempt.expiresAt);
 
-  if (remainingSeconds <= 0 && attempt.status === "in_progress") {
+  if (!isUnlimitedTime && remainingSeconds <= 0 && attempt.status === "in_progress") {
     await finalizeAttempt(
       attempt,
       attempt.expiresAt,
@@ -647,7 +683,13 @@ export async function getAttemptForRecovery(
   return {
     attemptId: attempt._id.toString(),
     status: attempt.status,
-    remainingSeconds: attempt.status === "in_progress" ? remainingSeconds : 0,
+    startedAt: attempt.startedAt,
+    remainingSeconds:
+      !isUnlimitedTime && attempt.status === "in_progress" ? remainingSeconds : 0,
+    ...(isUnlimitedTime ? { isUnlimitedTime: true } : {}),
+    ...(attempt.customDurationMinutes !== undefined
+      ? { customDurationMinutes: attempt.customDurationMinutes }
+      : {}),
     answers: attempt.answers.map((answer) => ({
       questionId: answer.questionId.toString(),
       value: answer.value,
@@ -657,7 +699,11 @@ export async function getAttemptForRecovery(
         populatedExam,
         await presignMediaMap(
           populatedExam,
-          examMediaPresignTtl(populatedExam.durationMinutes)
+          examMediaPresignTtl(
+            isUnlimitedTime
+              ? Math.max(populatedExam.durationMinutes, 24 * 60)
+              : attempt.customDurationMinutes ?? populatedExam.durationMinutes
+          )
         )
       ),
       attempt.questionOrder ?? []
@@ -684,13 +730,15 @@ export async function getAttemptRevision(
     throw new NotFoundError("Đề thi không tồn tại.");
   }
 
+  const isUnlimitedTime = Boolean(attempt.isUnlimitedTime);
   return {
     revision: exam.contentRevision ?? 0,
     status: attempt.status,
     remainingSeconds:
-      attempt.status === "in_progress"
+      !isUnlimitedTime && attempt.status === "in_progress"
         ? computeRemainingSeconds(attempt.expiresAt)
         : 0,
+    ...(isUnlimitedTime ? { isUnlimitedTime: true } : {}),
   };
 }
 
@@ -712,9 +760,14 @@ export async function getAttemptExam(
   }
 
   const populatedExam = await loadPopulatedExam(attempt.examId);
+  const isUnlimitedTime = Boolean(attempt.isUnlimitedTime);
   const mediaUrlMap = await presignMediaMap(
     populatedExam,
-    examMediaPresignTtl(populatedExam.durationMinutes)
+    examMediaPresignTtl(
+      isUnlimitedTime
+        ? Math.max(populatedExam.durationMinutes, 24 * 60)
+        : attempt.customDurationMinutes ?? populatedExam.durationMinutes
+    )
   );
 
   return {
@@ -723,7 +776,10 @@ export async function getAttemptExam(
       attempt.questionOrder ?? []
     ),
     revision: populatedExam.contentRevision ?? 0,
-    remainingSeconds: computeRemainingSeconds(attempt.expiresAt),
+    remainingSeconds: isUnlimitedTime
+      ? 0
+      : computeRemainingSeconds(attempt.expiresAt),
+    ...(isUnlimitedTime ? { isUnlimitedTime: true } : {}),
     updatedAt: populatedExam.updatedAt,
   };
 }
@@ -752,9 +808,10 @@ export async function autosaveAnswers(
     if (attempt.status !== "in_progress" || attempt.isSubmitting) {
       throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
     }
+    const isUnlimited = Boolean(attempt.isUnlimitedTime);
     const graceDeadline =
       attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
-    if (Date.now() > graceDeadline) {
+    if (!isUnlimited && Date.now() > graceDeadline) {
       throw new ForbiddenError(
         "EXAM_EXPIRED",
         "Thời gian làm bài thi đã kết thúc. Không thể gửi thêm đáp án."
@@ -762,7 +819,10 @@ export async function autosaveAnswers(
     }
     return {
       savedCount: 0,
-      serverRemainingSeconds: computeRemainingSeconds(attempt.expiresAt),
+      serverRemainingSeconds: isUnlimited
+        ? 0
+        : computeRemainingSeconds(attempt.expiresAt),
+      ...(isUnlimited ? { isUnlimitedTime: true } : {}),
     };
   }
 
@@ -823,7 +883,10 @@ export async function autosaveAnswers(
       studentId: new mongoose.Types.ObjectId(studentId),
       status: "in_progress",
       isSubmitting: { $ne: true },
-      expiresAt: { $gte: graceCutoff },
+      $or: [
+        { isUnlimitedTime: true },
+        { expiresAt: { $gte: graceCutoff } },
+      ],
     },
     [
       {
@@ -852,7 +915,7 @@ export async function autosaveAnswers(
         },
       },
     ],
-    { new: true, updatePipeline: true, select: "expiresAt" }
+    { new: true, updatePipeline: true, select: "expiresAt isUnlimitedTime" }
   );
 
   if (!updated) {
@@ -862,7 +925,7 @@ export async function autosaveAnswers(
     }
     const graceDeadline =
       attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
-    if (Date.now() > graceDeadline) {
+    if (!attempt.isUnlimitedTime && Date.now() > graceDeadline) {
       throw new ForbiddenError(
         "EXAM_EXPIRED",
         "Thời gian làm bài thi đã kết thúc. Không thể gửi thêm đáp án."
@@ -872,9 +935,13 @@ export async function autosaveAnswers(
   }
 
   void touchUserLastActive(studentId);
+  const isUnlimited = Boolean(updated.isUnlimitedTime);
   return {
     savedCount: deduped.size,
-    serverRemainingSeconds: computeRemainingSeconds(updated.expiresAt),
+    serverRemainingSeconds: isUnlimited
+      ? 0
+      : computeRemainingSeconds(updated.expiresAt),
+    ...(isUnlimited ? { isUnlimitedTime: true } : {}),
   };
 }
 
@@ -891,14 +958,15 @@ export async function submitAttempt(
   const graceDeadline = attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
   const hidden = await resolveHiddenAssignmentIdSetFromAttempts([attempt]);
   const now = new Date();
-  const result = now.getTime() > graceDeadline
-    ? await finalizeAttempt(
-        attempt,
-        attempt.expiresAt,
-        "Bài thi đã được tự động nộp do hết thời gian làm bài.",
-        "expired"
-      )
-    : await finalizeAttempt(attempt, now);
+  const result =
+    !attempt.isUnlimitedTime && now.getTime() > graceDeadline
+      ? await finalizeAttempt(
+          attempt,
+          attempt.expiresAt,
+          "Bài thi đã được tự động nộp do hết thời gian làm bài.",
+          "expired"
+        )
+      : await finalizeAttempt(attempt, now);
   return attempt.assignmentId && hidden.has(attempt.assignmentId.toString())
     ? maskHiddenAttemptFields(result)
     : result;

@@ -171,10 +171,9 @@ export async function resolveExamScoringUpdate(
     !sameBandConversion(nextBandConversion, exam.bandConversion);
 
   if (scoringConfigChanged && (await checkHasAttempt())) {
-    throw new BadRequestError(
-      "EXAM_SCORING_MODE_IMMUTABLE",
-      "Không thể thay đổi cách chấm điểm sau khi đã có lượt làm bài."
-    );
+    logger.info("exam.scoring_updated_with_attempts", {
+      nextScoringMode,
+    });
   }
 
   return {
@@ -581,15 +580,6 @@ export async function update(
     checkHasAttempt
   );
 
-  const durationChanged =
-    data.durationMinutes !== undefined && data.durationMinutes !== exam.durationMinutes;
-  if (exam.status !== "draft" && durationChanged) {
-    throw new BadRequestError(
-      "EXAM_CANNOT_EDIT_PUBLISHED",
-      "Không thể thay đổi thời lượng của đề thi đã xuất bản. Vui lòng nhân bản đề thi để chỉnh sửa."
-    );
-  }
-
   const mappedSections =
     data.sections !== undefined ? mapSections(data.sections) : undefined;
   const nextListeningAudioMediaId = resolveListeningAudioMediaId(
@@ -652,12 +642,10 @@ export async function update(
     validateExamReadyForPublish(candidateExam);
     validatedSections = candidateExam.sections;
 
-    if (await checkHasAttempt()) {
-      throw new BadRequestError(
-        "EXAM_CANNOT_EDIT_PUBLISHED",
-        "Không thể chỉnh sửa nội dung hoặc đáp án của đề thi đã có học viên làm bài. Vui lòng nhân bản đề thi để chỉnh sửa."
-      );
-    }
+    // Live exams with existing attempts can still be edited directly; active
+    // candidates receive the new contentRevision while submitted attempts stay
+    // frozen by their submission snapshot (`attempt.resultDetails`).
+    void checkHasAttempt;
   }
 
   applyExamMetadataFields(exam, data, {
@@ -717,14 +705,7 @@ export async function updateMetadata(
   const nextAudioId = extractMediaId(nextListeningAudioMediaId);
   const audioChanged =
     data.listeningAudioMediaId !== undefined && nextAudioId !== previousListeningAudioId;
-  if (audioChanged && exam.status !== "draft") {
-    if (await checkHasAttempt()) {
-      throw new BadRequestError(
-        "EXAM_CANNOT_EDIT_PUBLISHED",
-        "Không thể chỉnh sửa nội dung hoặc đáp án của đề thi đã có học viên làm bài. Vui lòng nhân bản đề thi để chỉnh sửa."
-      );
-    }
-  }
+  void audioChanged;
 
   const scoring = await resolveExamScoringUpdate(
     exam,

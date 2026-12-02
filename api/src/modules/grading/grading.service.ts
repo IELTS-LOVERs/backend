@@ -53,6 +53,9 @@ export interface GradingWritingTask {
   task: 1 | 2;
   prompt: string;
   promptDoc?: RichDocValue | null;
+  instructions?: string | null;
+  instructionsDoc?: RichDocValue | null;
+  writingTaskType?: string | null;
   media: CandidateMediaItem[];
   studentContent: string;
   wordCount: number;
@@ -119,9 +122,15 @@ interface OwnershipExam {
 
 interface PopulatedGradingSection {
   skill?: string;
+  instructions?: string;
+  instructionsDoc?: RichDocValue | null;
+  passageText?: string;
+  passageDoc?: RichDocValue | null;
   mediaIds?: unknown[];
   questionGroups?: Array<{
     groupType?: string;
+    instructions?: string;
+    instructionsDoc?: RichDocValue | null;
     config?: Record<string, unknown>;
     questions?: Array<{
       _id: Types.ObjectId;
@@ -451,6 +460,9 @@ export async function getAttemptForGrading(
     task: 1 | 2;
     prompt: string;
     promptDoc?: RichDocValue | null;
+    instructions?: string | null;
+    instructionsDoc?: RichDocValue | null;
+    writingTaskType?: string | null;
     mediaIds: string[];
     hasMediaSnapshot: boolean;
     studentContent: string;
@@ -475,6 +487,8 @@ export async function getAttemptForGrading(
       task,
       prompt: detail.prompt ?? "",
       promptDoc: detail.promptDoc ?? null,
+      instructions: detail.instructions ?? null,
+      instructionsDoc: detail.instructionsDoc ?? null,
       mediaIds: collectUniqueMediaIds(detail.mediaIds ?? []),
       hasMediaSnapshot: detail.mediaIds !== undefined,
       studentContent,
@@ -484,10 +498,12 @@ export async function getAttemptForGrading(
 
   const needsLiveExamFallback =
     tasksByNumber.size === 0 ||
-    [...tasksByNumber.values()].some((t) => !t.hasMediaSnapshot);
+    [...tasksByNumber.values()].some(
+      (t) => !t.hasMediaSnapshot || (!t.prompt.trim() && !t.promptDoc)
+    );
 
-  // Legacy attempts (no snapshot yet or snapshot missing promptDoc/mediaIds):
-  // fall back to the live exam.
+  // Legacy attempts or attempts missing prompt/media snapshots:
+  // enrich from the live exam without overwriting already-frozen student text.
   if (needsLiveExamFallback && exam?._id) {
     const fullExam = (await ExamModel.findById(exam._id)
       .select("sections")
@@ -515,6 +531,29 @@ export async function getAttemptForGrading(
         const firstQ = group.questions?.[0];
         if (!firstQ) continue;
 
+        const livePrompt =
+          firstQ.prompt?.trim() ||
+          section.passageText?.trim() ||
+          group.instructions?.trim() ||
+          section.instructions?.trim() ||
+          "";
+        const livePromptDoc =
+          firstQ.promptDoc ??
+          (!firstQ.prompt?.trim() ? section.passageDoc ?? null : null);
+        const rawInstr =
+          group.instructions?.trim() || section.instructions?.trim() || "";
+        const liveInstructions =
+          rawInstr && rawInstr !== livePrompt.trim() ? rawInstr : null;
+        const liveInstructionsDoc = liveInstructions
+          ? (group.instructions?.trim()
+              ? group.instructionsDoc ?? null
+              : section.instructionsDoc ?? null)
+          : null;
+        const liveWritingTaskType =
+          typeof group.config?.writingTaskType === "string"
+            ? group.config.writingTaskType
+            : null;
+
         const liveMediaIds = collectUniqueMediaIds([
           getGroupConfigImageId(group),
           ...(firstQ.mediaIds ?? []),
@@ -530,20 +569,34 @@ export async function getAttemptForGrading(
 
           tasksByNumber.set(task, {
             task,
-            prompt: firstQ.prompt ?? "",
-            promptDoc: firstQ.promptDoc ?? null,
+            prompt: livePrompt,
+            promptDoc: livePromptDoc,
+            instructions: liveInstructions,
+            instructionsDoc: liveInstructionsDoc,
+            writingTaskType: liveWritingTaskType,
             mediaIds: liveMediaIds,
             hasMediaSnapshot: true,
             studentContent,
             wordCount: countWords(studentContent),
           });
         } else {
-          if (!existing.promptDoc && firstQ.promptDoc) {
-            existing.promptDoc = firstQ.promptDoc;
+          if (!existing.prompt.trim() && livePrompt) {
+            existing.prompt = livePrompt;
+          }
+          if (!existing.promptDoc && livePromptDoc) {
+            existing.promptDoc = livePromptDoc;
+          }
+          if (!existing.instructions && liveInstructions) {
+            existing.instructions = liveInstructions;
+          }
+          if (!existing.instructionsDoc && liveInstructionsDoc) {
+            existing.instructionsDoc = liveInstructionsDoc;
+          }
+          if (!existing.writingTaskType && liveWritingTaskType) {
+            existing.writingTaskType = liveWritingTaskType;
           }
           if (
-            !existing.hasMediaSnapshot &&
-            existing.mediaIds.length === 0 &&
+            (!existing.hasMediaSnapshot || existing.mediaIds.length === 0) &&
             liveMediaIds.length > 0
           ) {
             existing.mediaIds = liveMediaIds;
@@ -594,6 +647,9 @@ export async function getAttemptForGrading(
       task: draft.task,
       prompt: draft.prompt,
       promptDoc: draft.promptDoc ?? null,
+      instructions: draft.instructions ?? null,
+      instructionsDoc: draft.instructionsDoc ?? null,
+      writingTaskType: draft.writingTaskType ?? null,
       media: draft.mediaIds
         .map((id) => mediaById.get(id))
         .filter((item): item is CandidateMediaItem => item !== undefined),

@@ -113,7 +113,8 @@ export function toCandidateMediaItem(
  * across a mobile tab being backgrounded or briefly losing network.
  */
 export function examMediaPresignTtl(durationMinutes: number): number {
-  return durationMinutes * 60 + 6 * 3600;
+  const MAX_S3_PRESIGN_TTL_SECONDS = 6 * 24 * 3600;
+  return Math.min(MAX_S3_PRESIGN_TTL_SECONDS, durationMinutes * 60 + 6 * 3600);
 }
 
 /**
@@ -313,6 +314,7 @@ export const GROUP_CONFIG_WHITELIST = new Set<string>([
   "imageMediaId",
   "labels",
   "minWords",
+  "writingTaskType",
   "bandDescriptors",
   "topics",
   "cueCard",

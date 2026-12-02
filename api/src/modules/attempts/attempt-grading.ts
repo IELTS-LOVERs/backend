@@ -236,6 +236,31 @@ export function buildResultDetails(
           mediaObjectIds.push(new mongoose.Types.ObjectId(rawId));
         }
 
+        const resolvedPrompt = isWriting
+          ? question.prompt?.trim() ||
+            section.passageText?.trim() ||
+            group.instructions?.trim() ||
+            section.instructions?.trim() ||
+            ""
+          : question.prompt ?? "";
+        const resolvedPromptDoc = isWriting
+          ? question.promptDoc ??
+            (!question.prompt?.trim() ? section.passageDoc : undefined) ??
+            undefined
+          : question.promptDoc;
+        const candidateInstructions =
+          group.instructions?.trim() || section.instructions?.trim() || "";
+        const resolvedInstructions =
+          isWriting &&
+          candidateInstructions &&
+          candidateInstructions !== resolvedPrompt.trim()
+            ? candidateInstructions
+            : undefined;
+        const resolvedInstructionsDoc =
+          isWriting && resolvedInstructions
+            ? (group.instructions?.trim() ? group.instructionsDoc : section.instructionsDoc)
+            : undefined;
+
         details.push({
           questionId: question._id,
           questionNumber: question.questionNumber,
@@ -245,8 +270,10 @@ export function buildResultDetails(
           acceptedAnswers,
           isCorrect,
           explanation: question.explanation ?? null,
-          prompt: question.prompt ?? "",
-          ...(question.promptDoc ? { promptDoc: question.promptDoc } : {}),
+          prompt: resolvedPrompt,
+          ...(resolvedPromptDoc ? { promptDoc: resolvedPromptDoc } : {}),
+          ...(resolvedInstructions ? { instructions: resolvedInstructions } : {}),
+          ...(resolvedInstructionsDoc ? { instructionsDoc: resolvedInstructionsDoc } : {}),
           ...(isWriting || mediaObjectIds.length > 0
             ? { mediaIds: mediaObjectIds }
             : {}),

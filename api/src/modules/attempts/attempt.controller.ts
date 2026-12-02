@@ -12,13 +12,15 @@ import type {
 
 export async function start(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
-  const { examId, assignmentId, practiceMode } = req.body as StartAttemptBody;
+  const { examId, assignmentId, practiceMode, timerMode, customDurationMinutes } =
+    req.body as StartAttemptBody;
   const result = await attemptService.startAttempt(
     user.id,
     examId,
     assignmentId,
     practiceMode,
-    { role: user.role, accountTier: user.accountTier }
+    { role: user.role, accountTier: user.accountTier },
+    { timerMode, customDurationMinutes }
   );
   sendSuccess(res, result, 201);
 }
