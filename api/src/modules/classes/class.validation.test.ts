@@ -50,6 +50,35 @@ describe("UpdateClassSchema", () => {
     });
     expect(result.success).toBe(false);
   });
+
+  it("accepts per-day schedule sessions with different start/end times", () => {
+    const result = UpdateClassSchema.safeParse({
+      params: { id: "66e8601c262f3b9200000002" },
+      body: {
+        schedule: {
+          daysOfWeek: [2, 5],
+          sessions: [
+            { dayOfWeek: 2, startTime: "18:00", endTime: "19:30" },
+            { dayOfWeek: 5, startTime: "19:30", endTime: "21:00" },
+          ],
+          timezone: "Asia/Ho_Chi_Minh",
+        },
+      },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects a schedule session where endTime is not after startTime", () => {
+    const result = UpdateClassSchema.safeParse({
+      params: { id: "66e8601c262f3b9200000002" },
+      body: {
+        schedule: {
+          sessions: [{ dayOfWeek: 2, startTime: "19:30", endTime: "18:00" }],
+        },
+      },
+    });
+    expect(result.success).toBe(false);
+  });
 });
 
 describe("JoinClassSchema", () => {

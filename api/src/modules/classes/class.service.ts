@@ -123,6 +123,32 @@ export function isMember(cls: Pick<IClass, "students">, studentId: string): bool
 }
 
 
+function normalizeScheduleInput(
+  schedule: NonNullable<CreateClassBody["schedule"]>
+) {
+  const sessions = schedule.sessions?.length
+    ? [...schedule.sessions].sort((a, b) => a.dayOfWeek - b.dayOfWeek)
+    : undefined;
+  const daysOfWeek =
+    schedule.daysOfWeek ??
+    (sessions
+      ? Array.from(new Set(sessions.map((s) => s.dayOfWeek))).sort((a, b) => a - b)
+      : undefined);
+  const startTime = schedule.startTime ?? sessions?.find((s) => s.startTime)?.startTime;
+  const endTime = schedule.endTime ?? sessions?.find((s) => s.endTime)?.endTime;
+
+  return {
+    ...(daysOfWeek ? { daysOfWeek } : {}),
+    ...(startTime ? { startTime } : {}),
+    ...(endTime ? { endTime } : {}),
+    ...(sessions ? { sessions } : {}),
+    timezone: schedule.timezone ?? "Asia/Ho_Chi_Minh",
+    ...(schedule.nextSessionAt
+      ? { nextSessionAt: new Date(schedule.nextSessionAt) }
+      : {}),
+  };
+}
+
 export async function createClass(
   teacherId: string,
   data: CreateClassBody
@@ -135,7 +161,7 @@ export async function createClass(
     description: data.description,
     ...(data.targetBand != null ? { targetBand: data.targetBand } : {}),
     ...(data.level != null ? { level: data.level } : {}),
-    ...(data.schedule != null ? { schedule: data.schedule } : {}),
+    ...(data.schedule != null ? { schedule: normalizeScheduleInput(data.schedule) } : {}),
     ...(data.startDate ? { startDate: new Date(data.startDate) } : {}),
     ...(data.endDate ? { endDate: new Date(data.endDate) } : {}),
     ...(data.status ? { status: data.status } : {}),
@@ -334,10 +360,7 @@ export async function updateClass(
   if (data.targetBand !== undefined) cls.targetBand = data.targetBand ?? undefined;
   if (data.level !== undefined) cls.level = data.level ?? undefined;
   if (data.schedule !== undefined) {
-    cls.schedule = data.schedule ? {
-      ...data.schedule,
-      nextSessionAt: data.schedule.nextSessionAt ? new Date(data.schedule.nextSessionAt) : undefined,
-    } : undefined;
+    cls.schedule = data.schedule ? normalizeScheduleInput(data.schedule) : undefined;
   }
   if (data.startDate !== undefined) cls.startDate = data.startDate ? new Date(data.startDate) : undefined;
   if (data.endDate !== undefined) cls.endDate = data.endDate ? new Date(data.endDate) : undefined;

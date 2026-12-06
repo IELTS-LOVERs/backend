@@ -2,10 +2,17 @@ import mongoose, { type Types } from "mongoose";
 
 const { Schema, model } = mongoose;
 
+export interface ClassScheduleSession {
+  dayOfWeek: number;
+  startTime?: string;
+  endTime?: string;
+}
+
 export interface ClassSchedule {
   daysOfWeek?: number[];
   startTime?: string;
   endTime?: string;
+  sessions?: ClassScheduleSession[];
   timezone?: string;
   nextSessionAt?: Date;
 }
@@ -28,10 +35,17 @@ export interface IClass extends mongoose.Document {
   updatedAt: Date;
 }
 
+const ClassScheduleSessionSchema = new Schema<ClassScheduleSession>({
+  dayOfWeek: { type: Number, required: true, min: 0, max: 6 },
+  startTime: String,
+  endTime: String,
+}, { _id: false });
+
 const ClassScheduleSchema = new Schema<ClassSchedule>({
   daysOfWeek: { type: [{ type: Number, min: 0, max: 6 }], default: undefined },
   startTime: String,
   endTime: String,
+  sessions: { type: [ClassScheduleSessionSchema], default: undefined },
   timezone: { type: String, default: "Asia/Ho_Chi_Minh" },
   nextSessionAt: Date,
 }, { _id: false });
