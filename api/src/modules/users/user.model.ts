@@ -1,8 +1,22 @@
 import mongoose, { type Types } from "mongoose";
+import type { SkillType } from "../questions/question.model.js";
 
 const { Schema, model } = mongoose;
 
 export type UserRole = "student" | "teacher" | "admin";
+
+export type TeacherMode = "full" | "grader";
+
+export interface ITeacherProfile {
+  mode: TeacherMode;
+  assignedClassIds: Types.ObjectId[];
+  assignedStudentIds: Types.ObjectId[];
+  canGradeWriting: boolean;
+  canGradeSpeaking: boolean;
+  canGradePaidRequests?: boolean;
+  updatedBy?: Types.ObjectId;
+  updatedAt?: Date;
+}
 
 export type UserStatus = "pending" | "active" | "inactive" | "suspended" | "rejected";
 
@@ -53,6 +67,12 @@ export interface IMilestoneTestEntry {
   notes?: string;
 }
 
+export interface IStudyPreferences {
+  weeklyHours?: number;
+  preferredDays?: number[];
+  focusSkills?: SkillType[];
+}
+
 export interface IUser extends mongoose.Document {
   _id: Types.ObjectId;
   email: string;
@@ -65,8 +85,10 @@ export interface IUser extends mongoose.Document {
   academicNotes?: string;
   milestoneTests?: IMilestoneTestEntry[];
   role: UserRole;
+  teacherProfile?: ITeacherProfile;
   targetBand?: number;
   examDate?: Date;
+  studyPreferences?: IStudyPreferences;
   lastLoginAt?: Date;
   lastActiveAt?: Date;
   avatarMediaId?: Types.ObjectId;
@@ -126,6 +148,42 @@ const milestoneTestSchema = new Schema<IMilestoneTestEntry>(
   { _id: false }
 );
 
+const TeacherProfileSchema = new Schema<ITeacherProfile>(
+  {
+    mode: {
+      type: String,
+      enum: ["full", "grader"],
+      default: "full",
+    },
+    assignedClassIds: {
+      type: [{ type: Schema.Types.ObjectId, ref: "Class" }],
+      default: [],
+    },
+    assignedStudentIds: {
+      type: [{ type: Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+    },
+    canGradeWriting: { type: Boolean, default: true },
+    canGradeSpeaking: { type: Boolean, default: true },
+    canGradePaidRequests: { type: Boolean, default: false },
+    updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    updatedAt: { type: Date },
+  },
+  { _id: false }
+);
+
+const StudyPreferencesSchema = new Schema<IStudyPreferences>(
+  {
+    weeklyHours: { type: Number, min: 1, max: 40 },
+    preferredDays: { type: [{ type: Number, min: 0, max: 6 }], default: undefined },
+    focusSkills: {
+      type: [{ type: String, enum: ["listening", "reading", "writing", "speaking"] }],
+      default: undefined,
+    },
+  },
+  { _id: false }
+);
+
 const UserSchema = new Schema<IUser>(
   {
     email: { type: String, required: true, lowercase: true, trim: true },
@@ -138,8 +196,10 @@ const UserSchema = new Schema<IUser>(
     academicNotes: { type: String, trim: true, maxlength: 2000 },
     milestoneTests: { type: [milestoneTestSchema], default: [] },
     role: { type: String, enum: ["student", "teacher", "admin"], default: "student" },
+    teacherProfile: { type: TeacherProfileSchema, default: undefined },
     targetBand: { type: Number, min: 0, max: 9.0 },
     examDate: Date,
+    studyPreferences: { type: StudyPreferencesSchema, default: undefined },
     lastLoginAt: Date,
     lastActiveAt: Date,
     avatarMediaId: { type: Schema.Types.ObjectId, ref: "Media" },
@@ -167,5 +227,7 @@ const UserSchema = new Schema<IUser>(
 UserSchema.index({ email: 1 }, { unique: true });
 UserSchema.index({ role: 1, status: 1 });
 UserSchema.index({ role: 1, lastActiveAt: -1 });
+UserSchema.index({ "teacherProfile.mode": 1, role: 1 });
+UserSchema.index({ "teacherProfile.assignedClassIds": 1 });
 
 export const UserModel = model<IUser>("User", UserSchema);

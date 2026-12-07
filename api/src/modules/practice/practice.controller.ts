@@ -3,7 +3,13 @@ import type { Request, Response } from "express";
 import { sendSuccess } from "../../common/utils/response.util.js";
 import * as practiceService from "./practice.service.js";
 import { getIndividualWeeklyReport as reportForStudent } from "./weekly-report.js";
-import type { CatalogQuery, HeatmapQuery, WeeklyReportParams, WeeklyReportQuery } from "./practice.validation.js";
+import type {
+  CatalogQuery,
+  HeatmapQuery,
+  TopicsQuery,
+  WeeklyReportParams,
+  WeeklyReportQuery,
+} from "./practice.validation.js";
 
 
 export async function getCatalog(req: Request, res: Response): Promise<void> {
@@ -13,11 +19,18 @@ export async function getCatalog(req: Request, res: Response): Promise<void> {
   sendSuccess(res, result);
 }
 
+export async function getTopics(req: Request, res: Response): Promise<void> {
+  requireUser(req);
+  const query = req.query as unknown as TopicsQuery;
+  const result = await practiceService.getPracticeTopics(query);
+  sendSuccess(res, result);
+}
+
 export async function getHeatmap(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const query = req.query as unknown as HeatmapQuery;
   const result = await practiceService.getPracticeHeatmap(
-    { id: user.id, role: user.role },
+    { id: user.id, role: user.role, teacherMode: user.teacherMode },
     query
   );
   sendSuccess(res, result);

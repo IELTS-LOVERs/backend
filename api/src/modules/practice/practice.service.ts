@@ -7,13 +7,18 @@ import { AttemptModel, OUTCOME_EXCLUDED_REVIEW_STATUSES, type IAttempt } from ".
 import { resolveHiddenAssignmentIdSetFromAttempts } from "../attempts/attempt-visibility.util.js";
 import { ExamModel, type IExam } from "../exams/exam.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
-import { countExamPoints, countExamQuestions } from "../exams/exam.service.js";
+import {
+  countExamPoints,
+  countExamQuestions,
+  normalizeTopicTag,
+} from "../exams/exam.service.js";
+import type { TeacherMode } from "../users/user.model.js";
 import {
   buildCollectionPremiumMap,
   hasExamPostSubmissionResources,
   isExamPremiumForPractice,
 } from "./exam-tier.js";
-import type { CatalogQuery, HeatmapQuery } from "./practice.validation.js";
+import type { CatalogQuery, HeatmapQuery, TopicsQuery } from "./practice.validation.js";
 import {
   addDays,
   calculatePracticeStreaks,
@@ -45,11 +50,12 @@ export {
 export const DEFAULT_PRACTICE_CATALOG_LIMIT = 200;
 export const MAX_PRACTICE_CATALOG_LIMIT = 200;
 
-/** Practice counters per skill. Writing is tracked separately (teacher-graded). */
+/** Practice counters per skill. Writing and speaking are tracked separately (not auto-scored). */
 export interface SkillPracticeCounts {
   listening: number;
   reading: number;
   writing: number;
+  speaking: number;
 }
 
 export interface CatalogItemProgress {
@@ -99,7 +105,19 @@ export interface CatalogItem {
     title?: string;
   }>;
   questionTypes?: string[];
+  totalAttempts: number;
+  topicTags: string[];
+  previewQuestions?: string[];
   progress: CatalogItemProgress;
+}
+
+export interface PracticeTopicItem {
+  tag: string;
+  count: number;
+}
+
+export interface PracticeTopicsResponse {
+  items: PracticeTopicItem[];
 }
 
 export interface CatalogPagination {
@@ -121,6 +139,8 @@ export interface HeatmapDay {
   reading: number;
   /** Writing practice attempts on that day (teacher-graded). */
   writing: number;
+  /** Speaking practice attempts on that day. */
+  speaking: number;
   attemptsCount: number;
 }
 
@@ -145,7 +165,68 @@ const WRITING_SUBTYPE_SET = new Set([
   "opinion",
   "discussion",
   "two_part_questions",
+  "rare",
 ]);
+
+const DEFAULT_CATALOG_SORT: Record<string, 1 | -1> = {
+  "curriculum.collectionName": 1,
+  "curriculum.testNumber": 1,
+  "curriculum.orderIndex": 1,
+  "curriculum.part": 1,
+  title: 1,
+};
+
+const CATALOG_SORTS: Record<NonNullable<CatalogQuery["sort"]>, Record<string, 1 | -1>> = {
+  curriculum: DEFAULT_CATALOG_SORT,
+  group: DEFAULT_CATALOG_SORT,
+  date_desc: { createdAt: -1 },
+  date_asc: { createdAt: 1 },
+  title_asc: { title: 1, createdAt: -1 },
+  title_desc: { title: -1, createdAt: -1 },
+  newest: { createdAt: -1 },
+  popular: { "stats.submittedAttemptCount": -1, createdAt: -1 },
+};
+
+function normalizeQuestionTypesInput(raw: CatalogQuery["questionTypes"] | string | undefined): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((item) => item.trim()).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function buildSpeakingPreviewQuestions(sections: IExam["sections"] | undefined): string[] {
+  const previews: string[] = [];
+  for (const section of sections ?? []) {
+    if ((section.skill as string) !== "speaking") continue;
+    for (const group of section.questionGroups ?? []) {
+      for (const question of group.questions ?? []) {
+        const text = typeof question.prompt === "string"
+          ? question.prompt.trim().replace(/\s+/g, " ")
+          : "";
+        if (text) {
+          previews.push(text.slice(0, 160));
+          if (previews.length >= 3) return previews;
+        }
+      }
+      const cueCard = (group.config as { cueCard?: unknown } | undefined)?.cueCard;
+      if (typeof cueCard === "string") {
+        const cleanCue = cueCard.trim().replace(/\s+/g, " ");
+        if (cleanCue) {
+          previews.push(cleanCue.slice(0, 160));
+          if (previews.length >= 3) return previews;
+        }
+      }
+    }
+  }
+  return previews;
+}
 
 /**
  * Student Practice Catalog with individual progress
@@ -157,6 +238,7 @@ export async function getPracticeCatalog(
   const filter: Record<string, unknown> = {
     $or: [{ kind: "practice" }, { type: "practice" }],
     status: "published",
+    purpose: { $ne: "placement" },
   };
 
   if (query.collectionName) {
@@ -170,14 +252,29 @@ export async function getPracticeCatalog(
     filter["sections.skill"] = query.skill;
   }
 
+  const andClauses: Record<string, unknown>[] = [];
+  const multiQuestionTypes = normalizeQuestionTypesInput(query.questionTypes);
+
   if (query.writingTaskType) {
     filter["sections.questionGroups.config.writingTaskType"] = query.writingTaskType;
+  } else if (multiQuestionTypes.length > 0) {
+    andClauses.push({
+      $or: multiQuestionTypes.map((token) =>
+        WRITING_SUBTYPE_SET.has(token)
+          ? { "sections.questionGroups.config.writingTaskType": token }
+          : { "sections.questionGroups.groupType": token }
+      ),
+    });
   } else if (query.questionType) {
     if (WRITING_SUBTYPE_SET.has(query.questionType)) {
       filter["sections.questionGroups.config.writingTaskType"] = query.questionType;
     } else {
       filter["sections.questionGroups.groupType"] = query.questionType;
     }
+  }
+
+  if (query.topic?.trim()) {
+    filter.topicTags = normalizeTopicTag(query.topic);
   }
 
   if (query.search) {
@@ -191,13 +288,35 @@ export async function getPracticeCatalog(
   );
   const skip = (page - 1) * limit;
 
-  const andClauses: Record<string, unknown>[] = [];
-
-  if (query.part !== undefined) {
+  if (query.part !== undefined && query.part !== -1) {
     andClauses.push({
       $or: [
         { "curriculum.part": query.part },
         { "sections.part": query.part },
+      ],
+    });
+  } else if (query.skill === "speaking" && query.part === -1) {
+    // "Full đề" Speaking: require >= 2 distinct speaking parts (e.g., 1+2, 1+3, 2+3, or 1+2+3)
+    andClauses.push({
+      $or: [
+        {
+          $and: [
+            { sections: { $elemMatch: { skill: "speaking", part: 1 } } },
+            { sections: { $elemMatch: { skill: "speaking", part: 2 } } },
+          ],
+        },
+        {
+          $and: [
+            { sections: { $elemMatch: { skill: "speaking", part: 1 } } },
+            { sections: { $elemMatch: { skill: "speaking", part: 3 } } },
+          ],
+        },
+        {
+          $and: [
+            { sections: { $elemMatch: { skill: "speaking", part: 2 } } },
+            { sections: { $elemMatch: { skill: "speaking", part: 3 } } },
+          ],
+        },
       ],
     });
   }
@@ -258,18 +377,19 @@ export async function getPracticeCatalog(
     filter.$and = andClauses;
   }
 
+  const selectFields = [
+    "_id title bannerUrl durationMinutes createdAt kind isPremium difficulty targetBandRange curriculum topicTags stats postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.writingTaskType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points",
+    ...(!query.skill || query.skill === "speaking"
+      ? ["sections.questionGroups.questions.prompt sections.questionGroups.config.cueCard"]
+      : []),
+  ].join(" ");
+
+  const sortSpec = CATALOG_SORTS[query.sort ?? "curriculum"] ?? DEFAULT_CATALOG_SORT;
+
   const [exams, total] = await Promise.all([
     ExamModel.find(filter)
-      .select(
-        "_id title bannerUrl durationMinutes createdAt kind isPremium difficulty targetBandRange curriculum postSubmissionResources sections.skill sections.part sections.title sections.transcript sections.questionGroups.groupType sections.questionGroups.config.writingTaskType sections.questionGroups.config.sampleAnswer sections.questionGroups.questions.points"
-      )
-      .sort({
-        "curriculum.collectionName": 1,
-        "curriculum.testNumber": 1,
-        "curriculum.orderIndex": 1,
-        "curriculum.part": 1,
-        title: 1,
-      })
+      .select(selectFields)
+      .sort(sortSpec)
       .skip(skip)
       .limit(limit)
       .lean() as Promise<IExam[]>,
@@ -420,6 +540,12 @@ export async function getPracticeCatalog(
         }
       }
 
+      const isSpeakingItem =
+        skills.includes("speaking") && (!query.skill || query.skill === "speaking");
+      const previewQuestions = isSpeakingItem
+        ? buildSpeakingPreviewQuestions(exam.sections)
+        : undefined;
+
       return {
         examId: exam._id.toString(),
         title: exam.title,
@@ -445,6 +571,9 @@ export async function getPracticeCatalog(
         parts,
         sections,
         questionTypes,
+        totalAttempts: exam.stats?.submittedAttemptCount ?? 0,
+        topicTags: Array.isArray(exam.topicTags) ? exam.topicTags : [],
+        ...(previewQuestions !== undefined ? { previewQuestions } : {}),
         progress,
       };
     })
@@ -454,10 +583,42 @@ export async function getPracticeCatalog(
 }
 
 /**
+ * Top 50 topic tags across published practice exams (optionally filtered by skill).
+ */
+export async function getPracticeTopics(
+  query: TopicsQuery = {}
+): Promise<PracticeTopicsResponse> {
+  const match: Record<string, unknown> = {
+    $or: [{ kind: "practice" }, { type: "practice" }],
+    status: "published",
+    purpose: { $ne: "placement" },
+    topicTags: { $exists: true, $ne: [] },
+  };
+  if (query.skill) {
+    match["sections.skill"] = query.skill;
+  }
+
+  const rows = await ExamModel.aggregate<{ _id: string; count: number }>([
+    { $match: match },
+    { $unwind: "$topicTags" },
+    { $group: { _id: "$topicTags", count: { $sum: 1 } } },
+    { $sort: { count: -1, _id: 1 } },
+    { $limit: 50 },
+  ]);
+
+  return {
+    items: rows.map((row) => ({
+      tag: row._id,
+      count: row.count,
+    })),
+  };
+}
+
+/**
  * Practice heatmap for student (Asia/Ho_Chi_Minh UTC+7)
  */
 export async function getPracticeHeatmap(
-  currentUser: { id: string; role: string },
+  currentUser: { id: string; role: string; teacherMode?: TeacherMode },
   query: HeatmapQuery
 ): Promise<HeatmapResponse> {
   const requestedStudentId = query.studentId?.trim() || undefined;
@@ -547,7 +708,7 @@ export async function getPracticeHeatmap(
 
     let stats = dayStatsMap.get(dateKey);
     if (!stats) {
-      stats = { listening: 0, reading: 0, writing: 0, attemptsCount: 0 };
+      stats = { listening: 0, reading: 0, writing: 0, speaking: 0, attemptsCount: 0 };
       dayStatsMap.set(dateKey, stats);
     }
 
@@ -558,8 +719,9 @@ export async function getPracticeHeatmap(
 
     if (skills.includes("listening")) stats.listening += 1;
     if (skills.includes("reading")) stats.reading += 1;
-    // Writing has no auto score, but the practice activity still counts.
+    // Writing and speaking have no auto score, but the practice activity still counts.
     if (skills.includes("writing")) stats.writing += 1;
+    if (skills.includes("speaking")) stats.speaking += 1;
   }
 
   // Build full days list
@@ -567,7 +729,13 @@ export async function getPracticeHeatmap(
   let cursor = from;
 
   while (cursor <= to) {
-    const stats = dayStatsMap.get(cursor) ?? { listening: 0, reading: 0, writing: 0, attemptsCount: 0 };
+    const stats = dayStatsMap.get(cursor) ?? {
+      listening: 0,
+      reading: 0,
+      writing: 0,
+      speaking: 0,
+      attemptsCount: 0,
+    };
 
     days.push({
       date: cursor,
@@ -575,6 +743,7 @@ export async function getPracticeHeatmap(
       listening: stats.listening,
       reading: stats.reading,
       writing: stats.writing,
+      speaking: stats.speaking,
       attemptsCount: stats.attemptsCount,
     });
 

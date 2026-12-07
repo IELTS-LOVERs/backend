@@ -1,0 +1,197 @@
+[
+  {
+    "name": "mock exam with full lessonContent returns only attempt",
+    "exam": {
+      "kind": "mock",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "listening", "mediaIds": ["66e8641c262f3b9200000002"] }],
+      "postSubmissionResources": { "solutionVideoUrl": "https://youtube.com/watch?v=123" },
+      "lessonContent": {
+        "preVocabulary": { "cards": [{ "word": "resilient", "meaning": "kiên cường" }] },
+        "dictation": { "segments": [{ "order": 1, "startSec": 0, "endSec": 5, "clozeText": "{{b1}}", "blanks": [{ "key": "b1", "acceptedAnswers": ["hi"] }] }] },
+        "postVocabulary": { "imageMatching": { "showWordBank": true, "items": [{ "imageMediaId": "66e8641c262f3b9200000003", "acceptedAnswers": ["tree"] }] } }
+      },
+      "practiceFlow": { "swapStep3And4": true }
+    },
+    "ctx": { "hasExplanations": true },
+    "expected": ["attempt"]
+  },
+  {
+    "name": "writing-only practice exam with postSubmissionResources returns only attempt",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "writing", "mediaIds": [] }],
+      "postSubmissionResources": {
+        "solutionVideoUrl": "https://youtube.com/watch?v=123",
+        "solutionNotes": "Sample breakdown",
+        "vocabularyItems": [{ "word": "mitigate", "meaning": "giảm nhẹ" }]
+      }
+    },
+    "ctx": { "hasExplanations": true },
+    "expected": ["attempt"]
+  },
+  {
+    "name": "speaking-only practice exam with postSubmissionResources returns only attempt",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "speaking", "mediaIds": [] }],
+      "postSubmissionResources": { "solutionNotes": "Cue card notes" }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["attempt"]
+  },
+  {
+    "name": "legacy listening practice exam with no lessonContent and no resources returns only attempt",
+    "exam": {
+      "kind": "practice",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "listening", "mediaIds": [] }]
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["attempt"]
+  },
+  {
+    "name": "legacy reading practice exam with explanations only returns attempt and resources",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "reading", "mediaIds": [] }]
+    },
+    "ctx": { "hasExplanations": true },
+    "expected": ["attempt", "resources"]
+  },
+  {
+    "name": "full 5-step listening practice exam (shared listeningAudioMediaId)",
+    "exam": {
+      "kind": "practice",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "listening", "mediaIds": [] }],
+      "postSubmissionResources": { "solutionVideoUrl": "https://youtube.com/watch?v=abc" },
+      "lessonContent": {
+        "preVocabulary": { "cards": [{ "word": "lecture", "meaning": "bài giảng" }] },
+        "dictation": { "segments": [{ "order": 1 }] },
+        "postVocabulary": { "imageMatching": { "showWordBank": false, "items": [{ "acceptedAnswers": ["lecture"] }] } }
+      },
+      "practiceFlow": { "swapStep3And4": false }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["pre_vocabulary", "attempt", "dictation", "resources", "post_vocabulary"]
+  },
+  {
+    "name": "full 5-step listening practice exam with swapStep3And4 swaps dictation and resources",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "listening", "mediaIds": ["66e8641c262f3b9200000002"] }],
+      "postSubmissionResources": { "solutionNotes": "Ghi chú" },
+      "lessonContent": {
+        "preVocabulary": { "introText": "Intro text" },
+        "dictation": { "segments": [{ "order": 1 }] },
+        "postVocabulary": { "miniReading": { "questionGroups": [{ "questions": [{}] }] } }
+      },
+      "practiceFlow": { "swapStep3And4": true }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["pre_vocabulary", "attempt", "resources", "dictation", "post_vocabulary"]
+  },
+  {
+    "name": "listening practice with dictation segments but NO listening audio hides dictation",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "listening", "mediaIds": [] }],
+      "postSubmissionResources": { "solutionDocumentMediaId": "66e8641c262f3b9200000009" },
+      "lessonContent": {
+        "preVocabulary": { "cards": [{ "word": "campus", "meaning": "khuôn viên" }] },
+        "dictation": { "segments": [{ "order": 1 }] }
+      }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["pre_vocabulary", "attempt", "resources"]
+  },
+  {
+    "name": "listening practice with swapStep3And4 when resources missing still keeps dictation and post_vocabulary in order",
+    "exam": {
+      "kind": "practice",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "listening", "mediaIds": [] }],
+      "lessonContent": {
+        "dictation": { "segments": [{ "order": 1 }] },
+        "postVocabulary": { "exerciseGroups": [{ "questions": [{}] }] }
+      },
+      "practiceFlow": { "swapStep3And4": true }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["attempt", "dictation", "post_vocabulary"]
+  },
+  {
+    "name": "full 4-step reading practice exam",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "reading", "mediaIds": [] }],
+      "postSubmissionResources": { "vocabularyItems": [{ "word": "arid", "meaning": "khô cằn" }] },
+      "lessonContent": {
+        "preVocabulary": {
+          "introDoc": { "type": "doc", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Lead-in" }] }] },
+          "warmupGroups": [{ "questions": [{}] }]
+        },
+        "postVocabulary": {
+          "summaryWriting": { "promptText": "Summarize the passage", "minWords": 100, "maxWords": 120 }
+        }
+      },
+      "practiceFlow": { "swapStep3And4": false }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["pre_vocabulary", "attempt", "resources", "post_vocabulary"]
+  },
+  {
+    "name": "full 4-step reading practice exam with swapStep3And4 swaps resources and post_vocabulary",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "reading", "mediaIds": [] }],
+      "lessonContent": {
+        "preVocabulary": { "cards": [{ "word": "arid", "meaning": "khô cằn" }] },
+        "postVocabulary": {
+          "exerciseGroups": [{ "questions": [{}] }],
+          "summaryWriting": { "promptText": "Summarize", "minWords": 100, "maxWords": 120 }
+        }
+      },
+      "practiceFlow": { "swapStep3And4": true }
+    },
+    "ctx": { "hasExplanations": true },
+    "expected": ["pre_vocabulary", "attempt", "post_vocabulary", "resources"]
+  },
+  {
+    "name": "reading practice ignores dictation even if dictation segments exist",
+    "exam": {
+      "kind": "practice",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "reading", "mediaIds": [] }],
+      "lessonContent": {
+        "dictation": { "segments": [{ "order": 1 }] },
+        "postVocabulary": { "summaryWriting": { "promptText": "Write summary", "minWords": 100, "maxWords": 120 } }
+      }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["attempt", "post_vocabulary"]
+  },
+  {
+    "name": "empty proseMirror doc in introDoc and empty arrays do not trigger pre_vocabulary or resources",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "reading", "mediaIds": [] }],
+      "postSubmissionResources": {
+        "solutionNotes": "   ",
+        "solutionNotesDoc": { "type": "doc", "content": [{ "type": "paragraph" }] },
+        "vocabularyItems": []
+      },
+      "lessonContent": {
+        "preVocabulary": {
+          "introText": "   ",
+          "introDoc": { "type": "doc", "content": [{ "type": "paragraph" }] },
+          "cards": [],
+          "warmupGroups": []
+        }
+      }
+    },
+    "ctx": { "hasExplanations": false },
+    "expected": ["attempt"]
+  }
+]

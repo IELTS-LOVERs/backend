@@ -32,6 +32,7 @@ describe("calculateWritingBand", () => {
 describe("calculateOverallBand", () => {
   it("averages the provided skill bands and rounds them", () => {
     expect(calculateOverallBand({ listening: 6.5, reading: 6.0, writing: 5.5 })).toBe(6.0);
+    expect(calculateOverallBand({ listening: 7.0, reading: 7.5, writing: 6.5, speaking: 8.0 })).toBe(7.5);
   });
 
   it("ignores missing skills", () => {

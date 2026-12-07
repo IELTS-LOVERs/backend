@@ -1,13 +1,22 @@
 import type { Types } from "mongoose";
+import type { LessonStepKey } from "../../common/utils/lesson-steps.util.js";
 import type { CandidateExam, CandidateMediaItem } from "../attempts/attempt.types.js";
 import type { SkillType, QuestionGroupType } from "../questions/question.model.js";
+import type { SerializedSpeakingSupport } from "./exam.mapper.js";
 import type {
   ExamStatus,
   ExamKind,
+  ExamPurpose,
   ExamScoringMode,
   IBandConversion,
   IExamCurriculum,
   IExamPostSubmissionResources,
+  IExamStats,
+  IExamVocabularyItem,
+  ILessonContent,
+  IPracticeFlow,
+  IWritingDiscipline,
+  IWritingSupport,
   RichDocValue,
 } from "./exam.model.js";
 
@@ -19,11 +28,16 @@ export interface ExamSummary {
   durationMinutes: number;
   status: ExamStatus;
   kind: ExamKind;
+  purpose?: ExamPurpose;
+  discussionEnabled?: boolean;
   scoringMode: ExamScoringMode;
   bandConversion?: IBandConversion;
   disableTextSelection?: boolean;
   isPremium?: boolean;
   curriculum?: IExamCurriculum;
+  topicTags?: string[];
+  stats?: IExamStats;
+  writingDiscipline?: IWritingDiscipline;
   sectionsCount: number;
   type?: ExamKind;
 }
@@ -36,10 +50,15 @@ export interface ExamListItem {
   durationMinutes: number;
   status: ExamStatus;
   kind: ExamKind;
+  purpose?: ExamPurpose;
+  discussionEnabled?: boolean;
   scoringMode: ExamScoringMode;
   bandConversion?: IBandConversion;
   isPremium?: boolean;
   curriculum?: IExamCurriculum;
+  topicTags?: string[];
+  stats?: IExamStats;
+  writingDiscipline?: IWritingDiscipline;
   sectionsCount: number;
   /** Distinct skills present in the sections, in IELTS order. */
   skills: SkillType[];
@@ -64,8 +83,62 @@ export interface SerializedQuestionItem {
   acceptedAnswers: string[];
   points: number;
   explanation: string | null;
+  explanationDoc?: RichDocValue | null;
   mediaIds: string[];
   media?: CandidateMediaItem[];
+  speakingSupport?: SerializedSpeakingSupport;
+}
+
+export interface SerializedVocabularyItem extends IExamVocabularyItem {
+  audioUrl?: string | null;
+  imageUrl?: string | null;
+}
+
+export interface SerializedImageMatchingItem {
+  _id?: Types.ObjectId | string;
+  cardId?: Types.ObjectId | string;
+  imageMediaId: Types.ObjectId | string;
+  imageUrl?: string | null;
+  acceptedAnswers: string[];
+}
+
+export interface SerializedLessonContent {
+  preVocabulary?: {
+    introDoc?: RichDocValue;
+    introText?: string;
+    introImageMediaId?: Types.ObjectId | string;
+    introImageUrl?: string | null;
+    cards: SerializedVocabularyItem[];
+    warmupGroups?: ILessonContent["preVocabulary"] extends infer T
+      ? T extends { warmupGroups?: infer W }
+        ? W
+        : never
+      : never;
+  };
+  dictation?: ILessonContent["dictation"];
+  postVocabulary?: {
+    imageMatching?: {
+      showWordBank: boolean;
+      items: SerializedImageMatchingItem[];
+    };
+    miniReading?: NonNullable<ILessonContent["postVocabulary"]>["miniReading"];
+    exerciseGroups?: NonNullable<ILessonContent["postVocabulary"]>["exerciseGroups"];
+    summaryWriting?: NonNullable<ILessonContent["postVocabulary"]>["summaryWriting"];
+  };
+  writingSupport?: IWritingSupport;
+}
+
+export interface UpdateExamLessonResult {
+  lessonContent: SerializedLessonContent | null;
+  practiceFlow: IPracticeFlow | null;
+  audioIntroBySection: Array<{ sectionId: string; seconds: number }>;
+  steps: LessonStepKey[];
+}
+
+export interface SerializedPostSubmissionResources
+  extends Omit<IExamPostSubmissionResources, "vocabularyItems"> {
+  solutionDocumentMeta?: CandidateMediaItem | null;
+  vocabularyItems?: SerializedVocabularyItem[];
 }
 
 export interface SerializedQuestionGroup {
@@ -89,6 +162,7 @@ export interface ExamSectionDetail {
   passageText: string | null;
   passageDoc?: RichDocValue | null;
   transcript: string | null;
+  audioIntroEndSeconds?: number;
   mediaIds: string[];
   media: CandidateMediaItem[];
   questionGroups: SerializedQuestionGroup[];
@@ -104,6 +178,8 @@ export interface ExamDetail {
   durationMinutes: number;
   status: ExamStatus;
   kind: ExamKind;
+  purpose?: ExamPurpose;
+  discussionEnabled?: boolean;
   scoringMode: ExamScoringMode;
   bandConversion?: IBandConversion;
   disableTextSelection: boolean;
@@ -116,7 +192,13 @@ export interface ExamDetail {
     readingGeneral: Array<{ minRaw: number; band: number }>;
   };
   curriculum?: IExamCurriculum;
-  postSubmissionResources?: IExamPostSubmissionResources;
+  topicTags?: string[];
+  stats?: IExamStats;
+  writingDiscipline?: IWritingDiscipline;
+  practiceFlow?: IPracticeFlow;
+  lessonContent?: SerializedLessonContent;
+  postSubmissionResources?: SerializedPostSubmissionResources;
+  richMedia?: Record<string, string>;
   openAt: Date | null;
   closeAt: Date | null;
   /** True when at least one student has attempted this exam (teacher view). */
@@ -136,6 +218,8 @@ export interface StudentExamDetail extends CandidateExam {
   durationMinutes: number;
   status: ExamStatus;
   kind: ExamKind;
+  purpose?: ExamPurpose;
+  discussionEnabled?: boolean;
   scoringMode?: ExamScoringMode;
   bandConversion?: IBandConversion;
   curriculum?: IExamCurriculum;
@@ -152,6 +236,7 @@ export type ExamListSort =
 export interface ListExamsFilters {
   status?: ExamStatus;
   kind?: ExamKind;
+  purpose?: ExamPurpose;
   type?: ExamKind;
   skill?: SkillType;
   collectionName?: string;
@@ -165,6 +250,7 @@ export interface ListExamsFilters {
 export interface ExamFilter {
   status?: ExamStatus;
   kind?: ExamKind | { $in: Array<ExamKind | null> };
+  purpose?: ExamPurpose | { $in: Array<ExamPurpose | null> } | { $ne: ExamPurpose };
   createdBy?: string;
   _id?: { $in: Types.ObjectId[] };
   "sections.skill"?: SkillType;

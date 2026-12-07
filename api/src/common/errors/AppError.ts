@@ -60,7 +60,24 @@ export type StandardErrorCode =
   | "NOT_FOUND"
   | "CONFLICT"
   | "TOO_MANY_REQUESTS"
-  | "INTERNAL_SERVER_ERROR";
+  | "INTERNAL_SERVER_ERROR"
+  | "SCORE_HIDDEN"
+  | "TEACHER_MODE_FORBIDDEN"
+  | "AI_DISABLED"
+  | "AI_QUOTA_EXCEEDED"
+  | "AI_JOB_IN_PROGRESS"
+  | "AI_PROVIDER_UNAVAILABLE"
+  | "AI_INVALID_RESPONSE"
+  | "IMPORT_UNSUPPORTED_FILE"
+  | "IMPORT_PARSE_FAILED"
+  | "IMPORT_ALREADY_COMMITTED"
+  | "REVISION_CONFLICT"
+  | "RECORDING_INVALID"
+  | "LESSON_STEP_UNAVAILABLE"
+  | "DISCUSSION_LOCKED"
+  | "PLACEMENT_ALREADY_COMPLETED"
+  | "PLAN_INPUT_INVALID"
+  | "COURSE_LESSON_LOCKED";
 
 export type ErrorCode = StandardErrorCode | (string & {});
 
@@ -115,8 +132,25 @@ export class ConflictError extends AppError {
 }
 
 export class TooManyRequestsError extends AppError {
-  constructor(message = "Vượt quá giới hạn gọi API.") {
-    super(429, "TOO_MANY_REQUESTS", message);
+  constructor(message?: string);
+  constructor(errorCode: StandardErrorCode, message: string, details?: unknown);
+  constructor(
+    errorCodeOrMessage: StandardErrorCode | string = "Vượt quá giới hạn gọi API.",
+    message?: string,
+    details?: unknown
+  ) {
+    if (message !== undefined) {
+      super(429, errorCodeOrMessage as StandardErrorCode, message, details);
+    } else {
+      super(429, "TOO_MANY_REQUESTS", errorCodeOrMessage);
+    }
     this.name = "TooManyRequestsError";
+  }
+}
+
+export class ServiceUnavailableError extends AppError {
+  constructor(errorCode: StandardErrorCode, message: string, details?: unknown) {
+    super(503, errorCode, message, details);
+    this.name = "ServiceUnavailableError";
   }
 }

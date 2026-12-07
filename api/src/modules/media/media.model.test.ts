@@ -67,6 +67,21 @@ describe("MediaModel", () => {
     expect(doc.status).toBe("pending");
   });
 
+  it("accepts a valid document media record", async () => {
+    const doc = new MediaModel({
+      bucket: "ielts-media",
+      key: "uploads/document/2026/12/id_cambridge.pdf",
+      originalName: "cambridge.pdf",
+      mimeType: "application/pdf",
+      size: 4096,
+      type: "document",
+      uploadedBy: new mongoose.Types.ObjectId(),
+    });
+
+    await expect(doc.validate()).resolves.toBeUndefined();
+    expect(doc.type).toBe("document");
+  });
+
   it("registers a unique index on key", () => {
     const indexes = MediaModel.schema.indexes();
     const uniqueKeyIndex = indexes.find(

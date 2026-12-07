@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ForbiddenError } from "../errors/AppError.js";
 import { AssignmentModel } from "../../modules/assignments/assignment.model.js";
 import { ClassModel } from "../../modules/classes/class.model.js";
+import * as graderScopeUtil from "./grader-scope.util.js";
 import {
   assertTeacherCanManageStudent,
   canStaffViewStudent,
@@ -32,6 +33,33 @@ describe("student-access", () => {
       vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null);
       vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null);
       expect(await canStaffViewStudent({ id: teacherB, role: "teacher" }, studentId)).toBe(false);
+    });
+
+    it("uses resolveGraderScope for teacherMode='grader'", async () => {
+      const inScopeId = new mongoose.Types.ObjectId();
+      const outScopeId = new mongoose.Types.ObjectId();
+      const scopeSpy = vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+        mode: "grader",
+        studentIds: [inScopeId],
+        classIds: [],
+        canGradeWriting: true,
+        canGradeSpeaking: true,
+        canGradePaidRequests: false,
+      });
+
+      expect(
+        await canStaffViewStudent(
+          { id: teacherA, role: "teacher", teacherMode: "grader" },
+          inScopeId.toString()
+        )
+      ).toBe(true);
+      expect(
+        await canStaffViewStudent(
+          { id: teacherA, role: "teacher", teacherMode: "grader" },
+          outScopeId.toString()
+        )
+      ).toBe(false);
+      expect(scopeSpy).toHaveBeenCalledWith(teacherA);
     });
   });
 
@@ -66,6 +94,27 @@ describe("student-access", () => {
       expect(scope.foreignAssignedStudentIds.map((id) => id.toString())).toEqual([
         s3.toString(),
       ]);
+    });
+
+    it("returns grader scope without foreign/unassigned exposure when teacherMode='grader'", async () => {
+      const classId = new mongoose.Types.ObjectId();
+      const s1 = new mongoose.Types.ObjectId();
+      vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+        mode: "grader",
+        studentIds: [s1],
+        classIds: [classId],
+        canGradeWriting: true,
+        canGradeSpeaking: true,
+        canGradePaidRequests: false,
+      });
+
+      const scope = await getTeacherStudentScope(teacherA, "grader");
+      expect(scope.ownedClassIds.map(String)).toEqual([classId.toString()]);
+      expect(scope.myStudentIds.map(String)).toEqual([s1.toString()]);
+      expect(scope.ownedClassCodes).toEqual([]);
+      expect(scope.allEnrolledStudentIds).toEqual([]);
+      expect(scope.foreignAssignedStudentIds).toEqual([]);
+      expect(scope.foreignClassCodes).toEqual([]);
     });
   });
 

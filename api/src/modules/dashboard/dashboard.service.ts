@@ -2,7 +2,11 @@ import mongoose, { type Types } from "mongoose";
 import { getTeacherAttemptScope } from "../../common/utils/attempt-access.util.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { AttemptModel, OUTCOME_EXCLUDED_REVIEW_STATUSES } from "../attempts/attempt.model.js";
-import { resolveHiddenAssignmentIdsForStudent } from "../attempts/attempt-visibility.util.js";
+import {
+  maskHiddenAttemptFields,
+  resolveHiddenAssignmentIdsForStudent,
+} from "../attempts/attempt-visibility.util.js";
+import { resolveHiddenPlacementAttemptIdsForStudent } from "../placement/placement-result.model.js";
 import { getMyAttempts, type MyAttemptItem } from "../attempts/attempt.service.js";
 import {
   getMyAssignments,
@@ -99,6 +103,13 @@ export async function getStudentDashboard(
     : studentId;
   const hiddenIds = await resolveHiddenAssignmentIdsForStudent(studentId);
   const hiddenAssignmentIds = hiddenIds.map((id) => new mongoose.Types.ObjectId(id));
+  const hiddenPlacementIds =
+    mongoose.connection.readyState === 1
+      ? await resolveHiddenPlacementAttemptIdsForStudent(studentId)
+      : new Set<string>();
+  const hiddenPlacementObjIds = [...hiddenPlacementIds]
+    .filter((id) => mongoose.isValidObjectId(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
 
   const [assignments, inProgressCount, submittedCount, scoreAggResult, recentResult, student] =
     await Promise.all([
@@ -110,6 +121,9 @@ export async function getStudentDashboard(
           $match: {
             studentId: studentObjectId,
             assignmentId: { $nin: hiddenAssignmentIds },
+            ...(hiddenPlacementObjIds.length > 0
+              ? { _id: { $nin: hiddenPlacementObjIds } }
+              : {}),
             status: { $in: ["submitted", "expired"] },
             "scores.overallBand": { $ne: null },
             scoringMode: { $ne: "raw" },
@@ -127,7 +141,13 @@ export async function getStudentDashboard(
       getMyAttempts(studentId, { page: 1, limit: 5, status: "submitted,expired" }),
       UserModel.findById(studentId).select("targetBand examDate").lean(),
     ]);
-  const intelligence = await getStudentIntelligence(studentId, hiddenIds, student?.targetBand ?? null, student?.examDate);
+  const intelligence = await getStudentIntelligence(
+    studentId,
+    hiddenIds,
+    student?.targetBand ?? null,
+    student?.examDate,
+    { excludeHiddenPlacement: true }
+  );
 
   const assignedCount = assignments.filter(
     (item) => item.submissionStatus === "not_started"
@@ -149,12 +169,19 @@ export async function getStudentDashboard(
     .sort((a, b) => (a.deadline?.getTime() ?? Infinity) - (b.deadline?.getTime() ?? Infinity))
     .slice(0, 5);
 
+  const recentAttempts =
+    hiddenPlacementIds.size > 0
+      ? recentResult.items.map((item) =>
+          hiddenPlacementIds.has(item.id) ? maskHiddenAttemptFields(item) : item
+        )
+      : recentResult.items;
+
   return {
     assignedCount,
     inProgressCount,
     submittedCount,
     averageBand,
-    recentAttempts: recentResult.items,
+    recentAttempts,
     upcomingAssignments,
     ...intelligence,
   };

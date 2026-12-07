@@ -3,7 +3,11 @@ import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as practiceController from "./practice.controller.js";
-import { CatalogQuerySchema, HeatmapQuerySchema } from "./practice.validation.js";
+import {
+  CatalogQuerySchema,
+  HeatmapQuerySchema,
+  TopicsQuerySchema,
+} from "./practice.validation.js";
 
 const router = Router();
 
@@ -13,6 +17,14 @@ router.get(
   requireRoles("student"),
   validate(CatalogQuerySchema),
   practiceController.getCatalog
+);
+
+router.get(
+  "/topics",
+  authenticate,
+  requireRoles("student", "teacher", "admin"),
+  validate(TopicsQuerySchema),
+  practiceController.getTopics
 );
 
 router.get(

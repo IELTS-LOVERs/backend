@@ -8,13 +8,17 @@ import { AttemptModel } from "../attempts/attempt.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { normalizeExamSectionNumbering } from "./exam-numbering.js";
 import { findOwnedExam } from "./exam.access.js";
-import { toStoredBannerUrl } from "./exam.mapper.js";
+import {
+  collectExamReferencedMediaIds,
+  toStoredBannerUrl,
+} from "./exam.mapper.js";
 import {
   ExamModel,
   type ExamScoringMode,
   type ExamStatus,
   type IExam,
   type IExamPostSubmissionResources,
+  type ISpeakingSupport,
 } from "./exam.model.js";
 import { validateExamReadyForPublish } from "./exam.publish-validator.js";
 
@@ -219,21 +223,70 @@ export async function clone(
       passageText: section.passageText,
       passageDoc: section.passageDoc,
       transcript: section.transcript,
+      ...(typeof section.audioIntroEndSeconds === "number"
+        ? { audioIntroEndSeconds: section.audioIntroEndSeconds }
+        : {}),
       mediaIds: [...(section.mediaIds ?? [])],
       questionGroups: (section.questionGroups ?? []).map((group) => ({
         groupType: group.groupType,
         instructions: group.instructions,
         instructionsDoc: group.instructionsDoc,
         config: group.config ? { ...group.config } : {},
-        questions: (group.questions ?? []).map((q) => ({
-          questionNumber: q.questionNumber,
-          prompt: q.prompt,
-          promptDoc: q.promptDoc,
-          acceptedAnswers: [...(q.acceptedAnswers ?? [])],
-          points: q.points,
-          explanation: q.explanation,
-          mediaIds: [...(q.mediaIds ?? [])],
-        })),
+        questions: (group.questions ?? []).map((q) => {
+          const ss = q.speakingSupport;
+          const clonedSupport: ISpeakingSupport | undefined = ss
+            ? {
+                ...(typeof ss.sampleAnswerText === "string"
+                  ? { sampleAnswerText: ss.sampleAnswerText }
+                  : {}),
+                ...(ss.sampleAnswerDoc ? { sampleAnswerDoc: ss.sampleAnswerDoc } : {}),
+                ...(ss.sampleAnswerAudioMediaId
+                  ? { sampleAnswerAudioMediaId: ss.sampleAnswerAudioMediaId }
+                  : {}),
+                ...(Array.isArray(ss.sampleSentenceTimings)
+                  ? {
+                      sampleSentenceTimings: ss.sampleSentenceTimings.map((t) => ({
+                        start: t.start,
+                        end: t.end,
+                      })),
+                    }
+                  : {}),
+                ...(ss.builder
+                  ? {
+                      builder: {
+                        ...(typeof ss.builder.directAnswer === "string"
+                          ? { directAnswer: ss.builder.directAnswer }
+                          : {}),
+                        ...(typeof ss.builder.reason === "string"
+                          ? { reason: ss.builder.reason }
+                          : {}),
+                        ...(typeof ss.builder.example === "string"
+                          ? { example: ss.builder.example }
+                          : {}),
+                        ...(typeof ss.builder.conclusion === "string"
+                          ? { conclusion: ss.builder.conclusion }
+                          : {}),
+                      },
+                    }
+                  : {}),
+                ...(Array.isArray(ss.suggestedVocabulary)
+                  ? { suggestedVocabulary: [...ss.suggestedVocabulary] }
+                  : {}),
+              }
+            : undefined;
+          const hasSupport = clonedSupport && Object.keys(clonedSupport).length > 0;
+          return {
+            questionNumber: q.questionNumber,
+            prompt: q.prompt,
+            promptDoc: q.promptDoc,
+            acceptedAnswers: [...(q.acceptedAnswers ?? [])],
+            points: q.points,
+            explanation: q.explanation,
+            ...(q.explanationDoc ? { explanationDoc: q.explanationDoc } : {}),
+            mediaIds: [...(q.mediaIds ?? [])],
+            ...(hasSupport ? { speakingSupport: clonedSupport } : {}),
+          };
+        }),
       })),
     })) as IExam["sections"]
   ).sections;
@@ -243,21 +296,42 @@ export async function clone(
       ? {
           solutionVideoUrl: original.postSubmissionResources.solutionVideoUrl,
           solutionDocumentUrl: original.postSubmissionResources.solutionDocumentUrl,
+          ...(original.postSubmissionResources.solutionDocumentMediaId
+            ? { solutionDocumentMediaId: original.postSubmissionResources.solutionDocumentMediaId }
+            : {}),
           solutionNotes: original.postSubmissionResources.solutionNotes,
+          ...(original.postSubmissionResources.solutionNotesDoc
+            ? { solutionNotesDoc: original.postSubmissionResources.solutionNotesDoc }
+            : {}),
           vocabularyItems: original.postSubmissionResources.vocabularyItems?.map((v) => ({
             word: v.word,
             phonetic: v.phonetic,
+            ...(v.partOfSpeech ? { partOfSpeech: v.partOfSpeech } : {}),
             meaning: v.meaning,
+            ...(v.meaningEn !== undefined ? { meaningEn: v.meaningEn } : {}),
             contextSentence: v.contextSentence,
+            ...(v.examples ? { examples: [...v.examples] } : {}),
+            ...(v.synonyms ? { synonyms: [...v.synonyms] } : {}),
+            ...(v.antonyms ? { antonyms: [...v.antonyms] } : {}),
+            ...(v.audioMediaId ? { audioMediaId: v.audioMediaId } : {}),
+            ...(v.imageMediaId ? { imageMediaId: v.imageMediaId } : {}),
           })),
         }
       : undefined;
+
+  const richMediaIds = collectExamReferencedMediaIds({
+    listeningAudioMediaId: original.listeningAudioMediaId,
+    sections: clonedSections,
+    postSubmissionResources: clonedResources,
+  }).map((mediaId) => new mongoose.Types.ObjectId(mediaId));
 
   const cloned = await ExamModel.create({
     title: `[Bản sao] ${original.title}`,
     description: original.description,
     bannerUrl: toStoredBannerUrl(original.bannerUrl),
     kind: clonedKind,
+    purpose: original.purpose ?? "standard",
+    discussionEnabled: original.discussionEnabled ?? true,
     scoringMode: clonedScoringMode,
     bandConversion:
       clonedKind === "mock" && clonedScoringMode === "band"
@@ -268,6 +342,7 @@ export async function clone(
     isPremium: original.isPremium ?? false,
     curriculum: original.curriculum,
     postSubmissionResources: clonedResources,
+    richMediaIds,
     durationMinutes: original.durationMinutes,
     sections: clonedSections,
     status: "draft",

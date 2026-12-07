@@ -130,6 +130,28 @@ export const EnvSchema = z.object({
   ANTI_CHEAT_TAB_SWITCH_THRESHOLD: z.coerce.number().int().positive().default(5),
   ANTI_CHEAT_FULLSCREEN_EXIT_THRESHOLD: z.coerce.number().int().positive().default(2),
   ANTI_CHEAT_PASTE_THRESHOLD: z.coerce.number().int().positive().default(3),
+
+  OPENROUTER_API_KEY: z
+    .string()
+    .optional()
+    .transform((value) => {
+      const trimmed = value?.trim();
+      return trimmed && trimmed.length > 0 ? trimmed : undefined;
+    }),
+  OPENROUTER_BASE_URL: z.string().url().default("https://openrouter.ai/api/v1"),
+  OPENROUTER_APP_URL: z.string().url().default("https://ieltslovers.vn"),
+  OPENROUTER_APP_TITLE: z.string().min(1).default("IELTSLOVERs"),
+  AI_FEATURES_ENABLED: booleanFromString("false"),
+  AI_MODEL_TEXT: z.string().min(1).default("deepseek/deepseek-chat"),
+  AI_MODEL_VISION: z.string().min(1).default("google/gemini-3.5-flash"),
+  AI_MODEL_AUDIO: z.string().min(1).default("google/gemini-3.5-flash-lite"),
+  AI_MODEL_STT: z.string().min(1).default("google/gemini-3.5-flash-lite"),
+  AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(5000).max(300000).default(45000),
+  AI_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
+  AI_WORKER_ENABLED: booleanFromString("false"),
+  AI_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(2),
+  AI_JOB_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
+  PLACEMENT_RETAKE_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 })
 .superRefine((value, ctx) => {
   for (const message of validateProductionSecrets(value)) {
@@ -140,6 +162,12 @@ export const EnvSchema = z.object({
       code: "custom",
       message:
         "REQUIRE_ASSIGNMENT_FOR_ATTEMPT phải là true trong production để Mock test không bị làm tự do ngoài assignment.",
+    });
+  }
+  if (value.NODE_ENV === "production" && value.AI_FEATURES_ENABLED && !value.OPENROUTER_API_KEY) {
+    ctx.addIssue({
+      code: "custom",
+      message: "OPENROUTER_API_KEY là bắt buộc trong production khi AI_FEATURES_ENABLED=true.",
     });
   }
 });

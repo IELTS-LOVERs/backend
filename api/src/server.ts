@@ -1,8 +1,41 @@
+import type { Server } from "node:http";
 import { app } from "./app.js";
 import { env } from "./config/env.js";
-import { connectDB } from "./config/database.js";
+import { connectDB, disconnectDB } from "./config/database.js";
 import { ensureBucket } from "./config/minio.js";
 import { logger } from "./common/utils/logger.js";
+import {
+  defaultAiJobWorker,
+  ensureDefaultAiSettings,
+} from "./modules/ai-gateway/index.js";
+import { registerWritingFeedbackHandler } from "./modules/ai-feedback/writing-feedback.worker.js";
+import { registerSpeakingFeedbackHandler } from "./modules/ai-feedback/speaking-feedback.worker.js";
+import { registerExamImportHandler } from "./modules/exam-import/exam-import.worker.js";
+
+let httpServer: Server | null = null;
+let shuttingDown = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info("server.shutting_down", { signal });
+
+  try {
+    await defaultAiJobWorker.stop();
+    if (httpServer) {
+      await new Promise<void>((resolve) => {
+        httpServer?.close(() => resolve());
+      });
+    }
+    await disconnectDB();
+    process.exit(0);
+  } catch (error) {
+    logger.error("server.shutdown_failed", {
+      message: error instanceof Error ? error.message : String(error),
+    });
+    process.exit(1);
+  }
+}
 
 async function bootstrap(): Promise<void> {
   await connectDB();
@@ -20,7 +53,15 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  app.listen(env.PORT, () => {
+  await ensureDefaultAiSettings();
+  registerWritingFeedbackHandler();
+  registerSpeakingFeedbackHandler();
+  registerExamImportHandler();
+  if (env.AI_WORKER_ENABLED) {
+    defaultAiJobWorker.start();
+  }
+
+  httpServer = app.listen(env.PORT, () => {
     logger.info("server.started", { url: `http://localhost:${env.PORT}` });
   });
 }
@@ -28,6 +69,14 @@ async function bootstrap(): Promise<void> {
 bootstrap().catch((error) => {
   logger.error("server.start_failed", { error });
   process.exit(1);
+});
+
+process.on("SIGINT", () => {
+  void shutdown("SIGINT");
+});
+
+process.on("SIGTERM", () => {
+  void shutdown("SIGTERM");
 });
 
 process.on("unhandledRejection", (reason) => {

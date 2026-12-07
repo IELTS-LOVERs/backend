@@ -51,7 +51,11 @@ export async function getClassIntelligence(
     AssignmentModel.find({ classId, ...(since ? { assignedAt: { $gte: since } } : {}) })
       .select("_id examId assignedAt deadline").populate("examId", "title kind scoringMode")
       .sort({ assignedAt: 1, _id: 1 }).lean(),
-    SpeakingEvaluationModel.find({ classId, ...(since ? { evaluatedAt: { $gte: since } } : {}) })
+    SpeakingEvaluationModel.find({
+      classId,
+      countsTowardBand: { $ne: false },
+      ...(since ? { evaluatedAt: { $gte: since } } : {}),
+    })
       .select("studentId evaluatedAt overallBand").lean(),
     eligibleIds.length ? WritingReviewModel.find({ attemptId: { $in: eligibleIds } })
       .select("task1.criteria task2.criteria errorTags").lean() : [],

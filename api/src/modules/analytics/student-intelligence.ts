@@ -5,6 +5,7 @@ import { diagnoseAttemptPacing } from "../attempts/attempt-diagnostics.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { WritingReviewModel, type IWritingReview } from "../grading/writing-review.model.js";
 import { addDays, calculatePracticeStreaks, toVnDateKey, VN_TIMEZONE, vnDayStartUtc } from "../practice/vn-date.util.js";
+import { resolveHiddenPlacementAttemptIdsForStudent } from "../placement/placement-result.model.js";
 import { serializeSpeakingEvaluation } from "../speaking/speaking.routes.js";
 import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
 
@@ -53,7 +54,7 @@ export function writingCriteriaAverage(reviews: ReadonlyArray<Pick<IWritingRevie
 }
 
 const scored = (key: ScoreKey) => [
-  { $match: { isPractice: false, [`scores.${key}`]: { $type: "number" } } },
+  { $match: { isPractice: false, isPlacement: { $ne: true }, [`scores.${key}`]: { $type: "number" } } },
   ...(key === "overallBand" ? [{ $match: {
     "scores.listeningBand": { $type: "number" }, "scores.readingBand": { $type: "number" },
     "scores.writingBand": { $type: "number" },
@@ -76,15 +77,48 @@ type PacingRow = {
 };
 
 export async function getStudentIntelligence(
-  studentId: string, hiddenAssignmentIds: ReadonlyArray<string>, targetBand: number | null, examDate?: Date
+  studentId: string,
+  hiddenAssignmentIds: ReadonlyArray<string>,
+  targetBand: number | null,
+  examDate?: Date,
+  options?: { excludeHiddenPlacement?: boolean }
 ) {
   const id = new Types.ObjectId(studentId);
   const hidden = hiddenAssignmentIds.map((value) => new Types.ObjectId(value));
+  let hiddenPlacementIds: Types.ObjectId[] = [];
+  if (options?.excludeHiddenPlacement) {
+    const hiddenPlacementSet = await resolveHiddenPlacementAttemptIdsForStudent(studentId);
+    hiddenPlacementIds = [...hiddenPlacementSet]
+      .filter((value) => Types.ObjectId.isValid(value))
+      .map((value) => new Types.ObjectId(value));
+  }
   const match = {
     studentId: id, submittedAt: { $type: "date" }, status: { $in: ["submitted", "expired"] },
     assignmentId: { $nin: hidden },
+    ...(hiddenPlacementIds.length > 0 ? { _id: { $nin: hiddenPlacementIds } } : {}),
     "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
   };
+  const hiddenAttemptDocs =
+    hidden.length > 0
+      ? ((await AttemptModel.find({
+          studentId: id,
+          assignmentId: { $in: hidden },
+        })
+          .select("_id")
+          .lean()) as unknown as Array<{ _id: Types.ObjectId }>)
+      : [];
+  const hiddenAttemptIds = [
+    ...hiddenAttemptDocs.map((a) => a._id),
+    ...hiddenPlacementIds,
+  ];
+  const speakingFilter: Record<string, unknown> = {
+    studentId,
+    countsTowardBand: { $ne: false },
+    ...(hiddenAttemptIds.length > 0
+      ? { attemptId: { $nin: hiddenAttemptIds } }
+      : {}),
+  };
+
   const [facetRows, reviews, speaking, speakingEvaluationsCount] = await Promise.all([
     AttemptModel.aggregate<{
       listening: ScoredAttempt[]; reading: ScoredAttempt[]; writing: ScoredAttempt[]; overall: ScoredAttempt[];
@@ -94,25 +128,36 @@ export async function getStudentIntelligence(
       { $match: match },
       { $sort: { submittedAt: -1, _id: -1 } },
       { $lookup: { from: ExamModel.collection.name, localField: "examId", foreignField: "_id",
-        pipeline: [{ $project: { kind: 1, scoringMode: 1, durationMinutes: 1 } }], as: "examMeta" } },
+        pipeline: [{ $project: { kind: 1, purpose: 1, scoringMode: 1, durationMinutes: 1 } }], as: "examMeta" } },
       { $set: {
         isPractice: { $or: [
           { $eq: [{ $ifNull: ["$examKind", { $first: "$examMeta.kind" }] }, "practice"] },
           { $eq: [{ $ifNull: ["$scoringMode", { $first: "$examMeta.scoringMode" }] }, "raw"] },
         ] },
+        isPlacement: {
+          $eq: [
+            {
+              $ifNull: [
+                "$examPurpose",
+                { $ifNull: [{ $first: "$examMeta.purpose" }, "standard"] },
+              ],
+            },
+            "placement",
+          ],
+        },
         durationMinutes: { $ifNull: [{ $first: "$examMeta.durationMinutes" }, 0] },
       } },
       { $facet: {
         listening: scored("listeningBand"), reading: scored("readingBand"),
         writing: scored("writingBand"), overall: scored("overallBand"),
         baseline: [
-          { $match: { isPractice: false, $or: [
+          { $match: { isPractice: false, isPlacement: { $ne: true }, $or: [
             { "scores.listeningBand": { $type: "number" } }, { "scores.readingBand": { $type: "number" } },
             { "scores.writingBand": { $type: "number" } },
           ] } },
           { $sort: { submittedAt: 1, _id: 1 } }, { $limit: 1 }, { $project: { scores: 1, submittedAt: 1 } },
         ],
-        counts: [{ $match: { isPractice: false } }, { $count: "count" }],
+        counts: [{ $match: { isPractice: false, isPlacement: { $ne: true } } }, { $count: "count" }],
         summary: [practice, { $group: { _id: null, ...practiceSums } }],
         practiceDays: [practice, { $group: { _id: {
           $dateToString: { format: "%Y-%m-%d", date: "$submittedAt", timezone: VN_TIMEZONE },
@@ -150,8 +195,8 @@ export async function getStudentIntelligence(
       { $sort: { gradedAt: -1, updatedAt: -1 } }, { $limit: 100 },
       { $project: { task1: 1, task2: 1, errorTags: 1 } },
     ]),
-    SpeakingEvaluationModel.find({ studentId }).sort({ evaluatedAt: -1, _id: -1 }).limit(100).lean(),
-    SpeakingEvaluationModel.countDocuments({ studentId }),
+    SpeakingEvaluationModel.find(speakingFilter).sort({ evaluatedAt: -1, _id: -1 }).limit(100).lean(),
+    SpeakingEvaluationModel.countDocuments(speakingFilter),
   ]);
   const data = facetRows[0];
   const avgScore = (items: ScoredAttempt[] | undefined, key: ScoreKey) => items?.length

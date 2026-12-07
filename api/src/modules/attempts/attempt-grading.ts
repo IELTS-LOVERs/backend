@@ -1,4 +1,5 @@
 import mongoose, { type Types } from "mongoose";
+import { isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
 import {
   collectMultiSelectKeys,
@@ -6,6 +7,7 @@ import {
 } from "../../common/utils/multi-select.js";
 import { matchAnswer } from "../../common/utils/string-normalizer.js";
 import { normalizeExamSectionNumbering } from "../exams/exam-numbering.js";
+import type { IQuestionGroup } from "../exams/exam.model.js";
 import { getGroupConfigImageId } from "./attempt-candidate.builder.js";
 import type {
   IAttemptAnswer,
@@ -26,11 +28,13 @@ export function collectExamQuestionBuckets(examObj: RawExamObject): ExamQuestion
   let hasListening = false;
   let hasReading = false;
   let hasWriting = false;
+  let hasSpeaking = false;
 
   for (const section of examObj.sections ?? []) {
     if (section.skill === "listening") hasListening = true;
     else if (section.skill === "reading") hasReading = true;
     else if (section.skill === "writing") hasWriting = true;
+    else if (section.skill === "speaking") hasSpeaking = true;
 
     for (const group of section.questionGroups ?? []) {
       const groupId = group._id ? group._id.toString() : undefined;
@@ -50,7 +54,7 @@ export function collectExamQuestionBuckets(examObj: RawExamObject): ExamQuestion
     }
   }
 
-  return { hasListening, hasReading, hasWriting, listeningGrouped, readingGrouped };
+  return { hasListening, hasReading, hasWriting, hasSpeaking, listeningGrouped, readingGrouped };
 }
 
 /** Group types where a configured word limit actually applies to the answer. */
@@ -156,6 +160,65 @@ export function gradeGroupedQuestions(
   return gradeGroupedQuestionsDetailed(answers, questions).rawScore;
 }
 
+export interface EvaluatedQuestionGroupItem {
+  questionId: string;
+  isCorrect: boolean;
+  acceptedAnswers: string[];
+}
+
+export interface EvaluatedQuestionGroupsResult {
+  results: EvaluatedQuestionGroupItem[];
+  correct: number;
+  total: number;
+}
+
+/**
+ * Grade objective question groups (used by lesson warmup and post-vocabulary exercises)
+ * and return per-question correctness + acceptedAnswers.
+ */
+export function evaluateQuestionGroupsPerItem(
+  groups: IQuestionGroup[],
+  answers: Record<string, string>
+): EvaluatedQuestionGroupsResult {
+  const results: EvaluatedQuestionGroupItem[] = [];
+  let correct = 0;
+
+  for (const group of groups ?? []) {
+    const isMultiSelectGroup = group.groupType === "multiple_choice_multiple";
+    const multiSelectKeys = isMultiSelectGroup
+      ? collectMultiSelectKeys(group.questions ?? [])
+      : null;
+    const multiSelectSeen = new Set<string>();
+
+    for (const question of group.questions ?? []) {
+      const questionId = question._id?.toString() ?? "";
+      const acceptedAnswers = [...(question.acceptedAnswers ?? [])];
+      const rawValue = answers[questionId] ?? answers[`q:${questionId}`];
+      const studentAnswer = typeof rawValue === "string" ? rawValue : "";
+
+      let isCorrect = false;
+      if (studentAnswer.trim().length > 0) {
+        const withinWordLimit =
+          !shouldEnforceWordLimit(group.groupType) ||
+          checkWordLimit(studentAnswer, group.config ?? {});
+        isCorrect =
+          multiSelectKeys && multiSelectKeys.size > 0
+            ? gradeMultiSelectAnswer(studentAnswer, multiSelectKeys, multiSelectSeen)
+            : withinWordLimit && matchAnswer(studentAnswer, acceptedAnswers);
+      }
+
+      if (isCorrect) correct += 1;
+      results.push({ questionId, isCorrect, acceptedAnswers });
+    }
+  }
+
+  return {
+    results,
+    correct,
+    total: results.length,
+  };
+}
+
 /**
  * Build the immutable result snapshot for an attempt.
  *
@@ -196,9 +259,10 @@ export function buildResultDetails(
         const acceptedAnswers = question.acceptedAnswers ?? [];
 
         const isWriting = section.skill === "writing";
+        const isOpenEnded = isOpenEndedSkill(section.skill);
 
         let isCorrect = false;
-        if (!isWriting && studentAnswer !== null) {
+        if (!isOpenEnded && studentAnswer !== null) {
           const withinWordLimit =
             !shouldEnforceWordLimit(group.groupType) ||
             checkWordLimit(studentAnswer, group.config ?? {});
@@ -212,7 +276,7 @@ export function buildResultDetails(
               : withinWordLimit && matchAnswer(studentAnswer, acceptedAnswers);
         }
 
-        if (!isWriting) {
+        if (!isOpenEnded) {
           questionCount += 1;
           totalPoints += question.points ?? 1;
         }
@@ -270,6 +334,7 @@ export function buildResultDetails(
           acceptedAnswers,
           isCorrect,
           explanation: question.explanation ?? null,
+          ...(question.explanationDoc ? { explanationDoc: question.explanationDoc } : {}),
           prompt: resolvedPrompt,
           ...(resolvedPromptDoc ? { promptDoc: resolvedPromptDoc } : {}),
           ...(resolvedInstructions ? { instructions: resolvedInstructions } : {}),
@@ -296,6 +361,7 @@ export function serializeScores(scores: IAttemptScores = {}): IAttemptScores {
     writingTask1Band: safeScores.writingTask1Band,
     writingTask2Band: safeScores.writingTask2Band,
     writingBand: safeScores.writingBand,
+    speakingBand: safeScores.speakingBand,
     overallBand: safeScores.overallBand,
   };
 }

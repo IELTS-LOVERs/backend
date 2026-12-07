@@ -27,7 +27,7 @@ export interface NumberableSection {
   questionGroups?: NumberableQuestionGroup[] | null;
 }
 
-const SKILLS: SkillType[] = ["listening", "reading", "writing"];
+const SKILLS: SkillType[] = ["listening", "reading", "writing", "speaking"];
 
 /** Matches `[12]`, `[q12]`, `{{12}}` and `{{q12}}`. */
 const TEMPLATE_TOKEN_RE =
@@ -179,6 +179,7 @@ export function normalizeExamSectionNumbering<T extends NumberableSection>(
     listening: 0,
     reading: 0,
     writing: 0,
+    speaking: 0,
   };
   let changed = false;
 

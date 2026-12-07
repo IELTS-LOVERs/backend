@@ -1,4 +1,8 @@
 import { assertOwnership } from "../../common/utils/ownership.util.js";
+import {
+  invalidateGraderScopeCache,
+  resolveGraderScope,
+} from "../../common/utils/grader-scope.util.js";
 import { randomInt } from "node:crypto";
 import mongoose, { type Types } from "mongoose";
 import {
@@ -10,7 +14,11 @@ import {
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { computeExamDeadlineMeta } from "../users/student-tracking.util.js";
-import { UserModel, type IMilestoneTestEntry } from "../users/user.model.js";
+import {
+  UserModel,
+  type IMilestoneTestEntry,
+  type TeacherMode,
+} from "../users/user.model.js";
 import { serializeMilestoneTests } from "../users/user.serializer.js";
 import { ClassModel, type IClass } from "./class.model.js";
 import type { BatchAddStudentsBody, CreateClassBody, UpdateClassBody } from "./class.validation.js";
@@ -178,10 +186,25 @@ export async function createClass(
 
 export async function getClassesByUser(
   userId: string,
-  role: string
+  role: string,
+  teacherMode?: TeacherMode
 ): Promise<ClassSummary[] | StudentClassSummary[]> {
-  const filter =
-    role === "admin" ? {} : role === "teacher" ? { teacherId: userId } : { students: userId };
+  let filter: Record<string, unknown>;
+  if (role === "admin") {
+    filter = {};
+  } else if (role === "teacher") {
+    if (teacherMode === "grader") {
+      const scope = await resolveGraderScope(userId);
+      filter =
+        scope.mode === "grader"
+          ? { _id: { $in: scope.classIds } }
+          : { teacherId: userId };
+    } else {
+      filter = { teacherId: userId };
+    }
+  } else {
+    filter = { students: userId };
+  }
 
   const classes = await ClassModel.find(filter).sort({ createdAt: -1 });
 
@@ -268,12 +291,24 @@ async function enrichStudentClasses(
 export async function getClassDetail(
   classId: string,
   userId: string,
-  role: string
+  role: string,
+  teacherMode?: TeacherMode
 ): Promise<ClassDetail> {
+  let graderScope: Awaited<ReturnType<typeof resolveGraderScope>> | null = null;
+  if (role === "teacher" && teacherMode === "grader") {
+    const scope = await resolveGraderScope(userId);
+    if (scope.mode === "grader") {
+      graderScope = scope;
+    }
+  }
+  const isGrader = graderScope !== null;
+
   const cls = await ClassModel.findById(classId)
     .populate(
       "students",
-      "email fullName phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests targetBand examDate"
+      isGrader
+        ? "email fullName classLevelLabel milestoneTests targetBand examDate"
+        : "email fullName phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests targetBand examDate"
     )
     .populate("teacherId", "fullName");
 
@@ -282,24 +317,33 @@ export async function getClassDetail(
   }
 
   if (role !== "admin") {
-    const teacher = cls.teacherId as unknown as PopulatedTeacher | null;
-    const teacherIdStr =
-      teacher && (teacher as unknown as { _id: Types.ObjectId })._id
-        ? (teacher as unknown as { _id: Types.ObjectId })._id.toString()
-        : cls.teacherId?.toString();
+    if (graderScope) {
+      const inScope = graderScope.classIds.some(
+        (id) => id.toString() === cls._id.toString()
+      );
+      if (!inScope) {
+        throw new ForbiddenError("FORBIDDEN", "Bạn không có quyền truy cập thông tin lớp này.");
+      }
+    } else {
+      const teacher = cls.teacherId as unknown as PopulatedTeacher | null;
+      const teacherIdStr =
+        teacher && (teacher as unknown as { _id: Types.ObjectId })._id
+          ? (teacher as unknown as { _id: Types.ObjectId })._id.toString()
+          : cls.teacherId?.toString();
 
-    const isTeacher = teacherIdStr === userId;
-    const isEnrolled = (cls.students ?? []).some((s: unknown) => {
-      const studentObj = s as { _id?: Types.ObjectId } | Types.ObjectId | null;
-      const sId =
-        studentObj && typeof (studentObj as { _id?: Types.ObjectId })._id !== "undefined"
-          ? (studentObj as { _id: Types.ObjectId })._id.toString()
-          : studentObj?.toString();
-      return sId === userId;
-    });
+      const isTeacher = teacherIdStr === userId;
+      const isEnrolled = (cls.students ?? []).some((s: unknown) => {
+        const studentObj = s as { _id?: Types.ObjectId } | Types.ObjectId | null;
+        const sId =
+          studentObj && typeof (studentObj as { _id?: Types.ObjectId })._id !== "undefined"
+            ? (studentObj as { _id: Types.ObjectId })._id.toString()
+            : studentObj?.toString();
+        return sId === userId;
+      });
 
-    if (!isTeacher && !isEnrolled) {
-      throw new ForbiddenError("FORBIDDEN", "Bạn không có quyền truy cập thông tin lớp này.");
+      if (!isTeacher && !isEnrolled) {
+        throw new ForbiddenError("FORBIDDEN", "Bạn không có quyền truy cập thông tin lớp này.");
+      }
     }
   }
 
@@ -312,11 +356,15 @@ export async function getClassDetail(
         email: student.email,
         fullName: student.fullName,
         targetBand: student.targetBand ?? null,
-        phone: student.phone ?? null,
-        parentPhone: student.parentPhone ?? null,
+        ...(isGrader
+          ? {}
+          : {
+              phone: student.phone ?? null,
+              parentPhone: student.parentPhone ?? null,
+              tuitionFee: student.tuitionFee ?? null,
+              academicNotes: student.academicNotes ?? null,
+            }),
         classLevelLabel: student.classLevelLabel ?? null,
-        tuitionFee: student.tuitionFee ?? null,
-        academicNotes: student.academicNotes ?? null,
         examDate: student.examDate ?? null,
         daysToExam: examMeta.daysToExam,
         isExamWithinTwoMonths: examMeta.isExamWithinTwoMonths,
@@ -367,6 +415,7 @@ export async function updateClass(
   if (data.status !== undefined) cls.status = data.status;
 
   await cls.save();
+  invalidateGraderScopeCache();
 
   return serializeSummary(cls);
 }
@@ -397,6 +446,7 @@ export async function deleteClass(
   }
 
   await ClassModel.deleteOne({ _id: cls._id });
+  invalidateGraderScopeCache();
 
   return { message: "Đã xóa lớp học thành công" };
 }
@@ -420,6 +470,8 @@ export async function joinClass(
   if (result.matchedCount === 0) {
     throw new BadRequestError("STUDENT_ALREADY_IN_CLASS", "Học sinh đã là thành viên của lớp này.");
   }
+
+  invalidateGraderScopeCache();
 
   return { classId: cls._id.toString(), name: cls.name, message: "Tham gia lớp học thành công" };
 }
@@ -452,6 +504,8 @@ export async function addStudentByEmail(
   if (result.matchedCount === 0) {
     throw new BadRequestError("STUDENT_ALREADY_IN_CLASS", "Học sinh đã là thành viên của lớp này.");
   }
+
+  invalidateGraderScopeCache();
 
   return {
     message: "Đã thêm học sinh vào lớp",
@@ -521,6 +575,7 @@ export async function batchAddStudents(
       { _id: cls._id },
       { $addToSet: { students: { $each: toAdd.map((s) => s._id) } } }
     );
+    invalidateGraderScopeCache();
   }
 
   return {
@@ -567,6 +622,8 @@ export async function removeStudent(
     throw new BadRequestError("STUDENT_NOT_IN_CLASS", "Học sinh không thuộc lớp học này.");
   }
 
+  invalidateGraderScopeCache();
+
   return { message: "Đã xóa học sinh khỏi lớp học" };
 }
 
@@ -594,6 +651,8 @@ export async function leaveClass(
   if (result.matchedCount === 0) {
     throw new BadRequestError("STUDENT_NOT_IN_CLASS", "Bạn không thuộc lớp học này.");
   }
+
+  invalidateGraderScopeCache();
 
   return { message: "Đã rời lớp học thành công" };
 }

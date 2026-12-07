@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
+import { requireTeacherMode } from "../../common/middlewares/teacher-mode.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as questionController from "./question.controller.js";
 import {
@@ -11,7 +12,7 @@ import {
 
 const router = Router();
 
-router.use(authenticate, requireRoles("teacher", "admin"));
+router.use(authenticate, requireRoles("teacher", "admin"), requireTeacherMode("full"));
 
 router.post("/", validate(CreateQuestionSchema), questionController.createQuestion);
 router.get("/", validate(ListQuestionsSchema), questionController.listQuestions);

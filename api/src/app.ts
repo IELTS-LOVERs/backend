@@ -23,8 +23,32 @@ import { antiCheatRoutes } from "./modules/anti-cheat/anti-cheat.routes.js";
 import { dashboardRoutes } from "./modules/dashboard/dashboard.routes.js";
 import { analyticsRoutes } from "./modules/analytics/analytics.routes.js";
 import { practiceRoutes } from "./modules/practice/practice.routes.js";
+import {
+  lessonAttemptRoutes,
+  lessonPracticeRoutes,
+} from "./modules/lesson/lesson.routes.js";
 import { collectionRoutes } from "./modules/collections/collection.routes.js";
 import { speakingRoutes } from "./modules/speaking/speaking.routes.js";
+import {
+  adminAiRoutes,
+  aiJobRoutes,
+  aiQuotaRoutes,
+} from "./modules/ai-gateway/index.js";
+import { dictionaryRoutes } from "./modules/dictionary/dictionary.routes.js";
+import { vocabularyRoutes } from "./modules/vocabulary/vocabulary.routes.js";
+import { writingRevisionRoutes } from "./modules/writing-revisions/writing-revision.routes.js";
+import { aiFeedbackRoutes } from "./modules/ai-feedback/ai-writing-feedback.routes.js";
+import { aiSpeakingFeedbackRoutes } from "./modules/ai-feedback/ai-speaking-feedback.routes.js";
+import { examImportRoutes } from "./modules/exam-import/exam-import.routes.js";
+import {
+  placementRoutes,
+  teacherPlacementRoutes,
+} from "./modules/placement/placement.routes.js";
+import {
+  studentStudyPlanRoutes,
+  studyPlanRoutes,
+} from "./modules/study-plan/study-plan.routes.js";
+import { discussionRoutes } from "./modules/discussions/discussion.routes.js";
 import { minioClient } from "./config/minio.js";
 
 const app = express();
@@ -91,6 +115,7 @@ app.use("/api/questions", questionRoutes);
 app.use("/api/exams", examRoutes);
 app.use("/api/assignments", assignmentRoutes);
 app.use("/api/attempts", attemptRoutes);
+app.use("/api/attempts", lessonAttemptRoutes);
 app.use("/api/attempts", gradingAttemptRoutes);
 app.use("/api/grading", gradingRoutes);
 app.use("/api/writing-reviews", writingReviewRoutes);
@@ -99,8 +124,23 @@ app.use("/api/anti-cheat", antiCheatRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/analytics", analyticsRoutes);
 app.use("/api/practice", practiceRoutes);
+app.use("/api/practice", lessonPracticeRoutes);
 app.use("/api/collections", collectionRoutes);
 app.use("/api/speaking-evaluations", speakingRoutes);
+app.use("/api/ai-jobs", aiJobRoutes);
+app.use("/api/ai", aiQuotaRoutes);
+app.use("/api/admin/ai", adminAiRoutes);
+app.use("/api/dictionary", dictionaryRoutes);
+app.use("/api/vocabulary", vocabularyRoutes);
+app.use("/api/writing-revisions", writingRevisionRoutes);
+app.use("/api/ai-feedback", aiFeedbackRoutes);
+app.use("/api/ai-feedback", aiSpeakingFeedbackRoutes);
+app.use("/api/exam-imports", examImportRoutes);
+app.use("/api/placement", placementRoutes);
+app.use("/api/teacher/placement", teacherPlacementRoutes);
+app.use("/api/study-plans", studyPlanRoutes);
+app.use("/api/students", studentStudyPlanRoutes);
+app.use("/api/discussions", discussionRoutes);
 
 
 app.use((_req, res) => {

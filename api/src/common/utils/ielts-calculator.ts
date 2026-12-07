@@ -19,12 +19,14 @@ export function calculateOverallBand(scores: {
   listening?: number;
   reading?: number;
   writing?: number;
+  speaking?: number;
 }): number {
   const validScores: number[] = [];
 
   if (scores.listening !== undefined) validScores.push(scores.listening);
   if (scores.reading !== undefined) validScores.push(scores.reading);
   if (scores.writing !== undefined) validScores.push(scores.writing);
+  if (scores.speaking !== undefined) validScores.push(scores.speaking);
 
   if (validScores.length === 0) return 0;
 

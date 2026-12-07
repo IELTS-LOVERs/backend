@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const CollectionSkillEnum = z.enum(["listening", "reading", "writing"]);
+const CollectionSkillEnum = z.enum(["listening", "reading", "writing", "speaking"]);
 
 export const CreateCollectionSchema = z.object({
   body: z.object({
@@ -10,7 +10,7 @@ export const CreateCollectionSchema = z.object({
     bannerUrl: z.string().trim().optional(),
     orderIndex: z.number().int().min(0).default(0),
     isPremium: z.boolean().optional(),
-    skills: z.array(CollectionSkillEnum).max(3).optional(),
+    skills: z.array(CollectionSkillEnum).max(4).optional(),
   }),
 });
 
@@ -25,7 +25,7 @@ export const UpdateCollectionSchema = z.object({
     bannerUrl: z.string().trim().optional().nullable(),
     orderIndex: z.number().int().min(0).optional(),
     isPremium: z.boolean().optional(),
-    skills: z.array(CollectionSkillEnum).max(3).optional(),
+    skills: z.array(CollectionSkillEnum).max(4).optional(),
   }),
 });
 

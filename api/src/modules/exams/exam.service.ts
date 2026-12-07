@@ -2,6 +2,7 @@ import mongoose, { type Types } from "mongoose";
 import {
   BadRequestError,
   ForbiddenError,
+  NotFoundError,
 } from "../../common/errors/AppError.js";
 import {
   defaultThresholdsForSkill,
@@ -10,14 +11,20 @@ import {
 import { resolveBannerUrl } from "../../common/utils/banner-url.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { countExamPoints } from "../../common/utils/exam-points.util.js";
+import {
+  computeLessonSteps,
+  hasRichContent,
+} from "../../common/utils/lesson-steps.util.js";
 import { logger } from "../../common/utils/logger.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
 import { assertOwnership } from "../../common/utils/ownership.util.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import {
   buildCandidateExam,
+  buildRichMediaRecord,
   examMediaPresignTtl,
   loadPopulatedExam,
+  presignMediaIds,
   presignMediaMap,
   toCandidateMediaItem,
 } from "../attempts/attempt-candidate.builder.js";
@@ -31,16 +38,26 @@ import {
 } from "./exam.access.js";
 import {
   buildCollectionFilter,
+  collectExamReferencedMediaIds,
+  collectExamRichDocMediaIds,
   collectExamSkills,
   compareExamTitles,
   examContentSignature,
   examKindFilter,
+  examPurposeFilter,
   getDefaultSectionTitle,
   mapBandConversionInput,
   mapCurriculumInput,
+  mapLessonContentInput,
+  mapPracticeFlowInput,
   mapResourcesInput,
   mapSections,
+  mapVocabularyItemInput,
+  mapWritingDisciplineInput,
+  normalizeTopicTags,
   sameBandConversion,
+  serializeLessonContent,
+  serializePostSubmissionResources,
   serializeQuestionGroup,
   toSafeObjectId,
   toStoredBannerUrl,
@@ -64,13 +81,17 @@ import {
   type ExamSummary,
   type ListExamsFilters,
   type StudentExamDetail,
+  type UpdateExamLessonResult,
 } from "./exam.types.js";
-import type {
-  CreateExamBody,
-  UpdateExamBody,
-  UpdateExamCurriculumBody,
-  UpdateExamMetadataBody,
-  UpdateExamResourcesBody,
+import {
+  collectRichDocMediaIds,
+  type CreateExamBody,
+  type ReorderCurriculumBody,
+  type UpdateExamBody,
+  type UpdateExamCurriculumBody,
+  type UpdateExamLessonBody,
+  type UpdateExamMetadataBody,
+  type UpdateExamResourcesBody,
 } from "./exam.validation.js";
 
 export * from "./exam-lifecycle.service.js";
@@ -189,6 +210,8 @@ export function applyExamMetadataFields(
   resolved: ApplyExamMetadataResolved
 ): void {
   if (resolved.kindChanged) exam.kind = resolved.nextKind;
+  if (data.purpose !== undefined) exam.purpose = data.purpose;
+  if (data.discussionEnabled !== undefined) exam.discussionEnabled = data.discussionEnabled;
   if (data.title !== undefined) exam.title = data.title;
   if (data.description !== undefined) exam.description = data.description ?? undefined;
   if (data.bannerUrl !== undefined) exam.bannerUrl = toStoredBannerUrl(data.bannerUrl);
@@ -212,6 +235,16 @@ export function applyExamMetadataFields(
       ? resolved.nextCurriculum
       : mapCurriculumInput(data.curriculum);
   }
+  if (data.topicTags !== undefined) {
+    exam.topicTags =
+      data.topicTags === null ? undefined : normalizeTopicTags(data.topicTags);
+  }
+  if (data.writingDiscipline !== undefined) {
+    exam.writingDiscipline =
+      data.writingDiscipline === null
+        ? undefined
+        : mapWritingDisciplineInput(data.writingDiscipline);
+  }
   if (data.postSubmissionResources !== undefined) {
     exam.postSubmissionResources = mapResourcesInput(data.postSubmissionResources);
   }
@@ -233,22 +266,43 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
       ? mapBandConversionInput(data.bandConversion) ?? normalizeBandConversion()
       : undefined;
 
+  const mappedSections = mapSections(data.sections);
+  const mappedResources = mapResourcesInput(data.postSubmissionResources);
+  const normalizedTopicTags =
+    data.topicTags !== undefined && data.topicTags !== null
+      ? normalizeTopicTags(data.topicTags)
+      : undefined;
+  const mappedWritingDiscipline = mapWritingDisciplineInput(data.writingDiscipline);
+  const listeningAudioMediaId = toSafeObjectId(data.listeningAudioMediaId);
+  const richMediaIds = collectExamReferencedMediaIds({
+    listeningAudioMediaId,
+    sections: mappedSections,
+    postSubmissionResources: mappedResources,
+  }).map((id) => new mongoose.Types.ObjectId(id));
+
   const exam = await ExamModel.create({
     title: data.title,
     description: data.description ?? undefined,
     bannerUrl: toStoredBannerUrl(data.bannerUrl),
     kind,
+    purpose: data.purpose ?? "standard",
+    discussionEnabled: data.discussionEnabled ?? true,
     scoringMode,
     bandConversion,
     disableTextSelection: data.disableTextSelection ?? false,
-    listeningAudioMediaId: toSafeObjectId(data.listeningAudioMediaId),
+    listeningAudioMediaId,
     isPremium: data.isPremium ?? false,
     ...(data.difficulty ? { difficulty: data.difficulty } : {}),
     ...(data.targetBandRange ? { targetBandRange: data.targetBandRange } : {}),
     curriculum: mapCurriculumInput(data.curriculum),
-    postSubmissionResources: mapResourcesInput(data.postSubmissionResources),
+    ...(normalizedTopicTags !== undefined ? { topicTags: normalizedTopicTags } : {}),
+    ...(mappedWritingDiscipline !== undefined
+      ? { writingDiscipline: mappedWritingDiscipline }
+      : {}),
+    postSubmissionResources: mappedResources,
+    richMediaIds,
     durationMinutes: data.durationMinutes,
-    sections: mapSections(data.sections),
+    sections: mappedSections,
     status: "draft",
     openAt: data.openAt ? new Date(data.openAt) : undefined,
     closeAt: data.closeAt ? new Date(data.closeAt) : undefined,
@@ -261,6 +315,8 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
     durationMinutes: exam.durationMinutes,
     status: exam.status,
     kind: exam.kind,
+    purpose: exam.purpose ?? "standard",
+    discussionEnabled: exam.discussionEnabled ?? true,
     scoringMode: exam.scoringMode,
     bandConversion: exam.bandConversion,
     disableTextSelection: exam.disableTextSelection ?? false,
@@ -268,6 +324,11 @@ export async function create(data: CreateExamBody, userId: string): Promise<Exam
     ...(exam.difficulty ? { difficulty: exam.difficulty } : {}),
     ...(exam.targetBandRange ? { targetBandRange: exam.targetBandRange } : {}),
     curriculum: exam.curriculum,
+    ...(exam.topicTags !== undefined ? { topicTags: exam.topicTags } : {}),
+    ...(exam.stats !== undefined ? { stats: exam.stats } : {}),
+    ...(exam.writingDiscipline !== undefined
+      ? { writingDiscipline: exam.writingDiscipline }
+      : {}),
     sectionsCount: exam.sections.length,
     type: exam.kind,
   };
@@ -287,6 +348,7 @@ export async function list(
   const {
     status,
     kind,
+    purpose,
     type,
     skill,
     collectionName,
@@ -310,6 +372,7 @@ export async function list(
   }
 
   if (skill) query["sections.skill"] = skill;
+  if (purpose) query.purpose = examPurposeFilter(purpose);
 
   // `collectionName` and `search` each need their own `$or`; keep them under
   // `$and` so one never overwrites the other.
@@ -338,7 +401,7 @@ export async function list(
 
   const sortSpec = EXAM_LIST_SORTS[sort ?? "date_desc"];
   let examsQuery = ExamModel.find(query).select(
-    "-sections.passageDoc -sections.instructionsDoc -sections.transcript -sections.mediaIds"
+    "-sections.passageDoc -sections.instructionsDoc -sections.transcript -sections.mediaIds -sections.questionGroups.instructionsDoc -sections.questionGroups.questions.promptDoc -sections.questionGroups.questions.explanationDoc -postSubmissionResources.solutionNotesDoc -lessonContent"
   );
 
   // `numericOrdering` makes Mongo sort "CAM 8" before "CAM 9"/"CAM 10" across
@@ -406,6 +469,8 @@ export async function list(
         durationMinutes: exam.durationMinutes,
         status: exam.status,
         kind: exam.kind ?? "mock",
+        purpose: exam.purpose ?? "standard",
+        discussionEnabled: exam.discussionEnabled ?? true,
         scoringMode:
           (exam.kind ?? "mock") === "practice"
             ? "raw"
@@ -415,6 +480,11 @@ export async function list(
         ...(exam.difficulty ? { difficulty: exam.difficulty } : {}),
         ...(exam.targetBandRange ? { targetBandRange: exam.targetBandRange } : {}),
         curriculum: exam.curriculum,
+        ...(exam.topicTags !== undefined ? { topicTags: exam.topicTags } : {}),
+        ...(exam.stats !== undefined ? { stats: exam.stats } : {}),
+        ...(exam.writingDiscipline !== undefined
+          ? { writingDiscipline: exam.writingDiscipline }
+          : {}),
         sectionsCount: exam.sections?.length ?? 0,
         skills: collectExamSkills(exam.sections),
         createdAt: exam.createdAt,
@@ -446,8 +516,71 @@ export async function getById(
 
   const mediaUrlMap = await presignMediaMap(
     exam,
-    examMediaPresignTtl(exam.durationMinutes)
+    examMediaPresignTtl(exam.durationMinutes),
+    { includePostSubmitContent: role !== "student" }
   );
+
+  if (role !== "student") {
+    const extraMediaIds = new Set<string>();
+    if (exam.lessonContent) {
+      for (const mediaId of collectExamReferencedMediaIds({
+        lessonContent: exam.lessonContent,
+      })) {
+        if (!mediaUrlMap.has(mediaId)) {
+          extraMediaIds.add(mediaId);
+        }
+      }
+    }
+    for (const section of exam.sections ?? []) {
+      for (const group of section.questionGroups ?? []) {
+        const sampleImageId = extractMediaId(group.config?.sampleAnswerImageMediaId);
+        if (
+          sampleImageId &&
+          /^[0-9a-fA-F]{24}$/.test(sampleImageId) &&
+          !mediaUrlMap.has(sampleImageId)
+        ) {
+          extraMediaIds.add(sampleImageId);
+        }
+        const introAudioId = extractMediaId(group.config?.introAudioMediaId);
+        if (
+          introAudioId &&
+          /^[0-9a-fA-F]{24}$/.test(introAudioId) &&
+          !mediaUrlMap.has(introAudioId)
+        ) {
+          extraMediaIds.add(introAudioId);
+        }
+        for (const docMediaId of collectRichDocMediaIds(group.config?.sampleAnswerDoc)) {
+          if (!mediaUrlMap.has(docMediaId)) {
+            extraMediaIds.add(docMediaId);
+          }
+        }
+        for (const q of group.questions ?? []) {
+          const sampleAudioId = extractMediaId(q.speakingSupport?.sampleAnswerAudioMediaId);
+          if (
+            sampleAudioId &&
+            /^[0-9a-fA-F]{24}$/.test(sampleAudioId) &&
+            !mediaUrlMap.has(sampleAudioId)
+          ) {
+            extraMediaIds.add(sampleAudioId);
+          }
+          for (const docMediaId of collectRichDocMediaIds(q.speakingSupport?.sampleAnswerDoc)) {
+            if (!mediaUrlMap.has(docMediaId)) {
+              extraMediaIds.add(docMediaId);
+            }
+          }
+        }
+      }
+    }
+    if (extraMediaIds.size > 0) {
+      const extraMap = await presignMediaIds(
+        [...extraMediaIds],
+        examMediaPresignTtl(exam.durationMinutes)
+      );
+      for (const [key, url] of extraMap.entries()) {
+        mediaUrlMap.set(key, url);
+      }
+    }
+  }
 
   if (role === "student") {
     const allowed = await canStudentAccessExam(userId!, exam);
@@ -463,6 +596,8 @@ export async function getById(
       durationMinutes: exam.durationMinutes,
       status: exam.status,
       kind: exam.kind ?? "mock",
+      purpose: exam.purpose ?? "standard",
+      discussionEnabled: exam.discussionEnabled ?? true,
       scoringMode:
         (exam.kind ?? "mock") === "practice"
           ? "raw"
@@ -502,6 +637,9 @@ export async function getById(
       passageText: section.passageText ?? null,
       passageDoc: section.passageDoc ?? null,
       transcript: section.transcript ?? null,
+      ...(typeof section.audioIntroEndSeconds === "number"
+        ? { audioIntroEndSeconds: section.audioIntroEndSeconds }
+        : {}),
       mediaIds: sectionMediaIds,
       media: sectionMedia,
       questionGroups: (section.questionGroups ?? []).map((group) =>
@@ -513,6 +651,28 @@ export async function getById(
   // canonical sequence and writes it back on the next autosave.
   const normalizedSections = normalizeExamSectionNumbering(sections).sections;
 
+  const richMediaIds = new Set(
+    collectExamRichDocMediaIds(exam, { includePostSubmitContent: true })
+  );
+  for (const section of exam.sections ?? []) {
+    for (const group of section.questionGroups ?? []) {
+      const sampleImageId = extractMediaId(group.config?.sampleAnswerImageMediaId);
+      if (sampleImageId && /^[0-9a-fA-F]{24}$/.test(sampleImageId)) {
+        richMediaIds.add(sampleImageId);
+      }
+      for (const q of group.questions ?? []) {
+        for (const docMediaId of collectRichDocMediaIds(q.speakingSupport?.sampleAnswerDoc)) {
+          richMediaIds.add(docMediaId);
+        }
+      }
+    }
+  }
+  const richMedia = buildRichMediaRecord(richMediaIds, mediaUrlMap);
+  const serializedResources = serializePostSubmissionResources(
+    exam.postSubmissionResources,
+    mediaUrlMap
+  );
+
   return {
     id: exam._id.toString(),
     title: exam.title,
@@ -521,6 +681,8 @@ export async function getById(
     durationMinutes: exam.durationMinutes,
     status: exam.status,
     kind: exam.kind ?? "mock",
+    purpose: exam.purpose ?? "standard",
+    discussionEnabled: exam.discussionEnabled ?? true,
     scoringMode:
       (exam.kind ?? "mock") === "practice"
         ? "raw"
@@ -540,7 +702,17 @@ export async function getById(
       readingGeneral: defaultThresholdsForSkill("reading", "general"),
     },
     curriculum: exam.curriculum,
-    postSubmissionResources: exam.postSubmissionResources,
+    ...(exam.topicTags !== undefined ? { topicTags: exam.topicTags } : {}),
+    ...(exam.stats !== undefined ? { stats: exam.stats } : {}),
+    ...(exam.writingDiscipline !== undefined
+      ? { writingDiscipline: exam.writingDiscipline }
+      : {}),
+    ...(exam.practiceFlow ? { practiceFlow: exam.practiceFlow } : {}),
+    ...(exam.lessonContent
+      ? { lessonContent: serializeLessonContent(exam.lessonContent, mediaUrlMap) }
+      : {}),
+    postSubmissionResources: serializedResources,
+    ...(Object.keys(richMedia).length > 0 ? { richMedia } : {}),
     openAt: exam.openAt ?? null,
     closeAt: exam.closeAt ?? null,
     hasAttempts: attemptsCount > 0,
@@ -581,7 +753,9 @@ export async function update(
   );
 
   const mappedSections =
-    data.sections !== undefined ? mapSections(data.sections) : undefined;
+    data.sections !== undefined
+      ? mapSections(data.sections, exam.sections)
+      : undefined;
   const nextListeningAudioMediaId = resolveListeningAudioMediaId(
     data.listeningAudioMediaId,
     exam.listeningAudioMediaId
@@ -664,6 +838,10 @@ export async function update(
     exam.sections = validatedSections;
   }
 
+  exam.richMediaIds = collectExamReferencedMediaIds(exam).map(
+    (mediaId) => new mongoose.Types.ObjectId(mediaId)
+  );
+
   if (contentChanged) {
     exam.contentRevision = (exam.contentRevision ?? 0) + 1;
   }
@@ -726,6 +904,10 @@ export async function updateMetadata(
     exam.contentRevision = (exam.contentRevision ?? 0) + 1;
   }
 
+  exam.richMediaIds = collectExamReferencedMediaIds(exam).map(
+    (mediaId) => new mongoose.Types.ObjectId(mediaId)
+  );
+
   await exam.save();
 }
 
@@ -740,6 +922,16 @@ export async function updateResources(
 
   const currentResources = exam.postSubmissionResources ?? {};
 
+  const nextSolutionDocumentMediaId =
+    data.solutionDocumentMediaId !== undefined
+      ? toSafeObjectId(data.solutionDocumentMediaId)
+      : currentResources.solutionDocumentMediaId;
+
+  const nextSolutionNotesDoc =
+    data.solutionNotesDoc !== undefined
+      ? (data.solutionNotesDoc ?? undefined)
+      : currentResources.solutionNotesDoc;
+
   const updatedResources: IExamPostSubmissionResources = {
     solutionVideoUrl:
       data.solutionVideoUrl !== undefined
@@ -749,24 +941,28 @@ export async function updateResources(
       data.solutionDocumentUrl !== undefined
         ? (data.solutionDocumentUrl ?? undefined)
         : currentResources.solutionDocumentUrl,
+    ...(nextSolutionDocumentMediaId !== undefined
+      ? { solutionDocumentMediaId: nextSolutionDocumentMediaId }
+      : {}),
     solutionNotes:
       data.solutionNotes !== undefined
         ? (data.solutionNotes ?? undefined)
         : currentResources.solutionNotes,
+    ...(nextSolutionNotesDoc !== undefined
+      ? { solutionNotesDoc: nextSolutionNotesDoc }
+      : {}),
     vocabularyItems:
       data.vocabularyItems !== undefined
         ? data.vocabularyItems
-          ? data.vocabularyItems.map((v) => ({
-              word: v.word,
-              phonetic: v.phonetic ?? undefined,
-              meaning: v.meaning,
-              contextSentence: v.contextSentence ?? undefined,
-            }))
+          ? data.vocabularyItems.map(mapVocabularyItemInput)
           : []
         : currentResources.vocabularyItems,
   };
 
   exam.postSubmissionResources = updatedResources;
+  exam.richMediaIds = collectExamReferencedMediaIds(exam).map(
+    (mediaId) => new mongoose.Types.ObjectId(mediaId)
+  );
   await exam.save();
 
   return exam.postSubmissionResources ?? null;
@@ -793,7 +989,10 @@ export async function updateCurriculum(
     exam.sections[0].skill !== "writing"
   ) {
     const nextPart = exam.curriculum?.part;
-    const maxPart = exam.sections[0].skill === "reading" ? 3 : 4;
+    const maxPart =
+      exam.sections[0].skill === "reading" || exam.sections[0].skill === "speaking"
+        ? 3
+        : 4;
     if (typeof nextPart === "number" && nextPart >= 1 && nextPart <= maxPart) {
       exam.sections[0].part = nextPart;
       const curTitle = (exam.sections[0].title ?? "").trim();
@@ -802,12 +1001,15 @@ export async function updateCurriculum(
         /^Reading\s+Passage\s+\d+$/i.test(curTitle) ||
         /^Passage\s+\d+$/i.test(curTitle) ||
         /^Listening\s+Part\s+\d+$/i.test(curTitle) ||
+        /^Speaking\s+Part\s+\d+$/i.test(curTitle) ||
         /^Part\s+\d+$/i.test(curTitle)
       ) {
         exam.sections[0].title =
           exam.sections[0].skill === "reading"
             ? `Reading Passage ${nextPart}`
-            : `Listening Part ${nextPart}`;
+            : exam.sections[0].skill === "speaking"
+              ? `Speaking Part ${nextPart}`
+              : `Listening Part ${nextPart}`;
       }
     }
   }
@@ -815,4 +1017,155 @@ export async function updateCurriculum(
   await exam.save();
 
   return exam.curriculum ?? null;
+}
+
+export async function reorderCurriculum(
+  items: ReorderCurriculumBody["items"],
+  actor: { id: string; role: string }
+): Promise<{ updated: number }> {
+  const uniqueIds = Array.from(new Set(items.map((item) => item.examId)));
+  const objectIds = uniqueIds.map((id) => new mongoose.Types.ObjectId(id));
+
+  const exams = await ExamModel.find({ _id: { $in: objectIds } }).select("_id createdBy");
+  if (exams.length !== uniqueIds.length) {
+    throw new NotFoundError("Có đề thi không tồn tại.");
+  }
+
+  if (actor.role !== "admin") {
+    for (const exam of exams) {
+      if (exam.createdBy?.toString() !== actor.id) {
+        throw new ForbiddenError(
+          "FORBIDDEN",
+          "Người dùng không đủ quyền thực hiện hành động."
+        );
+      }
+    }
+  }
+
+  const bulkOps = items.map((item) => {
+    const $set: Record<string, unknown> = {
+      "curriculum.orderIndex": item.orderIndex,
+    };
+    if (item.collectionName !== undefined) {
+      $set["curriculum.collectionName"] = item.collectionName;
+    }
+    return {
+      updateOne: {
+        filter: { _id: new mongoose.Types.ObjectId(item.examId) },
+        update: { $set },
+      },
+    };
+  });
+
+  const result = await ExamModel.bulkWrite(bulkOps);
+  const matched =
+    typeof (result as { matchedCount?: unknown } | undefined)?.matchedCount === "number"
+      ? (result as { matchedCount: number }).matchedCount
+      : items.length;
+
+  return { updated: matched };
+}
+
+function examHasExplanations(exam: Pick<IExam, "sections">): boolean {
+  for (const section of exam.sections ?? []) {
+    for (const group of section.questionGroups ?? []) {
+      for (const q of group.questions ?? []) {
+        if (hasRichContent(q.explanationDoc, q.explanation)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Update practice lessonContent, practiceFlow, and section audioIntroEndSeconds without bumping contentRevision */
+export async function updateLesson(
+  examId: string,
+  userId: string,
+  role: string,
+  payload: UpdateExamLessonBody
+): Promise<UpdateExamLessonResult> {
+  const exam = await findOwnedExam(examId, userId, role);
+
+  if ((exam.kind ?? "mock") === "mock") {
+    throw new BadRequestError(
+      "LESSON_STEP_UNAVAILABLE",
+      "Đề thi thử (mock) không hỗ trợ học liệu luyện tập nhiều bước."
+    );
+  }
+
+  if (payload.audioIntroBySection !== undefined) {
+    const sectionById = new Map(
+      (exam.sections ?? []).map((s) => [s._id.toString(), s])
+    );
+    for (const entry of payload.audioIntroBySection) {
+      const targetSection = sectionById.get(entry.sectionId);
+      if (!targetSection) {
+        throw new BadRequestError(
+          "VALIDATION_ERROR",
+          `Không tìm thấy phần thi ${entry.sectionId} trong đề thi.`
+        );
+      }
+      targetSection.audioIntroEndSeconds =
+        entry.seconds === null ? undefined : entry.seconds;
+    }
+  }
+
+  if (payload.practiceFlow !== undefined) {
+    exam.practiceFlow = mapPracticeFlowInput(
+      payload.practiceFlow,
+      exam.practiceFlow
+    );
+  }
+
+  if (payload.lessonContent !== undefined) {
+    const listeningSectionIds = new Set(
+      (exam.sections ?? [])
+        .filter((s) => s.skill === "listening")
+        .map((s) => s._id.toString())
+    );
+    exam.lessonContent = mapLessonContentInput(
+      payload.lessonContent,
+      exam.lessonContent,
+      { listeningSectionIds }
+    );
+  }
+
+  exam.richMediaIds = collectExamReferencedMediaIds(exam).map(
+    (mediaId) => new mongoose.Types.ObjectId(mediaId)
+  );
+
+  await exam.save();
+
+  const steps = computeLessonSteps(exam, {
+    hasExplanations: examHasExplanations(exam),
+  });
+
+  const audioIntroBySection = (exam.sections ?? [])
+    .filter((s) => typeof s.audioIntroEndSeconds === "number")
+    .map((s) => ({
+      sectionId: s._id.toString(),
+      seconds: s.audioIntroEndSeconds as number,
+    }));
+
+  let mediaUrlMap: Map<string, string> | undefined;
+  if (exam.lessonContent) {
+    const lessonMediaIds = collectExamReferencedMediaIds({
+      lessonContent: exam.lessonContent,
+    });
+    if (lessonMediaIds.length > 0) {
+      mediaUrlMap = await presignMediaIds(
+        lessonMediaIds,
+        examMediaPresignTtl(exam.durationMinutes ?? 60)
+      );
+    }
+  }
+
+  return {
+    lessonContent: serializeLessonContent(exam.lessonContent, mediaUrlMap) ?? null,
+    practiceFlow: exam.practiceFlow ?? null,
+    audioIntroBySection,
+    steps,
+  };
 }

@@ -8,6 +8,7 @@ import {
   UnauthorizedError,
 } from "../../common/errors/AppError.js";
 import { env } from "../../config/env.js";
+import * as graderScopeUtil from "../../common/utils/grader-scope.util.js";
 import { ClassModel } from "../classes/class.model.js";
 import { UserModel, type IRefreshSession, type IUser } from "../users/user.model.js";
 import {
@@ -118,6 +119,30 @@ describe("auth.service token utilities", () => {
     expect(refreshDecoded.sub).toBe("66e85d1c262f3b9200000001");
     expect(accessDecoded.sid).toBe(SID);
     expect(refreshDecoded.sid).toBe(SID);
+  });
+
+  it("sets tm claim on access token only for teachers (defaulting to full)", () => {
+    const studentToken = signAccessToken(mockUser, SID);
+    const studentDecoded = jwt.verify(studentToken, env.JWT_ACCESS_SECRET) as { tm?: string };
+    expect(studentDecoded.tm).toBeUndefined();
+
+    const fullTeacherToken = signAccessToken(
+      { ...mockUser, role: "teacher" } as unknown as IUser,
+      SID
+    );
+    const fullDecoded = jwt.verify(fullTeacherToken, env.JWT_ACCESS_SECRET) as { tm?: string };
+    expect(fullDecoded.tm).toBe("full");
+
+    const graderTeacherToken = signAccessToken(
+      {
+        ...mockUser,
+        role: "teacher",
+        teacherProfile: { mode: "grader" },
+      } as unknown as IUser,
+      SID
+    );
+    const graderDecoded = jwt.verify(graderTeacherToken, env.JWT_ACCESS_SECRET) as { tm?: string };
+    expect(graderDecoded.tm).toBe("grader");
   });
 });
 
@@ -339,6 +364,46 @@ describe("refresh token rotation", () => {
 
     // The new device's session must not be touched.
     expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it("enforces SESSION_REPLACED on old teacher refresh and preserves tm claim on active session when SINGLE_DEVICE_ROLES includes teacher", async () => {
+    const originalSingleDeviceRoles = [...env.SINGLE_DEVICE_ROLES];
+    (env as { SINGLE_DEVICE_ROLES: Array<"student" | "teacher" | "admin"> }).SINGLE_DEVICE_ROLES = [
+      "student",
+      "teacher",
+    ];
+    try {
+      const graderTeacher = buildStudent({
+        role: "teacher",
+        activeSessionId: "new-teacher-session",
+        teacherProfile: { mode: "grader" } as IUser["teacherProfile"],
+      });
+      const oldToken = signRefreshToken(graderTeacher, "old-teacher-session");
+      const activeToken = signRefreshToken(graderTeacher, "new-teacher-session");
+      graderTeacher.refreshSessions = [
+        buildSession(oldToken, { sessionId: "old-teacher-session" }),
+        buildSession(activeToken, { sessionId: "new-teacher-session" }),
+      ];
+
+      vi.spyOn(UserModel, "findById").mockResolvedValueOnce(graderTeacher as never);
+      await expect(refresh(oldToken)).rejects.toMatchObject({
+        errorCode: "SESSION_REPLACED",
+      });
+
+      vi.spyOn(UserModel, "findById").mockResolvedValueOnce(graderTeacher as never);
+      const updateSpy = mockUpdateMatched();
+      const rotated = await refresh(activeToken);
+      const decodedAccess = jwt.verify(rotated.accessToken, env.JWT_ACCESS_SECRET) as {
+        sid?: string;
+        tm?: string;
+      };
+      expect(decodedAccess.sid).toBe("new-teacher-session");
+      expect(decodedAccess.tm).toBe("grader");
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (env as { SINGLE_DEVICE_ROLES: Array<"student" | "teacher" | "admin"> }).SINGLE_DEVICE_ROLES =
+        originalSingleDeviceRoles;
+    }
   });
 
   it("answers SESSION_REPLACED for an unknown hash while another session is active", async () => {
@@ -613,6 +678,7 @@ describe("BE-MED-04 & BE-MED-05 (atomic multi-session refresh & auto-enroll)", (
         .spyOn(ClassModel, "updateOne")
         .mockResolvedValueOnce({ modifiedCount: 1 } as never);
       const userUpdateSpy = mockUpdateMatched();
+      const invScopeSpy = vi.spyOn(graderScopeUtil, "invalidateGraderScopeCache");
 
       const res = await register({
         email: "auto@example.com",
@@ -632,6 +698,7 @@ describe("BE-MED-04 & BE-MED-05 (atomic multi-session refresh & auto-enroll)", (
         { _id: userId },
         { $unset: { pendingClassCode: 1 } }
       );
+      expect(invScopeSpy).toHaveBeenCalledWith();
     } finally {
       (env as { REQUIRE_ACCOUNT_APPROVAL: boolean }).REQUIRE_ACCOUNT_APPROVAL =
         originalRequireApproval;

@@ -63,4 +63,48 @@ describe("UserModel", () => {
     expect(error?.errors.role).toBeDefined();
     expect(error?.errors.status).toBeDefined();
   });
+
+  it("registers teacherProfile schema paths, indexes, and defaults without setting it on legacy users", async () => {
+    expect(UserModel.schema.path("teacherProfile")).toBeDefined();
+    expect(UserModel.schema.path("teacherProfile.mode")).toBeDefined();
+    expect(UserModel.schema.path("teacherProfile.assignedClassIds")).toBeDefined();
+    expect(UserModel.schema.path("teacherProfile.assignedStudentIds")).toBeDefined();
+    expect(UserModel.schema.path("teacherProfile.canGradeWriting")).toBeDefined();
+    expect(UserModel.schema.path("teacherProfile.canGradeSpeaking")).toBeDefined();
+    expect(UserModel.schema.path("teacherProfile.canGradePaidRequests")).toBeDefined();
+
+    const indexes = UserModel.schema.indexes().map(([fields]) => fields);
+    expect(indexes).toContainEqual({ "teacherProfile.mode": 1, role: 1 });
+    expect(indexes).toContainEqual({ "teacherProfile.assignedClassIds": 1 });
+
+    const legacyTeacher = new UserModel({
+      email: "legacy@example.com",
+      passwordHash: "hashed123",
+      fullName: "Legacy Teacher",
+      role: "teacher",
+    });
+    expect(legacyTeacher.teacherProfile).toBeUndefined();
+
+    const graderTeacher = new UserModel({
+      email: "grader@example.com",
+      passwordHash: "hashed123",
+      fullName: "Grader Teacher",
+      role: "teacher",
+      teacherProfile: { mode: "grader" },
+    });
+    await expect(graderTeacher.validate()).resolves.toBeUndefined();
+    expect(graderTeacher.teacherProfile?.mode).toBe("grader");
+    expect(graderTeacher.teacherProfile?.canGradeWriting).toBe(true);
+    expect(graderTeacher.teacherProfile?.canGradeSpeaking).toBe(true);
+    expect(graderTeacher.teacherProfile?.canGradePaidRequests).toBe(false);
+
+    const invalidTeacher = new UserModel({
+      email: "badmode@example.com",
+      passwordHash: "hashed123",
+      fullName: "Bad Mode",
+      role: "teacher",
+      teacherProfile: { mode: "reviewer" as unknown as "full" },
+    });
+    await expect(invalidTeacher.validate()).rejects.toThrow();
+  });
 });

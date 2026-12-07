@@ -7,7 +7,7 @@ import {
 } from "./exam-numbering.js";
 
 function section(
-  skill: "listening" | "reading" | "writing",
+  skill: "listening" | "reading" | "writing" | "speaking",
   groups: Array<{
     config?: Record<string, unknown>;
     numbers: number[];
@@ -98,6 +98,7 @@ describe("normalizeExamSectionNumbering", () => {
       section("listening", [{ numbers: [1, 2] }]),
       section("reading", [{ numbers: [1, 2] }]),
       section("writing", [{ numbers: [1] }]),
+      section("speaking", [{ numbers: [1] }]),
     ]);
 
     expect(result.changed).toBe(false);
@@ -105,7 +106,24 @@ describe("normalizeExamSectionNumbering", () => {
       result.sections.map(
         (item) => item.questionGroups?.[0]?.questions?.[0]?.questionNumber
       )
-    ).toEqual([1, 1, 1]);
+    ).toEqual([1, 1, 1, 1]);
+  });
+
+  it("numbers speaking questions sequentially from 1 across Part 1, Part 2, and Part 3", () => {
+    const result = normalizeExamSectionNumbering([
+      section("speaking", [{ numbers: [1, 2, 3] }]),
+      section("speaking", [{ numbers: [1] }]),
+      section("speaking", [{ numbers: [1, 2] }]),
+    ]);
+
+    expect(result.changed).toBe(true);
+    expect(
+      result.sections.flatMap((item) =>
+        (item.questionGroups ?? []).flatMap((group) =>
+          (group.questions ?? []).map((question) => question.questionNumber)
+        )
+      )
+    ).toEqual([1, 2, 3, 4, 5, 6]);
   });
 
   it("rewrites a completion template to the new global numbers", () => {

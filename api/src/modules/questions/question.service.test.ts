@@ -8,6 +8,7 @@ import {
 import { QuestionModel, type IQuestion } from "./question.model.js";
 import {
   assertOwner,
+  create,
   getById,
   list,
   remove,
@@ -321,5 +322,107 @@ describe("BE-MED-01 & BE-MED-09 question update and pagination", () => {
     const res = await list({ page: 1, limit: 20 });
     expect(res.total).toBe(0);
     expect(res.totalPages).toBe(1);
+  });
+});
+
+describe("Question.richMediaIds & explanationDoc persistence", () => {
+  const teacherId = new mongoose.Types.ObjectId();
+
+  it("computes richMediaIds from instructionsDoc, templateDoc, promptDoc, and explanationDoc on create", async () => {
+    const img1 = new mongoose.Types.ObjectId().toString();
+    const img2 = new mongoose.Types.ObjectId().toString();
+    const img3 = new mongoose.Types.ObjectId().toString();
+    const img4 = new mongoose.Types.ObjectId().toString();
+
+    let createdPayload: Record<string, unknown> | undefined;
+    vi.spyOn(QuestionModel, "create").mockImplementationOnce((payload: unknown) => {
+      createdPayload = payload as Record<string, unknown>;
+      return Promise.resolve({
+        _id: new mongoose.Types.ObjectId(),
+        ...createdPayload,
+        questions: (createdPayload.questions as unknown[]).map((q) => ({
+          _id: new mongoose.Types.ObjectId(),
+          ...(q as Record<string, unknown>),
+        })),
+        createdBy: teacherId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }) as never;
+    });
+
+    const serialized = await create(
+      {
+        skill: "reading",
+        part: 1,
+        groupType: "note_completion",
+        instructions: "Read",
+        instructionsDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: img1 } }] },
+        config: {
+          templateDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: img2 } }] },
+        },
+        questions: [
+          {
+            prompt: "Q1",
+            promptDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: img3 } }] },
+            acceptedAnswers: ["ans"],
+            points: 1,
+            explanation: "Exp",
+            explanationDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: img4 } }] },
+            mediaIds: [],
+          },
+        ],
+      } as never,
+      teacherId.toString()
+    );
+
+    const storedIds = (createdPayload?.richMediaIds as mongoose.Types.ObjectId[]).map((id) =>
+      id.toString()
+    );
+    expect(storedIds).toEqual([img1, img2, img3, img4]);
+    expect(serialized.questions[0]?.explanationDoc).toEqual({
+      type: "doc",
+      content: [{ type: "image", attrs: { mediaId: img4 } }],
+    });
+  });
+
+  it("recomputes richMediaIds across existing and updated fields in update()", async () => {
+    const questionId = new mongoose.Types.ObjectId();
+    const imgInstr = new mongoose.Types.ObjectId().toString();
+    const imgExp = new mongoose.Types.ObjectId().toString();
+
+    vi.spyOn(QuestionModel, "findById").mockResolvedValueOnce({
+      _id: questionId,
+      createdBy: teacherId,
+      instructionsDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: imgInstr } }] },
+      config: {},
+      questions: [],
+      richMediaIds: [new mongoose.Types.ObjectId(imgInstr)],
+    } as never);
+
+    const updateSpy = vi
+      .spyOn(QuestionModel, "findByIdAndUpdate")
+      .mockResolvedValueOnce({ _id: questionId } as never);
+
+    await update(
+      questionId.toString(),
+      {
+        questions: [
+          {
+            prompt: "Q1",
+            acceptedAnswers: ["a"],
+            points: 1,
+            explanationDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: imgExp } }] },
+            mediaIds: [],
+          },
+        ],
+      } as never,
+      teacherId.toString(),
+      "teacher"
+    );
+
+    const updateArg = updateSpy.mock.calls[0]?.[1] as {
+      $set?: { richMediaIds?: mongoose.Types.ObjectId[] };
+    };
+    expect(updateArg.$set?.richMediaIds?.map((id) => id.toString())).toEqual([imgInstr, imgExp]);
   });
 });

@@ -19,6 +19,7 @@ import {
   deleteStudentWarning,
   deleteUser,
   getProfile,
+  getTeacherProfile,
   issueStudentWarning,
   listRegisteredStudents,
   listStudentWarnings,
@@ -26,9 +27,12 @@ import {
   rejectUser,
   revokeSessions,
   updateProfile,
+  updateTeacherProfile,
   updateUserStatus,
   updateUserTier,
 } from "./user.service.js";
+import * as authMiddleware from "../../common/middlewares/auth.middleware.js";
+import * as graderScopeUtil from "../../common/utils/grader-scope.util.js";
 
 describe("toSafeUser", () => {
   it("serializes user document to safe user payload without passwordHash", () => {
@@ -82,6 +86,61 @@ describe("toSafeUser", () => {
     expect(safe.phone).toBeNull();
     expect(safe.targetBand).toBeNull();
     expect(safe.avatarMediaId).toBeNull();
+    expect((safe as { teacherProfile?: unknown }).teacherProfile).toEqual({
+      mode: "full",
+      assignedClassIds: [],
+      assignedStudentIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+      updatedAt: null,
+    });
+  });
+
+  it("omits teacherProfile for non-teacher roles and serializes ObjectIds for grader teacher", () => {
+    const now = new Date();
+    const classId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    const studentSafe = toSafeUser({
+      _id: new mongoose.Types.ObjectId(),
+      email: "s@example.com",
+      fullName: "Student",
+      role: "student",
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+    } as unknown as IUser);
+    expect("teacherProfile" in studentSafe).toBe(false);
+
+    const graderSafe = toSafeUser({
+      _id: new mongoose.Types.ObjectId(),
+      email: "g@example.com",
+      fullName: "Grader",
+      role: "teacher",
+      status: "active",
+      teacherProfile: {
+        mode: "grader",
+        assignedClassIds: [classId],
+        assignedStudentIds: [studentId],
+        canGradeWriting: true,
+        canGradeSpeaking: false,
+        canGradePaidRequests: true,
+        updatedAt: now,
+      },
+      createdAt: now,
+      updatedAt: now,
+    } as unknown as IUser);
+
+    expect((graderSafe as { teacherProfile?: unknown }).teacherProfile).toEqual({
+      mode: "grader",
+      assignedClassIds: [classId.toString()],
+      assignedStudentIds: [studentId.toString()],
+      canGradeWriting: true,
+      canGradeSpeaking: false,
+      canGradePaidRequests: true,
+      updatedAt: now,
+    });
   });
 });
 
@@ -567,6 +626,7 @@ describe("user lifecycle, tier, deletion, warnings & IDOR (BE-CRIT-04)", () => {
     const updateClassSpy = vi
       .spyOn(ClassModel, "updateOne")
       .mockResolvedValueOnce({ modifiedCount: 1 } as never);
+    const invScopeSpy = vi.spyOn(graderScopeUtil, "invalidateGraderScopeCache");
 
     const updated = await approveUser(
       studentId.toString(),
@@ -582,6 +642,7 @@ describe("user lifecycle, tier, deletion, warnings & IDOR (BE-CRIT-04)", () => {
       { _id: classId },
       { $addToSet: { students: studentId } }
     );
+    expect(invScopeSpy).toHaveBeenCalledWith();
   });
 
   it("forbids teacher from approving a student whose pendingClassCode belongs to another teacher", async () => {
@@ -722,6 +783,7 @@ describe("user lifecycle, tier, deletion, warnings & IDOR (BE-CRIT-04)", () => {
     const userDelSpy = vi
       .spyOn(UserModel, "findByIdAndDelete")
       .mockResolvedValueOnce({} as never);
+    const invScopeSpy = vi.spyOn(graderScopeUtil, "invalidateGraderScopeCache");
 
     await deleteUser(studentId.toString(), adminActor);
 
@@ -731,6 +793,7 @@ describe("user lifecycle, tier, deletion, warnings & IDOR (BE-CRIT-04)", () => {
     );
     expect(warnDelSpy).toHaveBeenCalledWith({ studentId });
     expect(userDelSpy).toHaveBeenCalledWith(studentId);
+    expect(invScopeSpy).toHaveBeenCalledWith();
   });
 
   it("issues, lists, deletes and acknowledges student warnings with ownership checks", async () => {
@@ -826,5 +889,194 @@ describe("user lifecycle, tier, deletion, warnings & IDOR (BE-CRIT-04)", () => {
     const acked = await acknowledgeWarning(warningId.toString(), studentId.toString());
     expect(acked.acknowledgedAt).not.toBeNull();
     expect(ackDoc.save).toHaveBeenCalled();
+  });
+});
+
+describe("teacherProfile management & grader listRegisteredStudents", () => {
+  afterEach(() => {
+    graderScopeUtil.invalidateGraderScopeCache();
+    vi.restoreAllMocks();
+  });
+
+  it("getTeacherProfile resolves assignedClasses and assignedStudents for a teacher and rejects non-teachers", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const classId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({
+          _id: teacherId,
+          role: "student",
+        }),
+      }),
+    } as never);
+    await expect(getTeacherProfile(teacherId.toString())).rejects.toThrow(BadRequestError);
+
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({
+          _id: teacherId,
+          role: "teacher",
+          fullName: "Cô Mai",
+          email: "mai@example.com",
+          teacherProfile: {
+            mode: "grader",
+            assignedClassIds: [classId],
+            assignedStudentIds: [studentId],
+            canGradeWriting: true,
+            canGradeSpeaking: false,
+          },
+        }),
+      }),
+    } as never);
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        populate: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValue([
+            {
+              _id: classId,
+              name: "IELTS 7.0",
+              code: "I70",
+              teacherId: { fullName: "Thầy Hùng" },
+            },
+          ]),
+        }),
+      }),
+    } as never);
+    vi.spyOn(UserModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          { _id: studentId, fullName: "An", email: "an@example.com" },
+        ]),
+      }),
+    } as never);
+
+    const profile = await getTeacherProfile(teacherId.toString());
+    expect(profile.mode).toBe("grader");
+    expect(profile.assignedClasses).toEqual([
+      { id: classId.toString(), name: "IELTS 7.0", code: "I70", teacherName: "Thầy Hùng" },
+    ]);
+    expect(profile.assignedStudents).toEqual([
+      { id: studentId.toString(), fullName: "An", email: "an@example.com" },
+    ]);
+    expect(profile.canGradeWriting).toBe(true);
+    expect(profile.canGradeSpeaking).toBe(false);
+  });
+
+  it("updateTeacherProfile validates role, class/student existence, persists, and invalidates auth + grader caches", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const adminId = new mongoose.Types.ObjectId();
+    const classId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    const doc = {
+      _id: teacherId,
+      role: "teacher",
+      teacherProfile: undefined as unknown,
+      save: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce(doc as never);
+    vi.spyOn(ClassModel, "countDocuments").mockResolvedValueOnce(0 as never);
+
+    await expect(
+      updateTeacherProfile(
+        teacherId.toString(),
+        { mode: "grader", assignedClassIds: [classId.toString()] },
+        adminId.toString()
+      )
+    ).rejects.toThrow(BadRequestError);
+
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce(doc as never);
+    vi.spyOn(ClassModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    vi.spyOn(UserModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    const invAuthSpy = vi.spyOn(authMiddleware, "invalidateAuthUserCache");
+    const invScopeSpy = vi.spyOn(graderScopeUtil, "invalidateGraderScopeCache");
+
+    const updated = await updateTeacherProfile(
+      teacherId.toString(),
+      {
+        mode: "grader",
+        assignedClassIds: [classId.toString()],
+        assignedStudentIds: [studentId.toString()],
+        canGradeWriting: true,
+        canGradeSpeaking: false,
+      },
+      adminId.toString()
+    );
+
+    expect(doc.save).toHaveBeenCalledTimes(1);
+    expect(invAuthSpy).toHaveBeenCalledWith(teacherId.toString());
+    expect(invScopeSpy).toHaveBeenCalledWith(teacherId.toString());
+    expect(updated.teacherProfile?.mode).toBe("grader");
+    expect(updated.teacherProfile?.canGradeSpeaking).toBe(false);
+  });
+
+  it("listRegisteredStudents returns empty for grader when unassigned, pending, or forClassPicker, and scopes normal list to grader studentIds", async () => {
+    const graderId = new mongoose.Types.ObjectId();
+    const classId = new mongoose.Types.ObjectId();
+    const s1 = new mongoose.Types.ObjectId();
+
+    const emptyUnassigned = await listRegisteredStudents(
+      { page: 1, limit: 20, unassigned: true },
+      { id: graderId.toString(), role: "teacher", teacherMode: "grader" }
+    );
+    expect(emptyUnassigned.students).toEqual([]);
+    expect(emptyUnassigned.total).toBe(0);
+
+    const emptyPending = await listRegisteredStudents(
+      { page: 1, limit: 20, unassigned: false, status: "pending" },
+      { id: graderId.toString(), role: "teacher", teacherMode: "grader" }
+    );
+    expect(emptyPending.students).toEqual([]);
+
+    const emptyPicker = await listRegisteredStudents(
+      { page: 1, limit: 20, unassigned: false, forClassPicker: true },
+      { id: graderId.toString(), role: "teacher", teacherMode: "grader" }
+    );
+    expect(emptyPicker.students).toEqual([]);
+
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      studentIds: [s1],
+      classIds: [classId],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+    });
+
+    let capturedQuery: Record<string, unknown> | undefined;
+    vi.spyOn(UserModel, "find").mockImplementationOnce((q) => {
+      capturedQuery = q as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue([
+          { _id: s1, email: "s1@example.com", fullName: "S1", role: "student" },
+        ]),
+      } as never;
+    });
+    vi.spyOn(UserModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    let capturedClassFilter: Record<string, unknown> | undefined;
+    vi.spyOn(ClassModel, "find").mockImplementationOnce((filter) => {
+      capturedClassFilter = filter as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnValue({
+          sort: vi.fn().mockResolvedValue([
+            { _id: classId, name: "Class A", code: "CA", students: [s1] },
+          ]),
+        }),
+      } as never;
+    });
+    vi.spyOn(StudentWarningModel, "aggregate").mockResolvedValueOnce([] as never);
+
+    const scoped = await listRegisteredStudents(
+      { page: 1, limit: 20, unassigned: false },
+      { id: graderId.toString(), role: "teacher", teacherMode: "grader" }
+    );
+    expect(scoped.students).toHaveLength(1);
+    expect(JSON.stringify(capturedQuery)).toContain(s1.toString());
+    expect(capturedClassFilter?._id).toEqual({ $in: [classId] });
   });
 });

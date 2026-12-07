@@ -37,20 +37,59 @@ function run(token: string) {
 describe("authenticate (FIX-05 / FIX-20)", () => {
   it("accepts a valid access token and takes the role from the DB", async () => {
     const user = makeUser({ role: "teacher" });
+    const selectMock = vi.fn().mockResolvedValue(user);
     vi.spyOn(UserModel, "findById").mockReturnValueOnce({
-      select: vi.fn().mockResolvedValue(user),
+      select: selectMock,
     } as never);
 
     const { req, res, next } = run(signAccessToken(user));
     await authenticate(req, res, next);
 
     expect(next).toHaveBeenCalledWith();
+    expect(selectMock).toHaveBeenCalledWith(
+      "status accountTier tokenVersion role email activeSessionId teacherProfile"
+    );
     expect(req.user).toEqual({
       id: user._id.toString(),
       role: "teacher",
       email: "student@example.com",
       accountTier: "free",
     });
+  });
+
+  it("hydrates teacherMode='grader' and explicit 'full' from DB even when JWT tm='full' and omits teacherMode for non-teachers", async () => {
+    const teacher = makeUser({
+      role: "teacher",
+      teacherProfile: { mode: "grader" } as IUser["teacherProfile"],
+    });
+    const staleFullToken = signAccessToken(makeUser({ _id: teacher._id, role: "teacher" }));
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue(teacher),
+    } as never);
+
+    const teacherRun = run(staleFullToken);
+    await authenticate(teacherRun.req, teacherRun.res, teacherRun.next);
+    expect(teacherRun.next).toHaveBeenCalledWith();
+    expect(teacherRun.req.user?.teacherMode).toBe("grader");
+
+    const explicitFullTeacher = makeUser({
+      role: "teacher",
+      teacherProfile: { mode: "full" } as IUser["teacherProfile"],
+    });
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue(explicitFullTeacher),
+    } as never);
+    const fullRun = run(signAccessToken(explicitFullTeacher));
+    await authenticate(fullRun.req, fullRun.res, fullRun.next);
+    expect(fullRun.req.user?.teacherMode).toBe("full");
+
+    const student = makeUser({ role: "student", activeSessionId: SID });
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue(student),
+    } as never);
+    const studentRun = run(signAccessToken(student, SID));
+    await authenticate(studentRun.req, studentRun.res, studentRun.next);
+    expect(studentRun.req.user?.teacherMode).toBeUndefined();
   });
 
   it("rejects a refresh token used as an access token", async () => {
@@ -156,6 +195,41 @@ describe("authenticate (FIX-05 / FIX-20)", () => {
     expect(error.statusCode).toBe(401);
   });
 
+  it("rejects an old-session teacher token carrying tm='grader' or tm='full' with SESSION_REPLACED when SINGLE_DEVICE_ROLES includes teacher", async () => {
+    const originalSingleDeviceRoles = [...env.SINGLE_DEVICE_ROLES];
+    (env as { SINGLE_DEVICE_ROLES: Array<"student" | "teacher" | "admin"> }).SINGLE_DEVICE_ROLES = [
+      "student",
+      "teacher",
+    ];
+    try {
+      for (const mode of ["grader", "full"] as const) {
+        invalidateAuthUserCache();
+        const teacher = makeUser({
+          role: "teacher",
+          activeSessionId: "new-teacher-session",
+          teacherProfile: { mode } as IUser["teacherProfile"],
+        });
+        vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+          select: vi.fn().mockResolvedValue(teacher),
+        } as never);
+
+        const token = signAccessToken(teacher, "old-teacher-session");
+        const decoded = jwt.decode(token) as { tm?: string; sid?: string };
+        expect(decoded.tm).toBe(mode);
+
+        const { req, res, next } = run(token);
+        await authenticate(req, res, next);
+
+        const error = (next as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0] as AppError;
+        expect(error.errorCode).toBe("SESSION_REPLACED");
+        expect(error.statusCode).toBe(401);
+      }
+    } finally {
+      (env as { SINGLE_DEVICE_ROLES: Array<"student" | "teacher" | "admin"> }).SINGLE_DEVICE_ROLES =
+        originalSingleDeviceRoles;
+    }
+  });
+
   it("rejects a malformed Authorization header before hitting the DB", async () => {
     const req = { headers: {} } as unknown as Request;
     const res = {} as Response;
@@ -196,6 +270,45 @@ describe("authenticate authUserCache (BE-MED-06)", () => {
     const fourth = run(token);
     await authenticate(fourth.req, fourth.res, fourth.next);
     expect(findSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("refreshes req.user.teacherMode from full to grader immediately after invalidateAuthUserCache", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const fullTeacher = makeUser({
+      _id: teacherId,
+      role: "teacher",
+      teacherProfile: { mode: "full" } as IUser["teacherProfile"],
+    });
+    const graderTeacher = makeUser({
+      _id: teacherId,
+      role: "teacher",
+      teacherProfile: { mode: "grader" } as IUser["teacherProfile"],
+    });
+    const token = signAccessToken(fullTeacher);
+
+    const selectMock = vi
+      .fn()
+      .mockResolvedValueOnce(fullTeacher)
+      .mockResolvedValueOnce(graderTeacher);
+    const findSpy = vi.spyOn(UserModel, "findById").mockReturnValue({
+      select: selectMock,
+    } as never);
+
+    const first = run(token);
+    await authenticate(first.req, first.res, first.next);
+    expect(first.req.user?.teacherMode).toBe("full");
+
+    // Still cached -> remains "full" until invalidated
+    const cachedHit = run(token);
+    await authenticate(cachedHit.req, cachedHit.res, cachedHit.next);
+    expect(cachedHit.req.user?.teacherMode).toBe("full");
+    expect(findSpy).toHaveBeenCalledTimes(1);
+
+    invalidateAuthUserCache(teacherId.toString());
+    const afterInvalidate = run(token);
+    await authenticate(afterInvalidate.req, afterInvalidate.res, afterInvalidate.next);
+    expect(findSpy).toHaveBeenCalledTimes(2);
+    expect(afterInvalidate.req.user?.teacherMode).toBe("grader");
   });
 
   it("evicts oldest LRU user when capacity reaches AUTH_USER_CACHE_MAX_SIZE", async () => {

@@ -1,4 +1,6 @@
 import { BadRequestError } from "../../common/errors/AppError.js";
+import { isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
+import { hasRichContent } from "../../common/utils/lesson-steps.util.js";
 import { logger } from "../../common/utils/logger.js";
 import { shouldEnforceWordLimit } from "../attempts/attempt-grading.js";
 import { normalizeExamSectionNumbering } from "./exam-numbering.js";
@@ -85,7 +87,29 @@ export function validateExamReadyForPublish(exam: IExam): void {
           `Nhóm câu hỏi trong phần ${section.title || section.part} không được để trống.`
         );
       }
-      if (section.skill !== "writing") {
+      if (section.skill === "speaking") {
+        const isPart2 = section.part === 2 || group.groupType === "speaking_part_2";
+        if (isPart2 && group.questions.length !== 1) {
+          throw new BadRequestError(
+            "VALIDATION_ERROR",
+            "Speaking Part 2 chỉ được phép có đúng 1 câu hỏi (Cue Card)."
+          );
+        }
+        const cueCardText =
+          typeof (group.config as { cueCard?: unknown } | undefined)?.cueCard === "string"
+            ? ((group.config as { cueCard: string }).cueCard ?? "").trim()
+            : "";
+        for (const q of group.questions) {
+          const hasQuestionPrompt =
+            hasRichContent(q.promptDoc, q.prompt) || (isPart2 && cueCardText.length > 0);
+          if (!hasQuestionPrompt) {
+            throw new BadRequestError(
+              "VALIDATION_ERROR",
+              `Câu hỏi Speaking số ${q.questionNumber} chưa có nội dung câu hỏi.`
+            );
+          }
+        }
+      } else if (!isOpenEndedSkill(section.skill)) {
         for (const q of group.questions) {
           if (!q.acceptedAnswers || q.acceptedAnswers.length === 0) {
             throw new BadRequestError(
@@ -107,12 +131,24 @@ export function validateExamReadyForPublish(exam: IExam): void {
           maxWords: configuredMaxWords,
         });
       }
+
+      if (
+        exam.kind === "practice" &&
+        section.skill === "writing" &&
+        !(group.config as { writingTaskType?: unknown } | undefined)?.writingTaskType
+      ) {
+        logger.warn("exam.publish_writing_task_type_missing", {
+          examId: exam._id.toString(),
+          sectionPart: section.part,
+          groupType: group.groupType,
+        });
+      }
     }
   }
 
   // Listening/reading point check
   for (const section of exam.sections) {
-    if (section.skill === "writing") continue;
+    if (isOpenEndedSkill(section.skill)) continue;
 
     let sectionPoints = 0;
     for (const group of section.questionGroups) {

@@ -145,4 +145,44 @@ describe("WritingReviewModel", () => {
 
     expect(uniqueAttemptIndex).toBeDefined();
   });
+
+  it("registers criteriaComments paths on task1 and task2 and enforces maxlength 2000", async () => {
+    expect(WritingReviewModel.schema.path("task1.criteriaComments.ta")).toBeDefined();
+    expect(WritingReviewModel.schema.path("task1.criteriaComments.cc")).toBeDefined();
+    expect(WritingReviewModel.schema.path("task1.criteriaComments.lr")).toBeDefined();
+    expect(WritingReviewModel.schema.path("task1.criteriaComments.gra")).toBeDefined();
+    expect(WritingReviewModel.schema.path("task2.criteriaComments.tr")).toBeDefined();
+    expect(WritingReviewModel.schema.path("task2.criteriaComments.cc")).toBeDefined();
+    expect(WritingReviewModel.schema.path("task2.criteriaComments.lr")).toBeDefined();
+    expect(WritingReviewModel.schema.path("task2.criteriaComments.gra")).toBeDefined();
+
+    const valid = new WritingReviewModel({
+      ...baseFields(),
+      task1: {
+        score: 6.5,
+        criteriaComments: { ta: "Good overview", cc: "Clear progression", lr: "Varied", gra: "Accurate" },
+      },
+      task2: {
+        score: 7.0,
+        criteriaComments: { tr: "Well developed", cc: "Cohesive", lr: "Precise", gra: "Complex" },
+      },
+      overallWritingScore: 7.0,
+    });
+    await expect(valid.validate()).resolves.toBeUndefined();
+
+    let tooLongErr: ValidationError | undefined;
+    try {
+      await new WritingReviewModel({
+        ...baseFields(),
+        task1: {
+          score: 6.5,
+          criteriaComments: { ta: "x".repeat(2001) },
+        },
+        overallWritingScore: 6.5,
+      }).validate();
+    } catch (err) {
+      tooLongErr = err as ValidationError;
+    }
+    expect(tooLongErr?.errors["task1.criteriaComments.ta"]).toBeDefined();
+  });
 });

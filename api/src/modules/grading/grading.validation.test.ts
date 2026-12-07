@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { GradeWritingSchema, PendingGradingQuerySchema } from "./grading.validation.js";
+import {
+  CreateGradingClaimSchema,
+  GradeWritingSchema,
+  PendingGradingQuerySchema,
+  ReleaseGradingClaimParamsSchema,
+} from "./grading.validation.js";
 
 function validPayload() {
   return {
@@ -169,6 +174,96 @@ describe("PendingGradingQuerySchema", () => {
     ).toBe(false);
     expect(
       PendingGradingQuerySchema.safeParse({ query: { search: "a".repeat(121) } }).success
+    ).toBe(false);
+  });
+
+  it("accepts excludeClaimed true/false and rejects invalid values", () => {
+    const ok = PendingGradingQuerySchema.safeParse({ query: { excludeClaimed: "true" } });
+    expect(ok.success).toBe(true);
+    if (ok.success) {
+      expect(ok.data.query.excludeClaimed).toBe("true");
+    }
+    expect(
+      PendingGradingQuerySchema.safeParse({ query: { excludeClaimed: "1" } }).success
+    ).toBe(false);
+  });
+});
+
+describe("GradeWritingSchema criteriaComments", () => {
+  it("accepts and trims valid criteriaComments for task1 and task2", () => {
+    const parsed = GradeWritingSchema.safeParse({
+      body: {
+        attemptId: "66e8681c262f3b9200000007",
+        task1: {
+          score: 6.5,
+          criteriaComments: { ta: "  Good TA  ", cc: "Clear", lr: "Adequate", gra: "Few errors" },
+        },
+        task2: {
+          score: 7.0,
+          criteriaComments: { tr: "  Strong position  ", cc: "Logical", lr: "Natural", gra: "Varied" },
+        },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.body.task1?.criteriaComments?.ta).toBe("Good TA");
+      expect(parsed.data.body.task2?.criteriaComments?.tr).toBe("Strong position");
+    }
+  });
+
+  it("rejects criteriaComments exceeding 2000 characters", () => {
+    const parsed = GradeWritingSchema.safeParse({
+      body: {
+        attemptId: "66e8681c262f3b9200000007",
+        task1: {
+          score: 6.5,
+          criteriaComments: { ta: "a".repeat(2001) },
+        },
+      },
+    });
+    expect(parsed.success).toBe(false);
+  });
+});
+
+describe("CreateGradingClaimSchema & ReleaseGradingClaimParamsSchema", () => {
+  it("validates claim creation body and defaults kind to writing", () => {
+    const ok = CreateGradingClaimSchema.safeParse({
+      body: { attemptId: "66e8681c262f3b9200000007" },
+    });
+    expect(ok.success).toBe(true);
+    if (ok.success) {
+      expect(ok.data.body.kind).toBe("writing");
+    }
+
+    const speaking = CreateGradingClaimSchema.safeParse({
+      body: { attemptId: "66e8681c262f3b9200000007", kind: "speaking" },
+    });
+    expect(speaking.success).toBe(true);
+
+    expect(
+      CreateGradingClaimSchema.safeParse({
+        body: { attemptId: "bad-id", kind: "writing" },
+      }).success
+    ).toBe(false);
+
+    expect(
+      CreateGradingClaimSchema.safeParse({
+        body: { attemptId: "66e8681c262f3b9200000007", kind: "reading" },
+      }).success
+    ).toBe(false);
+  });
+
+  it("validates claim release params", () => {
+    expect(
+      ReleaseGradingClaimParamsSchema.safeParse({
+        params: { attemptId: "66e8681c262f3b9200000007", kind: "writing" },
+      }).success
+    ).toBe(true);
+
+    expect(
+      ReleaseGradingClaimParamsSchema.safeParse({
+        params: { attemptId: "bad-id", kind: "writing" },
+      }).success
     ).toBe(false);
   });
 });

@@ -12,7 +12,7 @@ import { EXAM_GRACE_PERIOD_SECONDS } from "../../config/constants.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { ExamModel } from "../exams/exam.model.js";
-import { UserModel } from "../users/user.model.js";
+import { UserModel, type TeacherMode } from "../users/user.model.js";
 import { refreshAttemptRiskScore } from "./attempt-risk.js";
 import { ExamEventModel } from "./exam-event.model.js";
 import type { LogExamEventBody, SuspiciousReportQuery, TriageAttemptBody } from "./anti-cheat.validation.js";
@@ -196,11 +196,11 @@ export function summarizeEvents(
 
 export async function getAttemptEvents(
   attemptId: string,
-  user: { id: string; role: string }
+  user: { id: string; role: string; teacherMode?: TeacherMode }
 ): Promise<AttemptEventsResult> {
   const attempt = await AttemptModel.findById(attemptId)
     .populate("examId", "createdBy")
-    .populate("assignmentId", "teacherId");
+    .populate("assignmentId", "teacherId classId");
 
   if (!attempt) {
     throw new NotFoundError("Bài làm không tồn tại.");
@@ -214,7 +214,7 @@ export async function getAttemptEvents(
       );
     }
   } else {
-    await assertTeacherCanViewAttempt(attempt, user.id, user.role);
+    await assertTeacherCanViewAttempt(attempt, user.id, user.role, user.teacherMode);
   }
 
   const rawEvents = await ExamEventModel.find({ attemptId: attempt._id }).sort({
@@ -255,12 +255,13 @@ export interface SuspiciousReportResult {
 export async function getSuspiciousAttempts(
   userId: string,
   role: string,
-  limit: number
+  limit: number,
+  teacherMode?: TeacherMode
 ): Promise<SuspiciousReportResult> {
   const query: Record<string, unknown> = { suspicious: true };
 
   if (role !== "admin") {
-    const { scopeOr } = await getTeacherAttemptScope(userId);
+    const { scopeOr } = await getTeacherAttemptScope(userId, teacherMode);
     if (scopeOr.length === 0) {
       return { items: [], total: 0 };
     }
@@ -330,7 +331,12 @@ export async function getSuspiciousAttempts(
   return { items, total: items.length };
 }
 
-export async function getTriageAttempts(userId: string, role: string, options: SuspiciousReportQuery) {
+export async function getTriageAttempts(
+  userId: string,
+  role: string,
+  options: SuspiciousReportQuery,
+  teacherMode?: TeacherMode
+) {
   const { page = 1, limit, riskTier, reviewStatus, search, eventType, attemptStatus, sort } = options;
   const filters: Array<Record<string, unknown>> = [{
     $or: [
@@ -340,7 +346,7 @@ export async function getTriageAttempts(userId: string, role: string, options: S
     ],
   }];
   if (role !== "admin") {
-    const { scopeOr } = await getTeacherAttemptScope(userId);
+    const { scopeOr } = await getTeacherAttemptScope(userId, teacherMode);
     if (scopeOr.length === 0) return { items: [], pagination: { page, limit, total: 0, totalPages: 1 } };
     filters.push({ $or: scopeOr });
   }

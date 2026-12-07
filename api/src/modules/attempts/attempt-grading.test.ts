@@ -328,9 +328,15 @@ describe("result snapshots (buildResultDetails)", () => {
     };
   }
 
-  it("freezes answers, keys and recomputed totals", () => {
+  it("freezes answers, keys, explanationDoc and recomputed totals", () => {
     const questionId = new mongoose.Types.ObjectId();
     const exam = makeExamWithQuestion(questionId);
+    const expDoc = {
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "UK capital" }] }],
+    };
+    (exam.sections[0].questionGroups[0].questions[0] as Record<string, unknown>).explanationDoc =
+      expDoc;
 
     const snapshot = buildResultDetails(exam as never, [
       { questionId, value: "london" },
@@ -347,6 +353,7 @@ describe("result snapshots (buildResultDetails)", () => {
       acceptedAnswers: ["london"],
       isCorrect: true,
       explanation: "capital of the UK",
+      explanationDoc: expDoc,
       prompt: "City?",
     });
   });
@@ -505,6 +512,7 @@ describe("serializeScores", () => {
       writingTask1Band: undefined,
       writingTask2Band: undefined,
       writingBand: undefined,
+      speakingBand: undefined,
       overallBand: undefined,
     });
 
@@ -516,6 +524,7 @@ describe("serializeScores", () => {
       writingTask1Band: undefined,
       writingTask2Band: undefined,
       writingBand: undefined,
+      speakingBand: undefined,
       overallBand: undefined,
     });
   });

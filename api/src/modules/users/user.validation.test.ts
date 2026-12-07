@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { AdminResetPasswordSchema, ListStudentsSchema } from "./user.validation.js";
+import {
+  AdminResetPasswordSchema,
+  ListStudentsSchema,
+  UpdateTeacherProfileSchema,
+} from "./user.validation.js";
 
 describe("AdminResetPasswordSchema", () => {
   it("accepts valid reset password input", () => {
@@ -47,5 +51,46 @@ describe("ListStudentsSchema", () => {
     const result = ListStudentsSchema.safeParse({ query: { unassigned: "maybe" } });
 
     expect(result.success).toBe(false);
+  });
+});
+
+describe("UpdateTeacherProfileSchema", () => {
+  const validId = "66e85d1c262f3b9200000001";
+  const validClassId = "66e85d1c262f3b9200000002";
+  const validStudentId = "66e85d1c262f3b9200000003";
+
+  it("accepts valid full and grader payloads", () => {
+    const full = UpdateTeacherProfileSchema.safeParse({
+      params: { id: validId },
+      body: { mode: "full" },
+    });
+    expect(full.success).toBe(true);
+
+    const grader = UpdateTeacherProfileSchema.safeParse({
+      params: { id: validId },
+      body: {
+        mode: "grader",
+        assignedClassIds: [validClassId],
+        assignedStudentIds: [validStudentId],
+        canGradeWriting: true,
+        canGradeSpeaking: false,
+        canGradePaidRequests: true,
+      },
+    });
+    expect(grader.success).toBe(true);
+  });
+
+  it("rejects invalid mode or non-ObjectId IDs", () => {
+    const badMode = UpdateTeacherProfileSchema.safeParse({
+      params: { id: validId },
+      body: { mode: "super_grader" },
+    });
+    expect(badMode.success).toBe(false);
+
+    const badClassId = UpdateTeacherProfileSchema.safeParse({
+      params: { id: validId },
+      body: { mode: "grader", assignedClassIds: ["not-an-objectid"] },
+    });
+    expect(badClassId.success).toBe(false);
   });
 });

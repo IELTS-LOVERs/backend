@@ -1,12 +1,14 @@
 import { requireUser } from "../../common/middlewares/auth.middleware.js";
 import type { Request, Response } from "express";
 import { sendSuccess } from "../../common/utils/response.util.js";
+import * as attemptLifecycleService from "./attempt-lifecycle.service.js";
 import * as attemptService from "./attempt.service.js";
 import type {
   AutosaveAnswersBody,
   GetMyAttemptsQuery,
   ListSubmissionsQuery,
   StartAttemptBody,
+  UpsertWritingOutlineBody,
 } from "./attempt.validation.js";
 
 
@@ -46,11 +48,24 @@ export async function getExamContent(req: Request, res: Response): Promise<void>
   sendSuccess(res, result);
 }
 
+export async function upsertWritingOutline(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const id = req.params.id as string;
+  const body = req.body as UpsertWritingOutlineBody;
+  const result = await attemptLifecycleService.upsertWritingOutline(id, user.id, body);
+  sendSuccess(res, result);
+}
+
 export async function autosave(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const id = req.params.id as string;
-  const { answers } = req.body as AutosaveAnswersBody;
-  const result = await attemptService.autosaveAnswers(id, user.id, answers);
+  const { answers, writingTelemetry } = req.body as AutosaveAnswersBody;
+  const result = await attemptLifecycleService.autosaveAnswers(
+    id,
+    user.id,
+    answers,
+    writingTelemetry
+  );
   sendSuccess(res, result);
 }
 
@@ -68,6 +83,7 @@ export async function getResult(req: Request, res: Response): Promise<void> {
     id: user.id,
     role: user.role,
     accountTier: user.accountTier,
+    teacherMode: user.teacherMode,
   });
   sendSuccess(res, result);
 }
@@ -79,6 +95,7 @@ export async function getReview(req: Request, res: Response): Promise<void> {
     id: user.id,
     role: user.role,
     accountTier: user.accountTier,
+    teacherMode: user.teacherMode,
   });
   sendSuccess(res, result);
 }
@@ -87,7 +104,7 @@ export async function listSubmissions(req: Request, res: Response): Promise<void
   const user = requireUser(req);
   const query = (req.query ?? {}) as unknown as ListSubmissionsQuery;
   const result = await attemptService.listSubmissions(
-    { id: user.id, role: user.role },
+    { id: user.id, role: user.role, teacherMode: user.teacherMode },
     query
   );
   sendSuccess(res, result);

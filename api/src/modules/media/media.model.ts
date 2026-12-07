@@ -2,7 +2,7 @@ import mongoose, { type Types } from "mongoose";
 
 const { Schema, model } = mongoose;
 
-export type MediaType = "audio" | "image";
+export type MediaType = "audio" | "image" | "document";
 
 export type MediaStatus = "pending" | "confirmed";
 
@@ -27,7 +27,7 @@ const MediaSchema = new Schema<IMedia>(
     originalName: { type: String, required: true },
     mimeType: { type: String, required: true },
     size: { type: Number, required: true },
-    type: { type: String, enum: ["audio", "image"], required: true },
+    type: { type: String, enum: ["audio", "image", "document"], required: true },
     status: { type: String, enum: ["pending", "confirmed"], default: "pending" },
     uploadedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
   },

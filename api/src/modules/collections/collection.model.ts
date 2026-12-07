@@ -2,7 +2,7 @@ import mongoose, { type Types } from "mongoose";
 
 const { Schema, model } = mongoose;
 
-export type CollectionSkill = "listening" | "reading" | "writing";
+export type CollectionSkill = "listening" | "reading" | "writing" | "speaking";
 
 export interface ICollection extends mongoose.Document {
   _id: Types.ObjectId;
@@ -30,7 +30,7 @@ const CollectionSchema = new Schema<ICollection>(
     bannerUrl: { type: String, trim: true },
     orderIndex: { type: Number, default: 0, min: 0 },
     isPremium: { type: Boolean, default: false },
-    skills: [{ type: String, enum: ["listening", "reading", "writing"] }],
+    skills: [{ type: String, enum: ["listening", "reading", "writing", "speaking"] }],
     createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
   },
   { timestamps: true, versionKey: false }

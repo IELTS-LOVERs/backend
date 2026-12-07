@@ -104,4 +104,58 @@ describe("EnvSchema defaults", () => {
     });
     expect(parsed.MINIO_BUCKET_POLICY).toBe("public-read");
   });
+
+  it("provides expected AI gateway and placement defaults", () => {
+    const parsed = EnvSchema.parse(baseEnv);
+    expect(parsed.OPENROUTER_API_KEY).toBeUndefined();
+    expect(parsed.OPENROUTER_BASE_URL).toBe("https://openrouter.ai/api/v1");
+    expect(parsed.OPENROUTER_APP_URL).toBe("https://ieltslovers.vn");
+    expect(parsed.OPENROUTER_APP_TITLE).toBe("IELTSLOVERs");
+    expect(parsed.AI_FEATURES_ENABLED).toBe(false);
+    expect(parsed.AI_MODEL_TEXT).toBe("deepseek/deepseek-chat");
+    expect(parsed.AI_MODEL_VISION).toBe("google/gemini-3.5-flash");
+    expect(parsed.AI_MODEL_AUDIO).toBe("google/gemini-3.5-flash-lite");
+    expect(parsed.AI_MODEL_STT).toBe("google/gemini-3.5-flash-lite");
+    expect(parsed.AI_REQUEST_TIMEOUT_MS).toBe(45000);
+    expect(parsed.AI_MAX_RETRIES).toBe(2);
+    expect(parsed.AI_WORKER_ENABLED).toBe(false);
+    expect(parsed.AI_WORKER_CONCURRENCY).toBe(2);
+    expect(parsed.AI_JOB_MAX_ATTEMPTS).toBe(3);
+    expect(parsed.PLACEMENT_RETAKE_DAYS).toBe(30);
+  });
+
+  it("fails fast in production when AI_FEATURES_ENABLED=true and OPENROUTER_API_KEY is missing", () => {
+    const prodBase = {
+      ...baseEnv,
+      NODE_ENV: "production",
+      JWT_ACCESS_SECRET: STRONG_A,
+      JWT_REFRESH_SECRET: STRONG_B,
+      REQUIRE_ASSIGNMENT_FOR_ATTEMPT: "true",
+      AI_FEATURES_ENABLED: "true",
+    };
+
+    const failed = EnvSchema.safeParse(prodBase);
+    expect(failed.success).toBe(false);
+    if (!failed.success) {
+      expect(failed.error.issues.some((i) => i.message.includes("OPENROUTER_API_KEY"))).toBe(true);
+    }
+
+    const withKey = EnvSchema.safeParse({
+      ...prodBase,
+      OPENROUTER_API_KEY: "sk-or-v1-test-key",
+    });
+    expect(withKey.success).toBe(true);
+  });
+
+  it("allows production boot without OPENROUTER_API_KEY when AI_FEATURES_ENABLED=false", () => {
+    const parsed = EnvSchema.safeParse({
+      ...baseEnv,
+      NODE_ENV: "production",
+      JWT_ACCESS_SECRET: STRONG_A,
+      JWT_REFRESH_SECRET: STRONG_B,
+      REQUIRE_ASSIGNMENT_FOR_ATTEMPT: "true",
+      AI_FEATURES_ENABLED: "false",
+    });
+    expect(parsed.success).toBe(true);
+  });
 });

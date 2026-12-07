@@ -345,7 +345,12 @@ export async function getIndividualWeeklyReport(
       "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
     }).select("_id assignmentId status isLateSubmission submittedAt resultDetails")
       .populate("assignmentId", "classId studentId deadline").sort({ submittedAt: -1, _id: -1 }).lean(),
-    SpeakingEvaluationModel.findOne({ classId, studentId, evaluatedAt: period })
+    SpeakingEvaluationModel.findOne({
+      classId,
+      studentId,
+      countsTowardBand: { $ne: false },
+      evaluatedAt: period,
+    })
       .sort({ evaluatedAt: -1, _id: -1 }).lean(),
     getStudentIntelligence(studentId, [], null),
   ]);

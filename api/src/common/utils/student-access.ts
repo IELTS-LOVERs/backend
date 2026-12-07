@@ -2,6 +2,8 @@ import mongoose from "mongoose";
 import { ForbiddenError } from "../errors/AppError.js";
 import { AssignmentModel } from "../../modules/assignments/assignment.model.js";
 import { ClassModel } from "../../modules/classes/class.model.js";
+import type { TeacherMode } from "../../modules/users/user.model.js";
+import { resolveGraderScope } from "./grader-scope.util.js";
 
 /**
  * Shared authorization rule for teacher/admin access to a student's progress.
@@ -12,7 +14,7 @@ import { ClassModel } from "../../modules/classes/class.model.js";
  * - Student: only their own id (callers still enforce this separately).
  */
 export async function canStaffViewStudent(
-  viewer: { id: string; role: string },
+  viewer: { id: string; role: string; teacherMode?: TeacherMode },
   studentId: string
 ): Promise<boolean> {
   if (viewer.role === "admin") {
@@ -28,6 +30,13 @@ export async function canStaffViewStudent(
     !mongoose.isValidObjectId(studentId)
   ) {
     return false;
+  }
+
+  if (viewer.teacherMode === "grader") {
+    const scope = await resolveGraderScope(viewer.id);
+    if (scope.mode === "grader") {
+      return scope.studentIds.some((id) => id.toString() === studentId);
+    }
   }
 
   const [classExists, assignmentExists] = await Promise.all([
@@ -54,7 +63,8 @@ export interface TeacherStudentScope {
 }
 
 export async function getTeacherStudentScope(
-  teacherId: string
+  teacherId: string,
+  teacherMode?: TeacherMode
 ): Promise<TeacherStudentScope> {
   if (!mongoose.isValidObjectId(teacherId)) {
     return {
@@ -65,6 +75,20 @@ export async function getTeacherStudentScope(
       foreignAssignedStudentIds: [],
       foreignClassCodes: [],
     };
+  }
+
+  if (teacherMode === "grader") {
+    const scope = await resolveGraderScope(teacherId);
+    if (scope.mode === "grader") {
+      return {
+        ownedClassIds: scope.classIds,
+        ownedClassCodes: [],
+        myStudentIds: scope.studentIds,
+        allEnrolledStudentIds: [],
+        foreignAssignedStudentIds: [],
+        foreignClassCodes: [],
+      };
+    }
   }
 
   const teacherObjId = new mongoose.Types.ObjectId(teacherId);

@@ -165,6 +165,28 @@ export const UpdateUserTierSchema = z.object({
   }),
 });
 
+const objectIdString = z.string().regex(/^[0-9a-fA-F]{24}$/, "ID không hợp lệ");
+
+export const GetTeacherProfileSchema = z.object({
+  params: z.object({
+    id: objectIdString,
+  }),
+});
+
+export const UpdateTeacherProfileSchema = z.object({
+  params: z.object({
+    id: objectIdString,
+  }),
+  body: z.object({
+    mode: z.enum(["full", "grader"]),
+    assignedClassIds: z.array(objectIdString).max(100).optional(),
+    assignedStudentIds: z.array(objectIdString).max(2000).optional(),
+    canGradeWriting: z.boolean().optional(),
+    canGradeSpeaking: z.boolean().optional(),
+    canGradePaidRequests: z.boolean().optional(),
+  }),
+});
+
 export { IssueWarningSchema, type IssueWarningBody } from "../warnings/warning.validation.js";
 
 export type AdminResetPasswordBody = z.infer<typeof AdminResetPasswordSchema>["body"];
@@ -177,3 +199,4 @@ export type UpdateUserStatusBody = z.infer<typeof UpdateUserStatusSchema>["body"
 export type ApproveUserBody = z.infer<typeof ApproveUserSchema>["body"];
 export type RejectUserBody = z.infer<typeof RejectUserSchema>["body"];
 export type UpdateUserTierBody = z.infer<typeof UpdateUserTierSchema>["body"];
+export type UpdateTeacherProfileBody = z.infer<typeof UpdateTeacherProfileSchema>["body"];

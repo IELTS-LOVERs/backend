@@ -9,17 +9,30 @@ import {
   assertTeacherCanViewAttempt,
   getTeacherAttemptScope,
 } from "../../common/utils/attempt-access.util.js";
+import { resolveGraderScope } from "../../common/utils/grader-scope.util.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
+import { isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { computeLessonSteps, hasRichContent } from "../../common/utils/lesson-steps.util.js";
+import { extractMediaId } from "../../common/utils/media.util.js";
 import { ClassModel } from "../classes/class.model.js";
+import { serializePostSubmissionResources } from "../exams/exam.mapper.js";
 import { ExamModel, type ExamKind } from "../exams/exam.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
-import { UserModel } from "../users/user.model.js";
+import { PlacementInvitationModel } from "../placement/placement-invitation.model.js";
+import { PlacementResultModel } from "../placement/placement-result.model.js";
+import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
+import { serializeSpeakingEvaluation } from "../speaking/speaking.routes.js";
+import { WritingRevisionModel } from "../writing-revisions/writing-revision.model.js";
+import { collectRichDocMediaIds } from "../rich-text/rich-doc.validation.js";
+import { UserModel, type TeacherMode } from "../users/user.model.js";
 import {
   applyQuestionOrder,
   buildCandidateExam,
+  buildRichMediaRecord,
   examMediaPresignTtl,
   loadPopulatedExam,
+  presignMediaIds,
   presignMediaMap,
 } from "./attempt-candidate.builder.js";
 import { buildResultDetails, serializeScores } from "./attempt-grading.js";
@@ -40,12 +53,14 @@ import type {
   ResultQuestionDetail,
   SubmissionListItem,
   SubmissionListResult,
+  Task1CriteriaComments,
+  Task2CriteriaComments,
 } from "./attempt.types.js";
 import type { GetMyAttemptsQuery, ListSubmissionsQuery } from "./attempt.validation.js";
 
 async function assertCanViewSubmittedAttempt(
   attempt: IAttempt | null,
-  currentUser: { id: string; role: string }
+  currentUser: { id: string; role: string; teacherMode?: TeacherMode }
 ): Promise<{
   attempt: IAttempt;
   examIdRef: Types.ObjectId;
@@ -83,7 +98,7 @@ async function assertCanViewSubmittedAttempt(
       assignmentDoc?.teacherId && String(assignmentDoc.teacherId) === currentUser.id
     );
 
-    if (!ownsAssignment && currentUser.role === "teacher" && !examOwnership?.createdBy) {
+    if (!ownsAssignment && currentUser.role === "teacher" && currentUser.teacherMode !== "grader" && !examOwnership?.createdBy) {
       const examDoc = await ExamModel.findById(examIdRef).select("createdBy").lean();
       if (examDoc) {
         examOwnership = examDoc as unknown as { createdBy?: unknown };
@@ -97,7 +112,8 @@ async function assertCanViewSubmittedAttempt(
         assignmentId: attempt.assignmentId,
       },
       currentUser.id,
-      currentUser.role
+      currentUser.role,
+      currentUser.teacherMode
     );
   }
 
@@ -112,18 +128,44 @@ async function assertCanViewSubmittedAttempt(
     status?: string;
     deadline?: Date | null;
   } | null;
-  const showScore = !isHiddenStudentAttempt(currentUser.role, assignment);
+  let showScore = !isHiddenStudentAttempt(currentUser.role, assignment);
+
+  if (
+    showScore &&
+    currentUser.role === "student" &&
+    attempt.examPurpose === "placement"
+  ) {
+    const [placementResult, placementInvitation] = await Promise.all([
+      PlacementResultModel.findOne({ attemptId: attempt._id })
+        .select("visibleToStudent")
+        .lean(),
+      PlacementInvitationModel.findOne({ attemptId: attempt._id })
+        .select("showScoreAfterSubmit")
+        .lean(),
+    ]);
+    if (
+      placementResult?.visibleToStudent === false ||
+      placementInvitation?.showScoreAfterSubmit === false
+    ) {
+      showScore = false;
+    }
+  }
 
   return { attempt, examIdRef, assignment, showScore };
 }
 
 export async function getAttemptResult(
   attemptId: string,
-  currentUser: { id: string; role: string; accountTier?: "free" | "premium" }
-): Promise<AttemptResult> {
+  currentUser: {
+    id: string;
+    role: string;
+    accountTier?: "free" | "premium";
+    teacherMode?: TeacherMode;
+  }
+): Promise<AttemptResult & { revisionAvailable?: boolean }> {
   const loadedAttempt = await AttemptModel.findById(attemptId).populate([
     { path: "studentId", select: "name fullName email" },
-    { path: "assignmentId", select: "teacherId showScoreAfterSubmit maxAttempts status deadline" },
+    { path: "assignmentId", select: "teacherId classId showScoreAfterSubmit maxAttempts status deadline" },
   ]);
 
   const { attempt, examIdRef, showScore } =
@@ -131,8 +173,8 @@ export async function getAttemptResult(
 
   const hasSnapshot = Boolean(attempt.resultDetails && attempt.resultDetails.length > 0);
   const projection = hasSnapshot
-    ? "createdBy title durationMinutes kind scoringMode bandConversion postSubmissionResources status closeAt sections.skill sections.part sections.title sections.questionGroups.questions._id"
-    : "-sections.mediaIds";
+    ? "createdBy title durationMinutes kind scoringMode bandConversion postSubmissionResources lessonContent practiceFlow listeningAudioMediaId status closeAt sections.skill sections.part sections.title sections.mediaIds sections.questionGroups.questions._id"
+    : "-richMediaIds";
   const populatedExam = await ExamModel.findById(examIdRef).select(projection).lean();
 
   if (!populatedExam) {
@@ -151,6 +193,7 @@ export async function getAttemptResult(
       acceptedAnswers: detail.acceptedAnswers ?? [],
       isCorrect: detail.isCorrect,
       explanation: detail.explanation ?? null,
+      explanationDoc: detail.explanationDoc ?? null,
       points: detail.points,
       prompt: detail.prompt,
     }));
@@ -168,12 +211,23 @@ export async function getAttemptResult(
       acceptedAnswers: d.acceptedAnswers,
       isCorrect: d.isCorrect,
       explanation: d.explanation ?? null,
+      explanationDoc: d.explanationDoc ?? null,
       points: d.points ?? 1,
       prompt: d.prompt ?? "",
     }));
   }
 
-  const review = await WritingReviewModel.findOne({ attemptId: attempt._id });
+  const hasSpeakingSkill =
+    (attempt.skills ?? []).includes("speaking") ||
+    details.some((d) => d.skill === "speaking") ||
+    (populatedExam.sections ?? []).some((s) => s.skill === "speaking");
+
+  const [review, speakingEval] = await Promise.all([
+    WritingReviewModel.findOne({ attemptId: attempt._id }),
+    showScore && hasSpeakingSkill
+      ? SpeakingEvaluationModel.findOne({ attemptId: attempt._id }).lean()
+      : Promise.resolve(null),
+  ]);
 
   const student = attempt.studentId as unknown as {
     name?: string;
@@ -207,7 +261,7 @@ export async function getAttemptResult(
   let questionCount = attempt.questionCount;
   let totalPoints = attempt.totalPoints;
   if (questionCount === undefined || totalPoints === undefined) {
-    const objective = details.filter((d) => d.skill !== "writing");
+    const objective = details.filter((d) => !isOpenEndedSkill(d.skill));
     if (questionCount === undefined) questionCount = objective.length;
     if (totalPoints === undefined) {
       totalPoints = objective.reduce((acc, d) => acc + (d.points ?? 1), 0);
@@ -226,7 +280,13 @@ export async function getAttemptResult(
     wrongCount = 0;
     blankCount = 0;
     for (const detail of details) {
-      if (detail.groupType?.startsWith("writing")) continue;
+      if (
+        isOpenEndedSkill(detail.skill) ||
+        detail.groupType?.startsWith("writing") ||
+        detail.groupType?.startsWith("speaking")
+      ) {
+        continue;
+      }
       if (!detail.studentAnswer || detail.studentAnswer.trim() === "") {
         blankCount += 1;
       } else if (detail.isCorrect) {
@@ -237,9 +297,9 @@ export async function getAttemptResult(
     }
   }
 
-  // Writing questions are excluded so a writing-only practice shows 0/0
+  // Open-ended questions (Writing & Speaking) are excluded so open-ended practice shows 0/0
   // instead of "0 out of N" (they are graded by a teacher, not by key).
-  const objectiveDetails = details.filter((detail) => detail.skill !== "writing");
+  const objectiveDetails = details.filter((detail) => !isOpenEndedSkill(detail.skill));
   const objectiveTotal = objectiveDetails.reduce(
     (acc, detail) => acc + (detail.points ?? 1),
     0
@@ -265,6 +325,7 @@ export async function getAttemptResult(
       d.acceptedAnswers = [];
       d.isCorrect = false;
       d.explanation = null;
+      d.explanationDoc = null;
     }
   }
 
@@ -272,13 +333,19 @@ export async function getAttemptResult(
   if (rawMode) {
     visibleScores.listeningBand = undefined;
     visibleScores.readingBand = undefined;
+    visibleScores.speakingBand = undefined;
     visibleScores.overallBand = undefined;
   }
   const diagnostics: Pick<AttemptResult, "nextHalfBandGaps" | "sectionBreakdown" | "pacingDiagnosis"> = {};
   if (showScore && objectiveDetails.length > 0) {
     const detailsById = new Map(objectiveDetails.map((detail) => [detail.questionId, detail]));
     diagnostics.sectionBreakdown = (populatedExam.sections ?? []).flatMap((section) => {
-      if (section.skill === "writing") return [];
+      if (
+        isOpenEndedSkill(section.skill) ||
+        (section.skill !== "listening" && section.skill !== "reading")
+      ) {
+        return [];
+      }
       const items = (section.questionGroups ?? []).flatMap((group) =>
         (group.questions ?? []).flatMap((question) => {
           const detail = detailsById.get(question._id?.toString() ?? "");
@@ -336,10 +403,52 @@ export async function getAttemptResult(
       attempt.practiceMode === "free"
   );
 
-  const postSubmissionResources =
+  const rawResources =
     showScore && !resourcesLocked
       ? (populatedExam.postSubmissionResources ?? null)
       : null;
+
+  let postMediaUrlMap: Map<string, string> | undefined;
+  const postRichDocIds = new Set<string>();
+  const postAllMediaIds = new Set<string>();
+
+  if (showScore) {
+    for (const d of details) {
+      for (const id of collectRichDocMediaIds(d.explanationDoc)) {
+        postRichDocIds.add(id);
+        postAllMediaIds.add(id);
+      }
+    }
+    if (rawResources) {
+      for (const id of collectRichDocMediaIds(rawResources.solutionNotesDoc)) {
+        postRichDocIds.add(id);
+        postAllMediaIds.add(id);
+      }
+      const solDocId = extractMediaId(rawResources.solutionDocumentMediaId);
+      if (solDocId && /^[0-9a-fA-F]{24}$/.test(solDocId)) {
+        postAllMediaIds.add(solDocId);
+      }
+      for (const item of rawResources.vocabularyItems ?? []) {
+        const audioId = extractMediaId(item.audioMediaId);
+        if (audioId && /^[0-9a-fA-F]{24}$/.test(audioId)) postAllMediaIds.add(audioId);
+        const imageId = extractMediaId(item.imageMediaId);
+        if (imageId && /^[0-9a-fA-F]{24}$/.test(imageId)) postAllMediaIds.add(imageId);
+      }
+    }
+    if (postAllMediaIds.size > 0) {
+      postMediaUrlMap = await presignMediaIds(
+        [...postAllMediaIds],
+        examMediaPresignTtl(populatedExam.durationMinutes ?? 60)
+      );
+    }
+  }
+
+  const richMedia = showScore
+    ? buildRichMediaRecord(postRichDocIds, postMediaUrlMap)
+    : {};
+  const postSubmissionResources = rawResources
+    ? (serializePostSubmissionResources(rawResources, postMediaUrlMap) ?? null)
+    : null;
 
   let attemptsUsed = 0;
   let canRetake = false;
@@ -376,6 +485,32 @@ export async function getAttemptResult(
     canRetake = isExamPublished && !isExamClosed;
   }
 
+  const task1CriteriaComments = (
+    review?.task1 as { criteriaComments?: Task1CriteriaComments } | undefined
+  )?.criteriaComments;
+  const task2CriteriaComments = (
+    review?.task2 as { criteriaComments?: Task2CriteriaComments } | undefined
+  )?.criteriaComments;
+
+  const hasExplanations = details.some((d) =>
+    hasRichContent(d.explanationDoc, d.explanation)
+  );
+  const postLessonSteps = showScore
+    ? computeLessonSteps(populatedExam, { hasExplanations }).filter(
+        (step) => step !== "pre_vocabulary" && step !== "attempt"
+      )
+    : [];
+
+  const revisionAvailable =
+    showScore && mongoose.connection.readyState === 1
+      ? Boolean(
+          await WritingRevisionModel.exists({
+            attemptId: attempt._id,
+            publishedToStudent: true,
+          })
+        )
+      : false;
+
   return {
     attemptId: attempt._id.toString(),
     examId: examIdRef.toString(),
@@ -385,6 +520,7 @@ export async function getAttemptResult(
     studentEmail: student?.email,
     status: attempt.status,
     showScore,
+    ...(showScore ? { revisionAvailable } : {}),
     startedAt,
     submittedAt,
     durationSeconds,
@@ -399,6 +535,9 @@ export async function getAttemptResult(
                   score: review.task1.score,
                   comment: review.task1.comment ?? null,
                   ...(review.task1.criteria ? { criteria: review.task1.criteria } : {}),
+                  ...(task1CriteriaComments
+                    ? { criteriaComments: task1CriteriaComments }
+                    : {}),
                 }
               : undefined,
             task2: review.task2
@@ -406,6 +545,9 @@ export async function getAttemptResult(
                   score: review.task2.score,
                   comment: review.task2.comment ?? null,
                   ...(review.task2.criteria ? { criteria: review.task2.criteria } : {}),
+                  ...(task2CriteriaComments
+                    ? { criteriaComments: task2CriteriaComments }
+                    : {}),
                 }
               : undefined,
             overallWritingScore: review.overallWritingScore,
@@ -416,8 +558,12 @@ export async function getAttemptResult(
             updatedAt: review.updatedAt,
           }
         : null,
+    speakingEvaluation:
+      showScore && speakingEval ? serializeSpeakingEvaluation(speakingEval) : null,
     details,
     postSubmissionResources,
+    postLessonSteps,
+    ...(showScore && Object.keys(richMedia).length > 0 ? { richMedia } : {}),
     examKind,
     scoreMode: rawMode ? "raw" : "band",
     practiceMode: attempt.practiceMode,
@@ -513,6 +659,32 @@ export async function getMyAttempts(
   ]);
 
   const hiddenAssignmentIds = await resolveHiddenAssignmentIdSetFromAttempts(attempts);
+  const placementAttemptIds = attempts
+    .filter((a) => a.examPurpose === "placement")
+    .map((a) => a._id);
+  const hiddenPlacementAttemptIds = new Set<string>();
+  if (placementAttemptIds.length > 0) {
+    const [hiddenResults, hiddenInvitations] = await Promise.all([
+      PlacementResultModel.find({
+        attemptId: { $in: placementAttemptIds },
+        visibleToStudent: false,
+      })
+        .select("attemptId")
+        .lean(),
+      PlacementInvitationModel.find({
+        attemptId: { $in: placementAttemptIds },
+        showScoreAfterSubmit: false,
+      })
+        .select("attemptId")
+        .lean(),
+    ]);
+    for (const r of hiddenResults) {
+      if (r.attemptId) hiddenPlacementAttemptIds.add(r.attemptId.toString());
+    }
+    for (const inv of hiddenInvitations) {
+      if (inv.attemptId) hiddenPlacementAttemptIds.add(inv.attemptId.toString());
+    }
+  }
   const items: MyAttemptItem[] = attempts.map((attempt) => {
     const examDoc = attempt.examId as unknown as {
       _id: Types.ObjectId;
@@ -535,6 +707,7 @@ export async function getMyAttempts(
     if (scoringMode === "raw") {
       visibleScores.listeningBand = undefined;
       visibleScores.readingBand = undefined;
+      visibleScores.speakingBand = undefined;
       visibleScores.overallBand = undefined;
     }
 
@@ -580,9 +753,10 @@ export async function getMyAttempts(
       wrongCount: attempt.wrongCount,
       blankCount: attempt.blankCount,
     };
-    return item.assignmentId && hiddenAssignmentIds.has(item.assignmentId)
-      ? maskHiddenAttemptFields(item)
-      : item;
+    const isHidden =
+      Boolean(item.assignmentId && hiddenAssignmentIds.has(item.assignmentId)) ||
+      hiddenPlacementAttemptIds.has(item.id);
+    return isHidden ? maskHiddenAttemptFields(item) : item;
   });
 
   return {
@@ -598,10 +772,15 @@ export async function getMyAttempts(
 
 export async function getAttemptReview(
   attemptId: string,
-  currentUser: { id: string; role: string; accountTier?: "free" | "premium" }
+  currentUser: {
+    id: string;
+    role: string;
+    accountTier?: "free" | "premium";
+    teacherMode?: TeacherMode;
+  }
 ): Promise<AttemptReviewResult> {
   const loadedAttempt = await AttemptModel.findById(attemptId).populate([
-    { path: "assignmentId", select: "teacherId showScoreAfterSubmit" },
+    { path: "assignmentId", select: "teacherId classId showScoreAfterSubmit" },
   ]);
 
   const { attempt, examIdRef, showScore } = await assertCanViewSubmittedAttempt(
@@ -619,16 +798,38 @@ export async function getAttemptReview(
       !attempt.assignmentId &&
       attempt.practiceMode === "free"
   );
+  const includePostSubmit = showScore && !resourcesLocked;
   const mediaUrlMap = await presignMediaMap(
     populatedExam,
-    examMediaPresignTtl(populatedExam.durationMinutes)
+    examMediaPresignTtl(populatedExam.durationMinutes),
+    { includePostSubmitContent: includePostSubmit }
   );
   const candidateExam = applyQuestionOrder(
     buildCandidateExam(populatedExam, mediaUrlMap, {
-      includePostSubmitContent: showScore && !resourcesLocked,
+      includePostSubmitContent: includePostSubmit,
     }),
     attempt.questionOrder ?? []
   );
+
+  let postRichMedia: Record<string, string> = {};
+  if (includePostSubmit) {
+    const postDocIds = new Set<string>();
+    for (const section of populatedExam.sections ?? []) {
+      for (const group of section.questionGroups ?? []) {
+        for (const q of group.questions ?? []) {
+          for (const id of collectRichDocMediaIds(q.explanationDoc)) {
+            postDocIds.add(id);
+          }
+        }
+      }
+    }
+    for (const id of collectRichDocMediaIds(
+      populatedExam.postSubmissionResources?.solutionNotesDoc
+    )) {
+      postDocIds.add(id);
+    }
+    postRichMedia = buildRichMediaRecord(postDocIds, mediaUrlMap);
+  }
 
   return {
     attemptId: attempt._id.toString(),
@@ -637,6 +838,9 @@ export async function getAttemptReview(
     practiceMode: attempt.practiceMode,
     resourcesLocked,
     exam: candidateExam,
+    ...(includePostSubmit && Object.keys(postRichMedia).length > 0
+      ? { richMedia: postRichMedia }
+      : {}),
     answers: (attempt.answers ?? []).map((answer) => ({
       questionId: answer.questionId.toString(),
       value: answer.value,
@@ -645,7 +849,7 @@ export async function getAttemptReview(
 }
 
 export async function listSubmissions(
-  currentUser: { id: string; role: string },
+  currentUser: { id: string; role: string; teacherMode?: TeacherMode },
   query: ListSubmissionsQuery
 ): Promise<SubmissionListResult> {
   const page = query.page ?? 1;
@@ -657,7 +861,10 @@ export async function listSubmissions(
   ];
 
   if (currentUser.role !== "admin") {
-    const { scopeOr } = await getTeacherAttemptScope(currentUser.id);
+    const { scopeOr } = await getTeacherAttemptScope(
+      currentUser.id,
+      currentUser.teacherMode
+    );
 
     if (scopeOr.length === 0) {
       return { items: [], page, limit, total: 0, totalPages: 1 };
@@ -675,11 +882,25 @@ export async function listSubmissions(
     if (!cls) {
       throw new NotFoundError("Lớp học không tồn tại.");
     }
-    if (currentUser.role === "teacher" && cls.teacherId.toString() !== currentUser.id) {
-      throw new ForbiddenError(
-        "FORBIDDEN",
-        "Bạn không có quyền xem bài nộp của lớp học này."
-      );
+    if (currentUser.role === "teacher") {
+      if (currentUser.teacherMode === "grader") {
+        const scope = await resolveGraderScope(currentUser.id);
+        const allowed =
+          scope.mode === "grader"
+            ? scope.classIds.some((id) => id.toString() === query.classId)
+            : cls.teacherId.toString() === currentUser.id;
+        if (!allowed) {
+          throw new ForbiddenError(
+            "FORBIDDEN",
+            "Bạn không có quyền xem bài nộp của lớp học này."
+          );
+        }
+      } else if (cls.teacherId.toString() !== currentUser.id) {
+        throw new ForbiddenError(
+          "FORBIDDEN",
+          "Bạn không có quyền xem bài nộp của lớp học này."
+        );
+      }
     }
     const classStudentIds = (cls.students ?? []).map(
       (id) => new mongoose.Types.ObjectId(String(id))
@@ -741,6 +962,8 @@ export async function listSubmissions(
 
   if (query.gradingStatus === "pending_writing") {
     andClauses.push({ skills: "writing" });
+  } else if (query.gradingStatus === "pending_speaking") {
+    andClauses.push({ skills: "speaking" });
   }
 
   const filter = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
@@ -763,6 +986,7 @@ export async function listSubmissions(
         listeningBand?: number;
         readingBand?: number;
         writingBand?: number;
+        speakingBand?: number;
       };
       suspicious?: boolean;
       totalPoints?: number;
@@ -771,7 +995,8 @@ export async function listSubmissions(
       blankCount?: number;
       questionCount?: number;
     },
-    writingGraded: boolean
+    writingGraded: boolean,
+    speakingGraded = false
   ): SubmissionListItem => {
     const studentDoc = attempt.studentId as {
       _id?: Types.ObjectId;
@@ -838,6 +1063,8 @@ export async function listSubmissions(
       readingBand:
         scoringMode === "raw" ? null : (attempt.scores?.readingBand ?? null),
       writingBand: attempt.scores?.writingBand ?? null,
+      speakingBand:
+        scoringMode === "raw" ? null : (attempt.scores?.speakingBand ?? null),
       rawScore,
       totalPoints,
       correctCount: attempt.correctCount,
@@ -847,38 +1074,86 @@ export async function listSubmissions(
       percentage,
       suspicious: Boolean(attempt.suspicious),
       writingGraded,
+      speakingGraded,
     };
   };
 
-  if (query.gradingStatus === "pending_writing" || query.gradingStatus === "graded") {
-    const postLookupMatch: Record<string, unknown> =
-      query.gradingStatus === "pending_writing"
-        ? { _reviews: { $size: 0 } }
-        : {
-            $or: [
-              { "_reviews.0": { $exists: true } },
-              { skills: { $ne: "writing" } },
-            ],
-          };
+  if (
+    query.gradingStatus === "pending_writing" ||
+    query.gradingStatus === "pending_speaking" ||
+    query.gradingStatus === "graded"
+  ) {
+    const preFacetStages: mongoose.PipelineStage[] =
+      query.gradingStatus === "pending_speaking"
+        ? [
+            {
+              $lookup: {
+                from: SpeakingEvaluationModel.collection.name,
+                localField: "_id",
+                foreignField: "attemptId",
+                as: "_speakingEvals",
+              },
+            },
+            { $match: { _speakingEvals: { $size: 0 } } },
+          ]
+        : query.gradingStatus === "pending_writing"
+          ? [
+              {
+                $lookup: {
+                  from: WritingReviewModel.collection.name,
+                  localField: "_id",
+                  foreignField: "attemptId",
+                  as: "_reviews",
+                },
+              },
+              { $match: { _reviews: { $size: 0 } } },
+            ]
+          : [
+              {
+                $lookup: {
+                  from: WritingReviewModel.collection.name,
+                  localField: "_id",
+                  foreignField: "attemptId",
+                  as: "_reviews",
+                },
+              },
+              {
+                $match: {
+                  $or: [
+                    { "_reviews.0": { $exists: true } },
+                    { skills: { $ne: "writing" } },
+                  ],
+                },
+              },
+              {
+                $lookup: {
+                  from: SpeakingEvaluationModel.collection.name,
+                  localField: "_id",
+                  foreignField: "attemptId",
+                  as: "_speakingEvals",
+                },
+              },
+              {
+                $match: {
+                  $or: [
+                    { "_speakingEvals.0": { $exists: true } },
+                    { skills: { $ne: "speaking" } },
+                  ],
+                },
+              },
+            ];
 
     const [aggResult] = await AttemptModel.aggregate<{
       metadata: Array<{ total: number }>;
       items: Array<
         Parameters<typeof mapAttemptToSubmissionItem>[0] & {
           writingGraded?: boolean;
+          speakingGraded?: boolean;
         }
       >;
     }>([
       { $match: filter },
-      {
-        $lookup: {
-          from: WritingReviewModel.collection.name,
-          localField: "_id",
-          foreignField: "attemptId",
-          as: "_reviews",
-        },
-      },
-      { $match: postLookupMatch },
+      ...preFacetStages,
       {
         $facet: {
           metadata: [{ $count: "total" }],
@@ -934,7 +1209,12 @@ export async function listSubmissions(
                 wrongCount: 1,
                 blankCount: 1,
                 updatedAt: 1,
-                writingGraded: { $gt: [{ $size: "$_reviews" }, 0] },
+                writingGraded: {
+                  $gt: [{ $size: { $ifNull: ["$_reviews", []] } }, 0],
+                },
+                speakingGraded: {
+                  $gt: [{ $size: { $ifNull: ["$_speakingEvals", []] } }, 0],
+                },
               },
             },
           ],
@@ -944,7 +1224,11 @@ export async function listSubmissions(
 
     const total = aggResult?.metadata?.[0]?.total ?? 0;
     const items = (aggResult?.items ?? []).map((attempt) =>
-      mapAttemptToSubmissionItem(attempt, Boolean(attempt.writingGraded))
+      mapAttemptToSubmissionItem(
+        attempt,
+        Boolean(attempt.writingGraded),
+        Boolean(attempt.speakingGraded)
+      )
     );
 
     return {
@@ -971,18 +1255,37 @@ export async function listSubmissions(
   ]);
 
   const attemptIds = rawAttempts.map((a) => a._id);
-  const writingReviews =
+  const speakingAttemptIds = rawAttempts
+    .filter((a) => {
+      const skills = a.skills as string[] | undefined;
+      if (skills?.includes("speaking")) return true;
+      const examDoc = a.examId as { sections?: Array<{ skill?: string }> } | null;
+      return Boolean(examDoc?.sections?.some((s) => s.skill === "speaking"));
+    })
+    .map((a) => a._id);
+
+  const [writingReviews, speakingEvaluations] = await Promise.all([
     attemptIds.length > 0
-      ? await WritingReviewModel.find({ attemptId: { $in: attemptIds } })
+      ? WritingReviewModel.find({ attemptId: { $in: attemptIds } })
           .select("attemptId")
           .lean()
-      : [];
+      : [],
+    speakingAttemptIds.length > 0
+      ? SpeakingEvaluationModel.find({ attemptId: { $in: speakingAttemptIds } })
+          .select("attemptId")
+          .lean()
+      : [],
+  ]);
   const gradedAttemptIds = new Set(writingReviews.map((r) => String(r.attemptId)));
+  const speakingGradedAttemptIds = new Set(
+    speakingEvaluations.map((e) => String(e.attemptId))
+  );
 
   const items: SubmissionListItem[] = rawAttempts.map((attempt) =>
     mapAttemptToSubmissionItem(
       attempt,
-      gradedAttemptIds.has(String(attempt._id))
+      gradedAttemptIds.has(String(attempt._id)),
+      speakingGradedAttemptIds.has(String(attempt._id))
     )
   );
 

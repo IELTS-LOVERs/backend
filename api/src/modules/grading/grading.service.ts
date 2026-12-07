@@ -1,14 +1,17 @@
 import mongoose, { type Types } from "mongoose";
 import {
   BadRequestError,
+  ConflictError,
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
 import {
+  assertCanGradeAttempt,
   assertTeacherOwnsAttempt,
   canTeacherGradeAttempt,
 } from "../../common/utils/attempt-access.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { resolveGraderScope } from "../../common/utils/grader-scope.util.js";
 import {
   calculateOverallBand,
   calculateWritingBand,
@@ -22,18 +25,67 @@ import {
   getGroupConfigImageId,
 } from "../attempts/attempt-candidate.builder.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
-import type { CandidateMediaItem } from "../attempts/attempt.types.js";
+import { serializeWritingOutline } from "../attempts/attempt-lifecycle.service.js";
+import type {
+  CandidateMediaItem,
+  WritingOutlineDto,
+  WritingTelemetryDto,
+} from "../attempts/attempt.types.js";
 import { refreshAttemptRiskScore } from "../anti-cheat/attempt-risk.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel, type RichDocValue } from "../exams/exam.model.js";
 import { MediaModel } from "../media/media.model.js";
-import { UserModel } from "../users/user.model.js";
+import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
+import { SpeakingRecordingModel } from "../speaking/speaking-recording.model.js";
+import { serializeSpeakingEvaluation } from "../speaking/speaking.routes.js";
+import { UserModel, type TeacherMode } from "../users/user.model.js";
 import { touchUserLastActive } from "../users/user-activity.js";
-import { WritingReviewModel, type ITaskGrade, type Task1Criteria, type Task2Criteria } from "./writing-review.model.js";
+import {
+  AiWritingFeedbackModel,
+  type IAiWritingTaskFeedback,
+} from "../ai-feedback/ai-writing-feedback.model.js";
+import { WritingRevisionModel } from "../writing-revisions/writing-revision.model.js";
+import {
+  PlacementResultModel,
+  upsertEntranceMilestone,
+} from "../placement/placement-result.model.js";
+import {
+  serializeWritingRevision,
+  type SerializedWritingRevision,
+} from "../writing-revisions/writing-revision.service.js";
+import {
+  GRADING_CLAIM_TTL_MS,
+  GradingClaimModel,
+  type GradingClaimKind,
+} from "./grading-claim.model.js";
+import {
+  WritingReviewModel,
+  type ITaskGrade,
+  type Task1Criteria,
+  type Task1CriteriaComments,
+  type Task2Criteria,
+  type Task2CriteriaComments,
+} from "./writing-review.model.js";
 import type { GradeWritingBody } from "./grading.validation.js";
 
 export { assertTeacherOwnsAttempt, canTeacherGradeAttempt };
+
+export interface ActiveGradingClaimSummary {
+  teacherId: string;
+  teacherName: string;
+  claimedAt: Date;
+  expiresAt: Date;
+}
+
+export interface GradingClaimDto {
+  attemptId: string;
+  kind: GradingClaimKind;
+  teacherId: string;
+  teacherName: string;
+  claimedAt: Date;
+  expiresAt: Date;
+}
 
 export interface PendingWritingSubmission {
   attemptId: string;
@@ -42,6 +94,7 @@ export interface PendingWritingSubmission {
   examTitle: string;
   submittedAt: Date | null;
   hasSuspiciousActivity: boolean;
+  activeClaim?: ActiveGradingClaimSummary | null;
 }
 
 export interface PendingWritingResult {
@@ -68,6 +121,16 @@ export interface PendingWritingOptions {
   examId?: string;
   search?: string;
   suspicious?: "true" | "false";
+  excludeClaimed?: "true" | "false";
+}
+
+export interface AiWritingFeedbackSummary {
+  status: "queued" | "running" | "succeeded" | "failed";
+  overallWritingScore?: number;
+  tasks: IAiWritingTaskFeedback[];
+  errorMessage?: string;
+  runCount: number;
+  updatedAt: Date;
 }
 
 export interface AttemptGradingView {
@@ -92,16 +155,24 @@ export interface AttemptGradingView {
     }>;
   };
   existingReview?: {
-    task1?: ITaskGrade<Task1Criteria>;
-    task2?: ITaskGrade<Task2Criteria>;
+    task1?: ITaskGrade<Task1Criteria, Task1CriteriaComments>;
+    task2?: ITaskGrade<Task2Criteria, Task2CriteriaComments>;
     errorTags?: string[];
     generalFeedback?: string;
   } | null;
+  claim?: (GradingClaimDto & { heldByMe: boolean }) | null;
   adjacentPending?: {
     prevId: string | null;
     nextId: string | null;
     remainingCount: number;
   };
+  writingOutlines?: WritingOutlineDto[];
+  writingTelemetry?: WritingTelemetryDto[];
+  revision?: {
+    task1?: SerializedWritingRevision;
+    task2?: SerializedWritingRevision;
+  };
+  aiFeedback?: AiWritingFeedbackSummary | null;
 }
 
 export interface GradeWritingResult {
@@ -185,9 +256,16 @@ interface PendingMatchContext {
 async function resolvePendingMatchContext(
   teacherId: string,
   role: string,
-  options: PendingWritingOptions = {}
+  options: PendingWritingOptions = {},
+  teacherMode?: TeacherMode
 ): Promise<PendingMatchContext> {
   let classStudentIds: Types.ObjectId[] | undefined;
+
+  const graderScope =
+    role === "teacher" && teacherMode === "grader"
+      ? await resolveGraderScope(teacherId)
+      : null;
+  const isGrader = graderScope?.mode === "grader";
 
   if (options.classId) {
     if (!/^[0-9a-fA-F]{24}$/.test(options.classId)) {
@@ -202,7 +280,17 @@ async function resolvePendingMatchContext(
     if (!cls) {
       throw new NotFoundError("Lớp học không tồn tại.");
     }
-    if (role !== "admin" && cls.teacherId.toString() !== teacherId) {
+    if (isGrader) {
+      const inGraderClasses = graderScope.classIds.some(
+        (id) => id.toString() === options.classId
+      );
+      if (!inGraderClasses) {
+        throw new ForbiddenError(
+          "FORBIDDEN",
+          "Bạn không có quyền xem bài nộp của lớp học này."
+        );
+      }
+    } else if (role !== "admin" && cls.teacherId.toString() !== teacherId) {
       throw new ForbiddenError(
         "FORBIDDEN",
         "Bạn không có quyền xem bài nộp của lớp học này."
@@ -214,6 +302,10 @@ async function resolvePendingMatchContext(
     if (classStudentIds.length === 0) {
       return { matchFilter: null, writingExamMap: new Map() };
     }
+  }
+
+  if (isGrader && (!graderScope.canGradeWriting || graderScope.studentIds.length === 0)) {
+    return { matchFilter: null, writingExamMap: new Map() };
   }
 
   if (options.examId && !/^[0-9a-fA-F]{24}$/.test(options.examId)) {
@@ -250,7 +342,9 @@ async function resolvePendingMatchContext(
     andClauses.push({ studentId: { $in: classStudentIds } });
   }
 
-  if (role !== "admin") {
+  if (isGrader) {
+    andClauses.push({ studentId: { $in: graderScope.studentIds } });
+  } else if (role !== "admin") {
     const teacherExamIds = writingExams
       .filter((exam) => String(exam.createdBy) === String(teacherId))
       .map((exam) => exam._id);
@@ -314,9 +408,15 @@ async function resolvePendingMatchContext(
 
 async function getPendingWritingQueueIds(
   teacherId: string,
-  role: string
+  role: string,
+  teacherMode?: TeacherMode
 ): Promise<string[]> {
-  const { matchFilter } = await resolvePendingMatchContext(teacherId, role);
+  const { matchFilter } = await resolvePendingMatchContext(
+    teacherId,
+    role,
+    {},
+    teacherMode
+  );
   if (!matchFilter) {
     return [];
   }
@@ -348,12 +448,14 @@ async function getPendingWritingQueueIds(
 export async function getPendingWritingSubmissions(
   teacherId: string,
   role: string,
-  options: PendingWritingOptions = {}
+  options: PendingWritingOptions = {},
+  teacherMode?: TeacherMode
 ): Promise<PendingWritingResult> {
   const { matchFilter, writingExamMap } = await resolvePendingMatchContext(
     teacherId,
     role,
-    options
+    options,
+    teacherMode
   );
 
   if (!matchFilter) {
@@ -388,6 +490,35 @@ export async function getPendingWritingSubmissions(
     }
   );
 
+  const now = new Date();
+  const excludeClaimed = options.excludeClaimed === "true";
+  const claimStages: mongoose.PipelineStage[] = excludeClaimed
+    ? [
+        {
+          $lookup: {
+            from: GradingClaimModel.collection.name,
+            let: { aid: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ["$attemptId", "$$aid"] },
+                      { $eq: ["$kind", "writing"] },
+                      { $gt: ["$expiresAt", now] },
+                    ],
+                  },
+                },
+              },
+              { $limit: 1 },
+            ],
+            as: "_activeClaims",
+          },
+        },
+        { $match: { _activeClaims: { $size: 0 } } },
+      ]
+    : [];
+
   const [aggResult] = await AttemptModel.aggregate<{
     metadata: Array<{ totalPending: number }>;
     items: Array<{
@@ -408,6 +539,7 @@ export async function getPendingWritingSubmissions(
       },
     },
     { $match: { _reviews: { $size: 0 } } },
+    ...claimStages,
     {
       $facet: {
         metadata: [{ $count: "totalPending" }],
@@ -416,17 +548,43 @@ export async function getPendingWritingSubmissions(
     },
   ]);
 
+  const rawItems = aggResult?.items ?? [];
   const totalPending = aggResult?.metadata?.[0]?.totalPending ?? 0;
-  const items: PendingWritingSubmission[] = (aggResult?.items ?? []).map(
-    (attempt) => ({
-      attemptId: attempt._id.toString(),
-      studentName: attempt.student?.fullName ?? "",
-      studentEmail: attempt.student?.email ?? "",
-      examTitle: writingExamMap.get(String(attempt.examId))?.title ?? "",
-      submittedAt: attempt.submittedAt ?? null,
-      hasSuspiciousActivity: Boolean(attempt.suspicious),
+
+  const claimsByAttemptId = new Map<string, ActiveGradingClaimSummary>();
+  if (!excludeClaimed && rawItems.length > 0) {
+    const activeClaims = (await GradingClaimModel.find({
+      attemptId: { $in: rawItems.map((item) => item._id) },
+      kind: "writing",
+      expiresAt: { $gt: now },
     })
-  );
+      .select("attemptId teacherId teacherName claimedAt expiresAt")
+      .lean()) as unknown as Array<{
+      attemptId: Types.ObjectId;
+      teacherId: Types.ObjectId;
+      teacherName: string;
+      claimedAt: Date;
+      expiresAt: Date;
+    }>;
+    for (const c of activeClaims) {
+      claimsByAttemptId.set(c.attemptId.toString(), {
+        teacherId: c.teacherId.toString(),
+        teacherName: c.teacherName,
+        claimedAt: c.claimedAt,
+        expiresAt: c.expiresAt,
+      });
+    }
+  }
+
+  const items: PendingWritingSubmission[] = rawItems.map((attempt) => ({
+    attemptId: attempt._id.toString(),
+    studentName: attempt.student?.fullName ?? "",
+    studentEmail: attempt.student?.email ?? "",
+    examTitle: writingExamMap.get(String(attempt.examId))?.title ?? "",
+    submittedAt: attempt.submittedAt ?? null,
+    hasSuspiciousActivity: Boolean(attempt.suspicious),
+    activeClaim: claimsByAttemptId.get(attempt._id.toString()) ?? null,
+  }));
 
   return { items, totalPending };
 }
@@ -434,7 +592,8 @@ export async function getPendingWritingSubmissions(
 export async function getAttemptForGrading(
   attemptId: string,
   teacherId: string,
-  role: string
+  role: string,
+  teacherMode?: TeacherMode
 ): Promise<AttemptGradingView> {
   const attempt = await AttemptModel.findById(attemptId)
     .populate([
@@ -451,7 +610,11 @@ export async function getAttemptForGrading(
     throw new BadRequestError("EXAM_NOT_SUBMITTED", "Bài thi chưa được nộp.");
   }
 
-  assertTeacherOwnsAttempt(attempt, teacherId, role);
+  await assertCanGradeAttempt(
+    attempt,
+    { id: teacherId, role, teacherMode: teacherMode ?? "full" },
+    "writing"
+  );
 
   const exam = attempt.examId as unknown as PopulatedGradingExam | null;
   const student = attempt.studentId as unknown as PopulatedStudentSummary | null;
@@ -658,10 +821,37 @@ export async function getAttemptForGrading(
     }));
 
   const assignment = attempt.assignmentId as unknown as { classId?: Types.ObjectId } | null;
-  const [existingReviewDoc, pendingIds, studentContext] = await Promise.all([
+  const now = new Date();
+  const dbReady = mongoose.connection.readyState === 1;
+  const [
+    existingReviewDoc,
+    pendingIds,
+    studentContext,
+    activeClaimDoc,
+    revisionDocs,
+    aiFeedbackDoc,
+  ] = await Promise.all([
     WritingReviewModel.findOne({ attemptId: attempt._id }).lean(),
-    getPendingWritingQueueIds(teacherId, role),
-    student?._id ? getStudentWritingContext(student, attempt._id, assignment?.classId, teacherId, role) : undefined,
+    getPendingWritingQueueIds(teacherId, role, teacherMode),
+    student?._id
+      ? getStudentWritingContext(
+          student,
+          attempt._id,
+          assignment?.classId,
+          teacherId,
+          role,
+          teacherMode
+        )
+      : undefined,
+    GradingClaimModel.findOne({
+      attemptId: attempt._id,
+      kind: "writing",
+      expiresAt: { $gt: now },
+    }).lean(),
+    dbReady ? WritingRevisionModel.find({ attemptId: attempt._id }).lean() : Promise.resolve([]),
+    dbReady
+      ? AiWritingFeedbackModel.findOne({ attemptId: attempt._id }).lean()
+      : Promise.resolve(null),
   ]);
 
   const existingReview = existingReviewDoc
@@ -674,6 +864,9 @@ export async function getAttemptForGrading(
                 ...(existingReviewDoc.task1.comment !== undefined
                   ? { comment: existingReviewDoc.task1.comment }
                   : {}),
+                ...(existingReviewDoc.task1.criteriaComments
+                  ? { criteriaComments: existingReviewDoc.task1.criteriaComments }
+                  : {}),
               },
             }
           : {}),
@@ -685,6 +878,9 @@ export async function getAttemptForGrading(
                 ...(existingReviewDoc.task2.comment !== undefined
                   ? { comment: existingReviewDoc.task2.comment }
                   : {}),
+                ...(existingReviewDoc.task2.criteriaComments
+                  ? { criteriaComments: existingReviewDoc.task2.criteriaComments }
+                  : {}),
               },
             }
           : {}),
@@ -692,6 +888,18 @@ export async function getAttemptForGrading(
         ...(existingReviewDoc.generalFeedback !== undefined
           ? { generalFeedback: existingReviewDoc.generalFeedback }
           : {}),
+      }
+    : null;
+
+  const claim = activeClaimDoc
+    ? {
+        attemptId: activeClaimDoc.attemptId.toString(),
+        kind: activeClaimDoc.kind,
+        teacherId: activeClaimDoc.teacherId.toString(),
+        teacherName: activeClaimDoc.teacherName,
+        claimedAt: activeClaimDoc.claimedAt,
+        expiresAt: activeClaimDoc.expiresAt,
+        heldByMe: activeClaimDoc.teacherId.toString() === teacherId,
       }
     : null;
 
@@ -711,6 +919,27 @@ export async function getAttemptForGrading(
           remainingCount: pendingIds.length,
         };
 
+  const rev1 = revisionDocs.find((r) => r.task === 1);
+  const rev2 = revisionDocs.find((r) => r.task === 2);
+  const revision = {
+    ...(rev1 ? { task1: serializeWritingRevision(rev1) } : {}),
+    ...(rev2 ? { task2: serializeWritingRevision(rev2) } : {}),
+  };
+  const aiFeedback: AiWritingFeedbackSummary | null = aiFeedbackDoc
+    ? {
+        status: aiFeedbackDoc.status,
+        ...(aiFeedbackDoc.overallWritingScore !== undefined
+          ? { overallWritingScore: aiFeedbackDoc.overallWritingScore }
+          : {}),
+        tasks: aiFeedbackDoc.tasks ?? [],
+        ...(aiFeedbackDoc.errorMessage !== undefined
+          ? { errorMessage: aiFeedbackDoc.errorMessage }
+          : {}),
+        runCount: aiFeedbackDoc.runCount,
+        updatedAt: aiFeedbackDoc.updatedAt,
+      }
+    : null;
+
   return {
     attemptId: attempt._id.toString(),
     student: {
@@ -727,24 +956,83 @@ export async function getAttemptForGrading(
     studentContext,
     suspicious: Boolean(attempt.suspicious),
     existingReview,
+    claim,
     adjacentPending,
+    writingOutlines: (attempt.writingOutlines ?? []).map(serializeWritingOutline),
+    writingTelemetry: (attempt.writingTelemetry ?? []).map((t) => ({
+      questionId: t.questionId.toString(),
+      activeWritingMs: t.activeWritingMs,
+      ...(t.firstInputAt ? { firstInputAt: t.firstInputAt } : {}),
+      ...(t.lastInputAt ? { lastInputAt: t.lastInputAt } : {}),
+      ...(t.keystrokes !== undefined ? { keystrokes: t.keystrokes } : {}),
+      ...(t.blockedPasteCount !== undefined ? { blockedPasteCount: t.blockedPasteCount } : {}),
+      ...(t.suspectedInsertCount !== undefined
+        ? { suspectedInsertCount: t.suspectedInsertCount }
+        : {}),
+      ...(t.structuredModeMs !== undefined ? { structuredModeMs: t.structuredModeMs } : {}),
+    })),
+    revision,
+    aiFeedback,
   };
 }
 
 async function getStudentWritingContext(
-  student: PopulatedStudentSummary, attemptId: Types.ObjectId, classId: Types.ObjectId | undefined,
-  teacherId: string, role: string
+  student: PopulatedStudentSummary,
+  attemptId: Types.ObjectId,
+  classId: Types.ObjectId | undefined,
+  teacherId: string,
+  role: string,
+  teacherMode?: TeacherMode
 ): Promise<NonNullable<AttemptGradingView["studentContext"]>> {
-  const [cls, reviews] = await Promise.all([
-    ClassModel.findOne({
+  const graderScope =
+    role === "teacher" && teacherMode === "grader"
+      ? await resolveGraderScope(teacherId)
+      : null;
+  const isGrader = graderScope?.mode === "grader";
+
+  let classPromise: Promise<{ name?: string } | null>;
+  if (isGrader) {
+    if (graderScope.classIds.length === 0) {
+      classPromise = Promise.resolve(null);
+    } else {
+      const inAssignedClass =
+        classId &&
+        graderScope.classIds.some((id) => id.toString() === classId.toString());
+      const query = inAssignedClass
+        ? { _id: classId }
+        : {
+            _id: { $in: graderScope.classIds },
+            students: student._id,
+            status: { $ne: "archived" as const },
+          };
+      classPromise = ClassModel.findOne(query)
+        .select("name")
+        .lean() as Promise<{ name?: string } | null>;
+    }
+  } else {
+    classPromise = ClassModel.findOne({
       ...(classId ? { _id: classId } : { students: student._id, status: { $ne: "archived" } }),
       ...(role === "teacher" ? { teacherId } : {}),
-    }).select("name").lean(),
+    })
+      .select("name")
+      .lean() as Promise<{ name?: string } | null>;
+  }
+
+  const [cls, reviews] = await Promise.all([
+    classPromise,
     WritingReviewModel.find({
-      studentId: student._id, attemptId: { $ne: attemptId }, ...(role === "teacher" ? { teacherId } : {}),
-    }).sort({ updatedAt: -1, _id: -1 }).limit(3).populate({
-      path: "attemptId", select: "submittedAt examId", populate: { path: "examId", select: "title" },
-    }).lean(),
+      studentId: student._id,
+      attemptId: { $ne: attemptId },
+      ...(role === "teacher" && !isGrader ? { teacherId } : {}),
+    })
+      .sort({ updatedAt: -1, _id: -1 })
+      .limit(3)
+      .populate({
+        path: "attemptId",
+        select: "submittedAt examId",
+        populate: { path: "examId", select: "title" },
+      })
+      .lean(),
   ]);
   return {
     targetBand: student.targetBand ?? null,
@@ -765,12 +1053,13 @@ async function getStudentWritingContext(
 export async function gradeWriting(
   data: GradeWritingBody,
   teacherId: string,
-  role: string
+  role: string,
+  teacherMode?: TeacherMode
 ): Promise<GradeWritingResult> {
   const attempt = await AttemptModel.findById(data.attemptId)
     .populate([
-      { path: "examId", select: "createdBy kind scoringMode durationMinutes" },
-      { path: "assignmentId", select: "teacherId" },
+      { path: "examId", select: "createdBy kind purpose scoringMode durationMinutes" },
+      { path: "assignmentId", select: "teacherId classId" },
     ]);
 
   if (!attempt) {
@@ -781,7 +1070,23 @@ export async function gradeWriting(
     throw new BadRequestError("EXAM_NOT_SUBMITTED", "Bài thi chưa được nộp.");
   }
 
-  assertTeacherOwnsAttempt(attempt, teacherId, role);
+  await assertCanGradeAttempt(
+    attempt,
+    { id: teacherId, role, teacherMode: teacherMode ?? "full" },
+    "writing"
+  );
+
+  const activeClaim = await GradingClaimModel.findOne({
+    attemptId: attempt._id,
+    kind: "writing",
+    expiresAt: { $gt: new Date() },
+  }).lean();
+  if (activeClaim && activeClaim.teacherId.toString() !== teacherId) {
+    throw new ConflictError(
+      "CONFLICT",
+      `Bài làm đang được chấm bởi ${activeClaim.teacherName}.`
+    );
+  }
 
   const existing = await WritingReviewModel.findOne({ attemptId: attempt._id }).lean();
   const effTask1 = data.task1 ?? existing?.task1;
@@ -810,10 +1115,32 @@ export async function gradeWriting(
     setFields.generalFeedback = data.generalFeedback;
   }
   if (data.task1) {
-    setFields.task1 = { ...existing?.task1, ...data.task1 };
+    const mergedCriteriaComments =
+      existing?.task1?.criteriaComments || data.task1.criteriaComments
+        ? {
+            ...(existing?.task1?.criteriaComments ?? {}),
+            ...(data.task1.criteriaComments ?? {}),
+          }
+        : undefined;
+    setFields.task1 = {
+      ...existing?.task1,
+      ...data.task1,
+      ...(mergedCriteriaComments ? { criteriaComments: mergedCriteriaComments } : {}),
+    };
   }
   if (data.task2) {
-    setFields.task2 = { ...existing?.task2, ...data.task2 };
+    const mergedCriteriaComments =
+      existing?.task2?.criteriaComments || data.task2.criteriaComments
+        ? {
+            ...(existing?.task2?.criteriaComments ?? {}),
+            ...(data.task2.criteriaComments ?? {}),
+          }
+        : undefined;
+    setFields.task2 = {
+      ...existing?.task2,
+      ...data.task2,
+      ...(mergedCriteriaComments ? { criteriaComments: mergedCriteriaComments } : {}),
+    };
   }
   if (data.errorTags !== undefined) setFields.errorTags = [...new Set(data.errorTags)];
 
@@ -827,8 +1154,16 @@ export async function gradeWriting(
     throw new NotFoundError("Không thể lưu đánh giá Writing.");
   }
 
+  if (mongoose.connection.readyState === 1) {
+    await WritingRevisionModel.updateMany(
+      { attemptId: attempt._id },
+      { $set: { publishedToStudent: true } }
+    );
+  }
+
   const exam = attempt.examId as unknown as {
     kind?: string;
+    purpose?: string;
     scoringMode?: string;
     durationMinutes?: number;
   } | null;
@@ -843,8 +1178,29 @@ export async function gradeWriting(
     listening: attempt.scores.listeningBand,
     reading: attempt.scores.readingBand,
     writing: overallWritingScore,
+    speaking: attempt.scores.speakingBand,
   });
   await attempt.save();
+  const isPlacement =
+    (attempt.examPurpose ?? exam?.purpose ?? "standard") === "placement";
+  if (isPlacement) {
+    const syncedAt = new Date();
+    await Promise.all([
+      upsertEntranceMilestone(attempt.studentId, {
+        writing: overallWritingScore,
+        ...(attempt.submittedAt ? { testDateIfUnset: attempt.submittedAt } : {}),
+      }),
+      PlacementResultModel.updateOne(
+        { attemptId: attempt._id },
+        {
+          $set: {
+            "estimatedBands.writing": overallWritingScore,
+            syncedToEntranceMilestoneAt: syncedAt,
+          },
+        }
+      ),
+    ]);
+  }
   if (!isRaw) {
     const durationMinutes =
       exam?.durationMinutes ??
@@ -859,7 +1215,7 @@ export async function gradeWriting(
   }
   void touchUserLastActive(teacherId);
 
-  const pendingIds = await getPendingWritingQueueIds(teacherId, role);
+  const pendingIds = await getPendingWritingQueueIds(teacherId, role, teacherMode);
   const nextPendingAttemptId =
     pendingIds.find((id) => id !== attempt._id.toString()) ?? null;
 
@@ -877,5 +1233,784 @@ export async function gradeWriting(
     overallWritingScore,
     attemptOverallBand: attempt.scores.overallBand ?? overallWritingScore,
     nextPendingAttemptId,
+  };
+}
+
+function serializeGradingClaim(doc: {
+  attemptId: Types.ObjectId;
+  kind: GradingClaimKind;
+  teacherId: Types.ObjectId;
+  teacherName: string;
+  claimedAt: Date;
+  expiresAt: Date;
+}): GradingClaimDto {
+  return {
+    attemptId: doc.attemptId.toString(),
+    kind: doc.kind,
+    teacherId: doc.teacherId.toString(),
+    teacherName: doc.teacherName,
+    claimedAt: doc.claimedAt,
+    expiresAt: doc.expiresAt,
+  };
+}
+
+export async function acquireOrRefreshClaim(
+  attemptId: string,
+  kind: GradingClaimKind,
+  user: { id: string; role: string; teacherMode?: TeacherMode }
+): Promise<{ claim: GradingClaimDto; heldByMe: boolean }> {
+  if (!mongoose.isValidObjectId(attemptId)) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID bài làm không hợp lệ.");
+  }
+
+  const attempt = await AttemptModel.findById(attemptId).populate([
+    { path: "examId", select: "createdBy" },
+    { path: "assignmentId", select: "teacherId classId" },
+  ]);
+
+  if (!attempt) {
+    throw new NotFoundError("Bài làm không tồn tại.");
+  }
+
+  if (attempt.status !== "submitted" && attempt.status !== "expired") {
+    throw new BadRequestError("EXAM_NOT_SUBMITTED", "Bài thi chưa được nộp.");
+  }
+
+  await assertCanGradeAttempt(
+    attempt,
+    { id: user.id, role: user.role, teacherMode: user.teacherMode ?? "full" },
+    kind
+  );
+
+  const userDoc = (await UserModel.findById(user.id)
+    .select("fullName email")
+    .lean()) as unknown as { fullName?: string; email?: string } | null;
+  const teacherName =
+    userDoc?.fullName?.trim() || userDoc?.email?.trim() || "Giáo viên";
+
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + GRADING_CLAIM_TTL_MS);
+  const attemptObjId = new mongoose.Types.ObjectId(attemptId);
+  const teacherObjId = new mongoose.Types.ObjectId(user.id);
+
+  const ownRefreshed = await GradingClaimModel.findOneAndUpdate(
+    {
+      attemptId: attemptObjId,
+      kind,
+      teacherId: teacherObjId,
+      expiresAt: { $gt: now },
+    },
+    { $set: { expiresAt, teacherName } },
+    { returnDocument: "after" }
+  ).lean();
+
+  if (ownRefreshed) {
+    return { claim: serializeGradingClaim(ownRefreshed), heldByMe: true };
+  }
+
+  const acquiredExpired = await GradingClaimModel.findOneAndUpdate(
+    {
+      attemptId: attemptObjId,
+      kind,
+      expiresAt: { $lte: now },
+    },
+    { $set: { teacherId: teacherObjId, teacherName, claimedAt: now, expiresAt } },
+    { returnDocument: "after" }
+  ).lean();
+
+  if (acquiredExpired) {
+    return { claim: serializeGradingClaim(acquiredExpired), heldByMe: true };
+  }
+
+  const existingActive = await GradingClaimModel.findOne({
+    attemptId: attemptObjId,
+    kind,
+    expiresAt: { $gt: now },
+  }).lean();
+
+  if (existingActive) {
+    return {
+      claim: serializeGradingClaim(existingActive),
+      heldByMe: existingActive.teacherId.toString() === user.id,
+    };
+  }
+
+  try {
+    const created = await GradingClaimModel.create({
+      attemptId: attemptObjId,
+      kind,
+      teacherId: teacherObjId,
+      teacherName,
+      claimedAt: now,
+      expiresAt,
+    });
+    return {
+      claim: serializeGradingClaim(created.toObject()),
+      heldByMe: true,
+    };
+  } catch (err) {
+    const mongoCode = (err as { code?: number })?.code;
+    if (mongoCode === 11000) {
+      const winner = await GradingClaimModel.findOne({
+        attemptId: attemptObjId,
+        kind,
+      }).lean();
+      if (winner) {
+        return {
+          claim: serializeGradingClaim(winner),
+          heldByMe: winner.teacherId.toString() === user.id,
+        };
+      }
+    }
+    throw err;
+  }
+}
+
+export async function releaseClaim(
+  attemptId: string,
+  kind: GradingClaimKind,
+  user: { id: string; role: string }
+): Promise<{ released: true }> {
+  if (!mongoose.isValidObjectId(attemptId)) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID bài làm không hợp lệ.");
+  }
+
+  const existing = await GradingClaimModel.findOne({
+    attemptId: new mongoose.Types.ObjectId(attemptId),
+    kind,
+  }).lean();
+
+  if (!existing || existing.expiresAt <= new Date()) {
+    throw new NotFoundError("Không tìm thấy khóa chấm bài.");
+  }
+
+  if (existing.teacherId.toString() !== user.id && user.role !== "admin") {
+    throw new ForbiddenError(
+      "FORBIDDEN",
+      "Bạn không có quyền giải phóng khóa chấm bài của giáo viên khác."
+    );
+  }
+
+  await GradingClaimModel.deleteOne({ _id: existing._id });
+  return { released: true };
+}
+
+export interface PendingSpeakingSubmission {
+  attemptId: string;
+  studentName: string;
+  studentEmail: string;
+  examTitle: string;
+  submittedAt: Date | null;
+  questionCount: number;
+  hasSuspiciousActivity: boolean;
+  activeClaim?: ActiveGradingClaimSummary | null;
+}
+
+export interface PendingSpeakingResult {
+  items: PendingSpeakingSubmission[];
+  totalPending: number;
+}
+
+export interface SpeakingGradingQuestionItem {
+  questionId: string;
+  questionNumber: number;
+  prompt: string;
+  promptDoc?: RichDocValue | null;
+  cueCard?: string;
+  bulletPoints?: string[];
+  recording: {
+    id: string;
+    mediaId: string;
+    url: string | null;
+    durationMs: number;
+    speechActivity: Array<{ start: number; end: number }>;
+  } | null;
+}
+
+export interface SpeakingAttemptGradingView {
+  attemptId: string;
+  student: {
+    id: string;
+    fullName: string;
+  };
+  examTitle?: string;
+  examKind: "mock" | "practice";
+  submittedAt?: Date | null;
+  parts: Array<{
+    part: number;
+    title: string;
+    questions: SpeakingGradingQuestionItem[];
+  }>;
+  existingEvaluation: ReturnType<typeof serializeSpeakingEvaluation> | null;
+  aiFeedback: Record<string, unknown> | null;
+  claim: (GradingClaimDto & { heldByMe: boolean }) | null;
+  adjacentPending: {
+    prevId: string | null;
+    nextId: string | null;
+    remainingCount: number;
+  };
+}
+
+interface SpeakingExamRef {
+  _id: Types.ObjectId;
+  title?: string;
+  kind?: string;
+  createdBy?: Types.ObjectId;
+  sections?: Array<{
+    skill?: string;
+    part?: number;
+    title?: string;
+    questionGroups?: Array<{
+      config?: Record<string, unknown>;
+      questions?: Array<{
+        _id: Types.ObjectId;
+        questionNumber?: number;
+        prompt?: string;
+        promptDoc?: RichDocValue | null;
+      }>;
+    }>;
+  }>;
+}
+
+async function resolvePendingSpeakingMatchContext(
+  teacherId: string,
+  role: string,
+  options: PendingWritingOptions = {},
+  teacherMode?: TeacherMode
+): Promise<{
+  matchFilter: Record<string, unknown> | null;
+  speakingExamMap: Map<string, SpeakingExamRef>;
+}> {
+  let classStudentIds: Types.ObjectId[] | undefined;
+
+  const graderScope =
+    role === "teacher" && teacherMode === "grader"
+      ? await resolveGraderScope(teacherId)
+      : null;
+  const isGrader = graderScope?.mode === "grader";
+
+  if (options.classId) {
+    if (!/^[0-9a-fA-F]{24}$/.test(options.classId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID lớp học không hợp lệ.");
+    }
+    const cls = (await ClassModel.findById(options.classId)
+      .select("teacherId students")
+      .lean()) as unknown as {
+      teacherId: Types.ObjectId;
+      students?: Types.ObjectId[];
+    } | null;
+    if (!cls) {
+      throw new NotFoundError("Lớp học không tồn tại.");
+    }
+    if (isGrader) {
+      const inGraderClasses = graderScope.classIds.some(
+        (id) => id.toString() === options.classId
+      );
+      if (!inGraderClasses) {
+        throw new ForbiddenError(
+          "FORBIDDEN",
+          "Bạn không có quyền xem bài nộp của lớp học này."
+        );
+      }
+    } else if (role !== "admin" && cls.teacherId.toString() !== teacherId) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Bạn không có quyền xem bài nộp của lớp học này."
+      );
+    }
+    classStudentIds = (cls.students ?? []).map(
+      (id) => new mongoose.Types.ObjectId(String(id))
+    );
+    if (classStudentIds.length === 0) {
+      return { matchFilter: null, speakingExamMap: new Map() };
+    }
+  }
+
+  if (isGrader && (!graderScope.canGradeSpeaking || graderScope.studentIds.length === 0)) {
+    return { matchFilter: null, speakingExamMap: new Map() };
+  }
+
+  if (options.examId && !/^[0-9a-fA-F]{24}$/.test(options.examId)) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
+  }
+
+  const speakingExams = (await ExamModel.find({
+    "sections.skill": "speaking",
+    $or: [{ kind: "mock" }, { kind: { $exists: false } }],
+  })
+    .select("_id title kind createdBy sections.skill sections.questionGroups.questions._id")
+    .lean()) as unknown as SpeakingExamRef[];
+
+  const speakingExamMap = new Map(
+    speakingExams.map((exam) => [String(exam._id), exam])
+  );
+  const speakingExamObjectIds = speakingExams.map((exam) => exam._id);
+
+  if (speakingExamObjectIds.length === 0) {
+    return { matchFilter: null, speakingExamMap };
+  }
+
+  const andClauses: Record<string, unknown>[] = [
+    { status: { $in: ["submitted", "expired"] } },
+    { $or: [{ examKind: "mock" }, { examKind: { $exists: false } }] },
+  ];
+
+  if (options.examId) {
+    if (!speakingExamMap.has(options.examId)) {
+      return { matchFilter: null, speakingExamMap };
+    }
+    andClauses.push({ examId: new mongoose.Types.ObjectId(options.examId) });
+  } else {
+    andClauses.push({ examId: { $in: speakingExamObjectIds } });
+  }
+
+  if (classStudentIds) {
+    andClauses.push({ studentId: { $in: classStudentIds } });
+  }
+
+  if (isGrader) {
+    andClauses.push({ studentId: { $in: graderScope.studentIds } });
+  } else if (role !== "admin") {
+    const teacherExamIds = speakingExams
+      .filter((exam) => String(exam.createdBy) === String(teacherId))
+      .map((exam) => exam._id);
+
+    const teacherAssignments = (await AssignmentModel.find({
+      teacherId,
+      examId: { $in: speakingExamObjectIds },
+    })
+      .select("_id")
+      .lean()) as unknown as Array<{ _id: Types.ObjectId }>;
+    const teacherAssignmentIds = teacherAssignments.map((a) => a._id);
+
+    const scopeOr: Array<Record<string, unknown>> = [];
+    if (teacherExamIds.length > 0) {
+      scopeOr.push({ examId: { $in: teacherExamIds } });
+    }
+    if (teacherAssignmentIds.length > 0) {
+      scopeOr.push({ assignmentId: { $in: teacherAssignmentIds } });
+    }
+
+    if (scopeOr.length === 0) {
+      return { matchFilter: null, speakingExamMap };
+    }
+
+    andClauses.push({ $or: scopeOr });
+  }
+
+  if (options.suspicious === "true") {
+    andClauses.push({ suspicious: true });
+  } else if (options.suspicious === "false") {
+    andClauses.push({ suspicious: { $ne: true } });
+  }
+
+  if (options.search && options.search.trim().length > 0) {
+    const regex = new RegExp(escapeRegExp(options.search.trim()), "i");
+    const matchedUsers = (await UserModel.find({
+      $or: [{ fullName: regex }, { email: regex }],
+    })
+      .select("_id")
+      .lean()) as unknown as Array<{ _id: Types.ObjectId }>;
+    const userIds = matchedUsers.map((u) => u._id);
+    const matchingExamIds = speakingExams
+      .filter((exam) => regex.test(exam.title ?? ""))
+      .map((exam) => exam._id);
+
+    if (userIds.length === 0 && matchingExamIds.length === 0) {
+      return { matchFilter: null, speakingExamMap };
+    }
+
+    andClauses.push({
+      $or: [
+        ...(userIds.length > 0 ? [{ studentId: { $in: userIds } }] : []),
+        ...(matchingExamIds.length > 0 ? [{ examId: { $in: matchingExamIds } }] : []),
+      ],
+    });
+  }
+
+  const matchFilter = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
+  return { matchFilter, speakingExamMap };
+}
+
+async function getPendingSpeakingQueueIds(
+  teacherId: string,
+  role: string,
+  teacherMode?: TeacherMode
+): Promise<string[]> {
+  const { matchFilter } = await resolvePendingSpeakingMatchContext(
+    teacherId,
+    role,
+    {},
+    teacherMode
+  );
+  if (!matchFilter) {
+    return [];
+  }
+
+  const rows = await AttemptModel.aggregate<{ _id: Types.ObjectId }>([
+    { $match: matchFilter },
+    {
+      $lookup: {
+        from: SpeakingEvaluationModel.collection.name,
+        localField: "_id",
+        foreignField: "attemptId",
+        as: "_evaluations",
+      },
+    },
+    { $match: { _evaluations: { $size: 0 } } },
+    { $sort: { submittedAt: 1, _id: 1 } },
+    { $project: { _id: 1 } },
+  ]);
+
+  return rows.map((row) => row._id.toString());
+}
+
+export async function getPendingSpeakingSubmissions(
+  teacherId: string,
+  role: string,
+  options: PendingWritingOptions = {},
+  teacherMode?: TeacherMode
+): Promise<PendingSpeakingResult> {
+  const { matchFilter, speakingExamMap } = await resolvePendingSpeakingMatchContext(
+    teacherId,
+    role,
+    options,
+    teacherMode
+  );
+
+  if (!matchFilter) {
+    return { items: [], totalPending: 0 };
+  }
+
+  const itemsPipeline: mongoose.PipelineStage.FacetPipelineStage[] = [
+    { $sort: { submittedAt: 1, _id: 1 } },
+  ];
+  if (options.page !== undefined || options.limit !== undefined) {
+    const page = Math.max(1, options.page ?? 1);
+    const limit = Math.max(1, options.limit ?? 20);
+    itemsPipeline.push({ $skip: (page - 1) * limit }, { $limit: limit });
+  }
+  itemsPipeline.push(
+    {
+      $lookup: {
+        from: UserModel.collection.name,
+        localField: "studentId",
+        foreignField: "_id",
+        as: "_student",
+      },
+    },
+    {
+      $project: {
+        _id: 1,
+        examId: 1,
+        submittedAt: 1,
+        suspicious: 1,
+        student: { $arrayElemAt: ["$_student", 0] },
+      },
+    }
+  );
+
+  const now = new Date();
+  const excludeClaimed = options.excludeClaimed === "true";
+  const claimStages: mongoose.PipelineStage[] = excludeClaimed
+    ? [
+        {
+          $lookup: {
+            from: GradingClaimModel.collection.name,
+            let: { aid: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ["$attemptId", "$$aid"] },
+                      { $eq: ["$kind", "speaking"] },
+                      { $gt: ["$expiresAt", now] },
+                    ],
+                  },
+                },
+              },
+              { $limit: 1 },
+            ],
+            as: "_activeClaims",
+          },
+        },
+        { $match: { _activeClaims: { $size: 0 } } },
+      ]
+    : [];
+
+  const [aggResult] = await AttemptModel.aggregate<{
+    metadata: Array<{ totalPending: number }>;
+    items: Array<{
+      _id: Types.ObjectId;
+      examId: Types.ObjectId;
+      submittedAt?: Date | null;
+      suspicious?: boolean;
+      student?: { fullName?: string; email?: string } | null;
+    }>;
+  }>([
+    { $match: matchFilter },
+    {
+      $lookup: {
+        from: SpeakingEvaluationModel.collection.name,
+        localField: "_id",
+        foreignField: "attemptId",
+        as: "_evaluations",
+      },
+    },
+    { $match: { _evaluations: { $size: 0 } } },
+    ...claimStages,
+    {
+      $facet: {
+        metadata: [{ $count: "totalPending" }],
+        items: itemsPipeline,
+      },
+    },
+  ]);
+
+  const rawItems = aggResult?.items ?? [];
+  const totalPending = aggResult?.metadata?.[0]?.totalPending ?? 0;
+
+  const claimsByAttemptId = new Map<string, ActiveGradingClaimSummary>();
+  if (!excludeClaimed && rawItems.length > 0) {
+    const activeClaims = (await GradingClaimModel.find({
+      attemptId: { $in: rawItems.map((item) => item._id) },
+      kind: "speaking",
+      expiresAt: { $gt: now },
+    })
+      .select("attemptId teacherId teacherName claimedAt expiresAt")
+      .lean()) as unknown as Array<{
+      attemptId: Types.ObjectId;
+      teacherId: Types.ObjectId;
+      teacherName: string;
+      claimedAt: Date;
+      expiresAt: Date;
+    }>;
+    for (const c of activeClaims) {
+      claimsByAttemptId.set(c.attemptId.toString(), {
+        teacherId: c.teacherId.toString(),
+        teacherName: c.teacherName,
+        claimedAt: c.claimedAt,
+        expiresAt: c.expiresAt,
+      });
+    }
+  }
+
+  const items: PendingSpeakingSubmission[] = rawItems.map((attempt) => {
+    const exam = speakingExamMap.get(String(attempt.examId));
+    const questionCount = (exam?.sections ?? [])
+      .filter((s) => s.skill === "speaking")
+      .reduce(
+        (sum, s) =>
+          sum +
+          (s.questionGroups ?? []).reduce(
+            (gSum, g) => gSum + (g.questions?.length ?? 0),
+            0
+          ),
+        0
+      );
+    return {
+      attemptId: attempt._id.toString(),
+      studentName: attempt.student?.fullName ?? "",
+      studentEmail: attempt.student?.email ?? "",
+      examTitle: exam?.title ?? "",
+      submittedAt: attempt.submittedAt ?? null,
+      questionCount,
+      hasSuspiciousActivity: Boolean(attempt.suspicious),
+      activeClaim: claimsByAttemptId.get(attempt._id.toString()) ?? null,
+    };
+  });
+
+  return { items, totalPending };
+}
+
+export async function getSpeakingAttemptForGrading(
+  attemptId: string,
+  teacherId: string,
+  role: string,
+  teacherMode?: TeacherMode
+): Promise<SpeakingAttemptGradingView> {
+  if (!mongoose.isValidObjectId(attemptId)) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID bài làm không hợp lệ.");
+  }
+
+  const attempt = await AttemptModel.findById(attemptId).populate([
+    { path: "examId", select: "title kind createdBy sections" },
+    { path: "assignmentId", select: "teacherId classId" },
+    { path: "studentId", select: "fullName targetBand examDate" },
+  ]);
+
+  if (!attempt) {
+    throw new NotFoundError("Bài làm không tồn tại.");
+  }
+
+  if (attempt.status !== "submitted" && attempt.status !== "expired") {
+    throw new BadRequestError("EXAM_NOT_SUBMITTED", "Bài thi chưa được nộp.");
+  }
+
+  await assertCanGradeAttempt(
+    attempt,
+    { id: teacherId, role, teacherMode: teacherMode ?? "full" },
+    "speaking"
+  );
+
+  const exam = attempt.examId as unknown as SpeakingExamRef | null;
+  const student = attempt.studentId as unknown as PopulatedStudentSummary | null;
+  const now = new Date();
+  const dbReady = mongoose.connection.readyState === 1;
+
+  const [recordings, existingEvaluationDoc, activeClaimDoc, pendingIds, aiFeedbackDoc] =
+    await Promise.all([
+      SpeakingRecordingModel.find({
+        attemptId: attempt._id,
+        status: "uploaded",
+      })
+        .sort({ part: 1, questionId: 1, take: -1 })
+        .lean(),
+      SpeakingEvaluationModel.findOne({ attemptId: attempt._id }).lean(),
+      GradingClaimModel.findOne({
+        attemptId: attempt._id,
+        kind: "speaking",
+        expiresAt: { $gt: now },
+      }).lean(),
+      getPendingSpeakingQueueIds(teacherId, role, teacherMode),
+      dbReady
+        ? mongoose.connection
+            .collection("aispeakingfeedbacks")
+            .findOne({ attemptId: attempt._id })
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+  const recByQuestion = new Map<
+    string,
+    {
+      _id: Types.ObjectId;
+      mediaId: Types.ObjectId;
+      durationMs?: number;
+      speechActivity?: Array<{ start: number; end: number }>;
+      isSelected?: boolean;
+    }
+  >();
+  for (const rec of recordings) {
+    const qId = rec.questionId.toString();
+    const prev = recByQuestion.get(qId);
+    if (!prev || (!prev.isSelected && rec.isSelected)) {
+      recByQuestion.set(qId, rec);
+    }
+  }
+
+  const mediaIds = [
+    ...new Set([...recByQuestion.values()].map((r) => r.mediaId.toString())),
+  ];
+  const mediaDocs =
+    mediaIds.length > 0
+      ? ((await MediaModel.find({
+          _id: { $in: mediaIds.map((id) => new mongoose.Types.ObjectId(id)) },
+        })
+          .select("key")
+          .lean()) as unknown as Array<{ _id: Types.ObjectId; key?: string }>)
+      : [];
+  const keyByMediaId = new Map(
+    mediaDocs.map((m) => [m._id.toString(), m.key ?? ""])
+  );
+  const urlByMediaId = new Map<string, string | null>();
+  await Promise.all(
+    [...keyByMediaId.entries()].map(async ([mId, key]) => {
+      urlByMediaId.set(
+        mId,
+        key ? await presignGetObject(key, DEFAULT_MEDIA_PRESIGN_TTL_SECONDS) : null
+      );
+    })
+  );
+
+  const parts = (exam?.sections ?? [])
+    .filter((s) => s.skill === "speaking")
+    .sort((a, b) => (a.part ?? 0) - (b.part ?? 0))
+    .map((section) => {
+      const questions: SpeakingGradingQuestionItem[] = [];
+      for (const group of section.questionGroups ?? []) {
+        const cueCard =
+          typeof group.config?.cueCard === "string"
+            ? group.config.cueCard
+            : undefined;
+        const bulletPoints = Array.isArray(group.config?.bulletPoints)
+          ? (group.config.bulletPoints as unknown[]).filter(
+              (b): b is string => typeof b === "string"
+            )
+          : undefined;
+        for (const q of group.questions ?? []) {
+          const qId = q._id.toString();
+          const rec = recByQuestion.get(qId);
+          questions.push({
+            questionId: qId,
+            questionNumber: q.questionNumber ?? questions.length + 1,
+            prompt: q.prompt ?? "",
+            ...(q.promptDoc ? { promptDoc: q.promptDoc } : {}),
+            ...(cueCard ? { cueCard } : {}),
+            ...(bulletPoints && bulletPoints.length > 0 ? { bulletPoints } : {}),
+            recording: rec
+              ? {
+                  id: rec._id.toString(),
+                  mediaId: rec.mediaId.toString(),
+                  url: urlByMediaId.get(rec.mediaId.toString()) ?? null,
+                  durationMs: rec.durationMs ?? 0,
+                  speechActivity: rec.speechActivity ?? [],
+                }
+              : null,
+          });
+        }
+      }
+      return {
+        part: section.part ?? 1,
+        title: section.title ?? `Part ${section.part ?? 1}`,
+        questions,
+      };
+    });
+
+  const claim = activeClaimDoc
+    ? {
+        attemptId: activeClaimDoc.attemptId.toString(),
+        kind: activeClaimDoc.kind,
+        teacherId: activeClaimDoc.teacherId.toString(),
+        teacherName: activeClaimDoc.teacherName,
+        claimedAt: activeClaimDoc.claimedAt,
+        expiresAt: activeClaimDoc.expiresAt,
+        heldByMe: activeClaimDoc.teacherId.toString() === teacherId,
+      }
+    : null;
+
+  const currentIdx = pendingIds.indexOf(attempt._id.toString());
+  const adjacentPending =
+    currentIdx >= 0
+      ? {
+          prevId: currentIdx > 0 ? pendingIds[currentIdx - 1] : null,
+          nextId: currentIdx < pendingIds.length - 1 ? pendingIds[currentIdx + 1] : null,
+          remainingCount: pendingIds.length,
+        }
+      : {
+          prevId: null,
+          nextId: pendingIds[0] ?? null,
+          remainingCount: pendingIds.length,
+        };
+
+  return {
+    attemptId: attempt._id.toString(),
+    student: {
+      id: student?._id?.toString() ?? attempt.studentId?.toString() ?? "",
+      fullName: student?.fullName ?? "Tài khoản đã xoá",
+    },
+    examTitle: exam?.title,
+    examKind: ((attempt.examKind ?? exam?.kind ?? "mock") === "practice"
+      ? "practice"
+      : "mock") as "mock" | "practice",
+    submittedAt: attempt.submittedAt ?? null,
+    parts,
+    existingEvaluation: existingEvaluationDoc
+      ? serializeSpeakingEvaluation(existingEvaluationDoc)
+      : null,
+    aiFeedback: (aiFeedbackDoc as Record<string, unknown> | null) ?? null,
+    claim,
+    adjacentPending,
   };
 }

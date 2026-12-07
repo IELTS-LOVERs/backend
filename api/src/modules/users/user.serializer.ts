@@ -1,5 +1,27 @@
-import type { IMilestoneTestEntry, IUser } from "../users/user.model.js";
+import type { IMilestoneTestEntry, ITeacherProfile, IUser, TeacherMode } from "../users/user.model.js";
 import { computeExamDeadlineMeta } from "./student-tracking.util.js";
+
+export interface SafeTeacherProfile {
+  mode: TeacherMode;
+  assignedClassIds: string[];
+  assignedStudentIds: string[];
+  canGradeWriting: boolean;
+  canGradeSpeaking: boolean;
+  canGradePaidRequests: boolean;
+  updatedAt: Date | null;
+}
+
+export function serializeTeacherProfile(profile?: ITeacherProfile | null): SafeTeacherProfile {
+  return {
+    mode: profile?.mode === "grader" ? "grader" : "full",
+    assignedClassIds: (profile?.assignedClassIds ?? []).map((id) => id.toString()),
+    assignedStudentIds: (profile?.assignedStudentIds ?? []).map((id) => id.toString()),
+    canGradeWriting: profile?.canGradeWriting ?? true,
+    canGradeSpeaking: profile?.canGradeSpeaking ?? true,
+    canGradePaidRequests: profile?.canGradePaidRequests ?? false,
+    updatedAt: profile?.updatedAt ?? null,
+  };
+}
 
 export function serializeMilestoneTests(entries?: IMilestoneTestEntry[] | null) {
   return (entries ?? []).map((entry) => ({
@@ -30,6 +52,9 @@ export function toSafeUser(user: IUser) {
     daysToExam: examMeta.daysToExam,
     isExamWithinTwoMonths: examMeta.isExamWithinTwoMonths,
     role: user.role,
+    ...(user.role === "teacher"
+      ? { teacherProfile: serializeTeacherProfile(user.teacherProfile) }
+      : {}),
     targetBand: user.targetBand ?? null,
     examDate: user.examDate ?? null,
     status: user.status,

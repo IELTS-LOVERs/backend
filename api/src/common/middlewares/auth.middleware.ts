@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { env } from "../../config/env.js";
 import { UnauthorizedError } from "../errors/AppError.js";
-import { UserModel } from "../../modules/users/user.model.js";
+import { UserModel, type TeacherMode } from "../../modules/users/user.model.js";
 import { isSingleDeviceRole } from "../../modules/auth/auth.policy.js";
 
 export interface AccessTokenPayload {
@@ -12,6 +12,7 @@ export interface AccessTokenPayload {
   tokenVersion?: number;
   type?: "access";
   sid?: string;
+  tm?: TeacherMode;
 }
 
 /** The authenticated principal attached by {@link authenticate}. */
@@ -38,6 +39,8 @@ export interface CachedAuthUser {
   tokenVersion?: number;
   role: string;
   email: string;
+  teacherMode?: TeacherMode;
+  explicitTeacherMode?: TeacherMode;
   activeSessionId?: string | null;
   cachedAt: number;
 }
@@ -143,7 +146,7 @@ export async function authenticate(
 
     if (!userState) {
       const user = await UserModel.findById(payload.sub).select(
-        "status accountTier tokenVersion role email activeSessionId"
+        "status accountTier tokenVersion role email activeSessionId teacherProfile"
       );
 
       if (!user) {
@@ -152,6 +155,11 @@ export async function authenticate(
         return;
       }
 
+      const explicitTeacherMode: TeacherMode | undefined =
+        user.role === "teacher" ? user.teacherProfile?.mode : undefined;
+      const teacherMode: TeacherMode | undefined =
+        user.role === "teacher" ? (explicitTeacherMode ?? "full") : undefined;
+
       userState = {
         id: user._id.toString(),
         status: user.status,
@@ -159,6 +167,8 @@ export async function authenticate(
         tokenVersion: user.tokenVersion,
         role: user.role,
         email: user.email,
+        ...(teacherMode !== undefined ? { teacherMode } : {}),
+        ...(explicitTeacherMode !== undefined ? { explicitTeacherMode } : {}),
         activeSessionId: user.activeSessionId,
         cachedAt: now,
       };
@@ -205,6 +215,9 @@ export async function authenticate(
       role: userState.role,
       email: userState.email,
       accountTier: userState.accountTier ?? "free",
+      ...(userState.explicitTeacherMode !== undefined
+        ? { teacherMode: userState.explicitTeacherMode }
+        : {}),
     };
     next();
   } catch (error) {

@@ -3,13 +3,14 @@ import {
   QuestionGroupConfigObjectSchema,
   QuestionGroupConfigSchema,
   QuestionGroupTypeEnum,
-  RichDocSchema,
+  SpeakingSupportSchema,
 } from "../exams/exam.validation.js";
+import { RichDocSchema } from "../rich-text/rich-doc.validation.js";
 
 const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
 const objectIdSchema = z.string().regex(OBJECT_ID_REGEX, "ID không hợp lệ");
 
-const SkillEnum = z.enum(["listening", "reading", "writing"]);
+const SkillEnum = z.enum(["listening", "reading", "writing", "speaking"]);
 
 /** One answer slot inside a bank Question Group. */
 const BankQuestionItemSchema = z.object({
@@ -18,7 +19,9 @@ const BankQuestionItemSchema = z.object({
   acceptedAnswers: z.array(z.string()).default([]),
   points: z.number().int("Điểm phải là số nguyên").min(1).max(10).default(1),
   explanation: z.string().optional(),
+  explanationDoc: RichDocSchema.optional().nullable(),
   mediaIds: z.array(objectIdSchema).default([]),
+  speakingSupport: SpeakingSupportSchema.optional().nullable(),
 });
 
 /**

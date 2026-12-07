@@ -1,0 +1,510 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import mongoose from "mongoose";
+import { connectDB, disconnectDB } from "../config/database.js";
+
+export interface UpgradeIndexSpec {
+  collection: string;
+  name: string;
+  key: Record<string, 1 | -1>;
+  options: {
+    unique?: boolean;
+    sparse?: boolean;
+    partialFilterExpression?: Record<string, unknown>;
+    expireAfterSeconds?: number;
+    background?: boolean;
+  };
+}
+
+export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
+  {
+    collection: "lessonprogresses",
+    name: "attemptId_1_unique",
+    key: { attemptId: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "lessonprogresses",
+    name: "studentId_1_updatedAt_-1",
+    key: { studentId: 1, updatedAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "exams",
+    name: "richMediaIds_1",
+    key: { richMediaIds: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "exams",
+    name: "kind_1_status_1_topicTags_1",
+    key: { kind: 1, status: 1, topicTags: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "exams",
+    name: "kind_1_status_1_stats.submittedAttemptCount_-1",
+    key: { kind: 1, status: 1, "stats.submittedAttemptCount": -1 },
+    options: { background: true },
+  },
+  {
+    collection: "exams",
+    name: "curriculum.collectionName_1_curriculum.orderIndex_1",
+    key: { "curriculum.collectionName": 1, "curriculum.orderIndex": 1 },
+    options: { background: true },
+  },
+  {
+    collection: "dictionarylexicons",
+    name: "dir_1_key_1_unique",
+    key: { dir: 1, key: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "dictionarylexicons",
+    name: "dir_1_forms_1",
+    key: { dir: 1, forms: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "dictionarycaches",
+    name: "dir_1_key_1_kind_1_contextHash_1_unique",
+    key: { dir: 1, key: 1, kind: 1, contextHash: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "dictionarycaches",
+    name: "expiresAt_1_ttl",
+    key: { expiresAt: 1 },
+    options: { expireAfterSeconds: 0, background: true },
+  },
+  {
+    collection: "uservocabularies",
+    name: "userId_1_key_1_unique",
+    key: { userId: 1, key: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "uservocabularies",
+    name: "userId_1_archivedAt_1_srs.nextReviewAt_1",
+    key: { userId: 1, archivedAt: 1, "srs.nextReviewAt": 1 },
+    options: { background: true },
+  },
+  {
+    collection: "uservocabularies",
+    name: "userId_1_status_1",
+    key: { userId: 1, status: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "uservocabularies",
+    name: "userId_1_tags_1",
+    key: { userId: 1, tags: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "uservocabularies",
+    name: "userId_1_createdAt_-1",
+    key: { userId: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "uservocabularies",
+    name: "audioMediaId_1_sparse",
+    key: { audioMediaId: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
+    collection: "uservocabularies",
+    name: "imageMediaId_1_sparse",
+    key: { imageMediaId: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
+    collection: "vocabularyreviewlogs",
+    name: "userId_1_clientReviewId_1_unique",
+    key: { userId: 1, clientReviewId: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "vocabularyreviewlogs",
+    name: "userId_1_reviewedAt_-1",
+    key: { userId: 1, reviewedAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "vocabularyreviewlogs",
+    name: "reviewedAt_1_ttl_365d",
+    key: { reviewedAt: 1 },
+    options: { expireAfterSeconds: 365 * 86400, background: true },
+  },
+  {
+    collection: "writingrevisions",
+    name: "attemptId_1_task_1_unique",
+    key: { attemptId: 1, task: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "writingrevisions",
+    name: "studentId_1_attemptId_1",
+    key: { studentId: 1, attemptId: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "aiwritingfeedbacks",
+    name: "attemptId_1_unique",
+    key: { attemptId: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "aiwritingfeedbacks",
+    name: "studentId_1_createdAt_-1",
+    key: { studentId: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "aiwritingfeedbacks",
+    name: "jobId_1_sparse",
+    key: { jobId: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
+    collection: "aispeakingfeedbacks",
+    name: "attemptId_1_unique",
+    key: { attemptId: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "aispeakingfeedbacks",
+    name: "studentId_1_createdAt_-1",
+    key: { studentId: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "aispeakingfeedbacks",
+    name: "jobId_1_sparse",
+    key: { jobId: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
+    collection: "speakingrecordings",
+    name: "attemptId_1_questionId_1_take_-1",
+    key: { attemptId: 1, questionId: 1, take: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "speakingrecordings",
+    name: "attemptId_1_questionId_1_isSelected_1_unique",
+    key: { attemptId: 1, questionId: 1, isSelected: 1 },
+    options: {
+      unique: true,
+      partialFilterExpression: { isSelected: true },
+      background: true,
+    },
+  },
+  {
+    collection: "speakingrecordings",
+    name: "status_1_createdAt_1",
+    key: { status: 1, createdAt: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "speakingevaluations",
+    name: "attemptId_1_unique",
+    key: { attemptId: 1 },
+    options: {
+      unique: true,
+      partialFilterExpression: { attemptId: { $exists: true } },
+      background: true,
+    },
+  },
+  {
+    collection: "exam_import_jobs",
+    name: "createdBy_1_createdAt_-1",
+    key: { createdBy: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "exam_import_jobs",
+    name: "status_1_updatedAt_1",
+    key: { status: 1, updatedAt: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "exam_import_jobs",
+    name: "updatedAt_1_failed_ttl",
+    key: { updatedAt: 1 },
+    options: {
+      expireAfterSeconds: 30 * 24 * 3600,
+      partialFilterExpression: { status: "failed" },
+      background: true,
+    },
+  },
+  {
+    collection: "exams",
+    name: "purpose_1_status_1_createdAt_-1",
+    key: { purpose: 1, status: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "placementinvitations",
+    name: "studentId_1_status_1",
+    key: { studentId: 1, status: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "placementinvitations",
+    name: "studentId_1_active_unique",
+    key: { studentId: 1 },
+    options: {
+      unique: true,
+      partialFilterExpression: { status: { $in: ["assigned", "in_progress"] } },
+      background: true,
+    },
+  },
+  {
+    collection: "placementinvitations",
+    name: "examId_1_status_1_createdAt_-1",
+    key: { examId: 1, status: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "placementinvitations",
+    name: "assignedBy_1_createdAt_-1",
+    key: { assignedBy: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "placementresults",
+    name: "attemptId_1_unique",
+    key: { attemptId: 1 },
+    options: { unique: true, background: true },
+  },
+  {
+    collection: "placementresults",
+    name: "userId_1_createdAt_-1",
+    key: { userId: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "practiceplans",
+    name: "userId_1_active_unique",
+    key: { userId: 1 },
+    options: {
+      unique: true,
+      partialFilterExpression: { status: "active" },
+      background: true,
+    },
+  },
+  {
+    collection: "practiceplans",
+    name: "userId_1_createdAt_-1",
+    key: { userId: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "discussioncomments",
+    name: "examId_1_rootId_1_isPinned_-1_upvoteCount_-1_createdAt_-1",
+    key: { examId: 1, rootId: 1, isPinned: -1, upvoteCount: -1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "discussioncomments",
+    name: "examId_1_isPinned_-1_createdAt_-1",
+    key: { examId: 1, isPinned: -1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "discussioncomments",
+    name: "examId_1_upvoteCount_-1",
+    key: { examId: 1, upvoteCount: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "discussioncomments",
+    name: "rootId_1_createdAt_1",
+    key: { rootId: 1, createdAt: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "discussioncomments",
+    name: "authorId_1_createdAt_-1",
+    key: { authorId: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "discussioncomments",
+    name: "examId_1_status_1_replyCount_1",
+    key: { examId: 1, status: 1, replyCount: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "discussionvotes",
+    name: "commentId_1_userId_1_unique",
+    key: { commentId: 1, userId: 1 },
+    options: { unique: true, background: true },
+  },
+];
+
+export interface EnsureUpgradeIndexesResult {
+  checked: number;
+  created: number;
+  skipped: number;
+  details: Array<{
+    collection: string;
+    name: string;
+    action: "created" | "would_create" | "skipped";
+  }>;
+}
+
+interface ExistingIndexDoc {
+  name?: string;
+  key?: Record<string, unknown>;
+  unique?: boolean;
+  sparse?: boolean;
+  partialFilterExpression?: Record<string, unknown>;
+  expireAfterSeconds?: number;
+}
+
+function sameKeySpec(
+  existingKey: Record<string, unknown> | undefined,
+  targetKey: Record<string, 1 | -1>
+): boolean {
+  if (!existingKey) return false;
+  const existingEntries = Object.entries(existingKey);
+  const targetEntries = Object.entries(targetKey);
+  if (existingEntries.length !== targetEntries.length) return false;
+  return existingEntries.every(
+    ([k, v], index) => k === targetEntries[index][0] && v === targetEntries[index][1]
+  );
+}
+
+async function assertNoDuplicateKeys(
+  col: ReturnType<typeof mongoose.connection.collection>,
+  spec: UpgradeIndexSpec
+): Promise<void> {
+  if (!spec.options.unique || typeof col.aggregate !== "function") {
+    return;
+  }
+  const matchFilter: Record<string, unknown> = spec.options.partialFilterExpression
+    ? { ...spec.options.partialFilterExpression }
+    : spec.options.sparse
+      ? Object.fromEntries(
+          Object.keys(spec.key).map((k) => [k, { $ne: null }])
+        )
+      : {};
+  const groupId = Object.fromEntries(
+    Object.keys(spec.key).map((k) => [k, `$${k}`])
+  );
+  const pipeline: Record<string, unknown>[] = [];
+  if (Object.keys(matchFilter).length > 0) {
+    pipeline.push({ $match: matchFilter });
+  }
+  pipeline.push(
+    { $group: { _id: groupId, count: { $sum: 1 } } },
+    { $match: { count: { $gt: 1 } } },
+    { $limit: 1 }
+  );
+  const dupes = await col.aggregate(pipeline).toArray();
+  if (dupes.length > 0) {
+    throw new Error(
+      `[ensure-upgrade-indexes] Phát hiện dữ liệu trùng lặp cho unique index ${spec.collection}.${spec.name}`
+    );
+  }
+}
+
+export async function runEnsureUpgradeIndexes(
+  dryRun = false
+): Promise<EnsureUpgradeIndexesResult> {
+  console.log(`[ensure-upgrade-indexes] Bắt đầu đồng bộ index (dryRun=${dryRun})...`);
+
+  const existingByCollection = new Map<string, ExistingIndexDoc[]>();
+  const details: EnsureUpgradeIndexesResult["details"] = [];
+  let created = 0;
+  let skipped = 0;
+
+  for (const spec of UPGRADE_INDEX_SPECS) {
+    const col = mongoose.connection.collection(spec.collection);
+
+    if (!existingByCollection.has(spec.collection)) {
+      const indexes = await col
+        .indexes()
+        .catch(() => [] as ExistingIndexDoc[]);
+      existingByCollection.set(spec.collection, indexes as ExistingIndexDoc[]);
+    }
+
+    const existing = existingByCollection.get(spec.collection) ?? [];
+    const alreadyExists = existing.some(
+      (idx) =>
+        sameKeySpec(idx.key, spec.key) &&
+        Boolean(idx.unique) === Boolean(spec.options.unique) &&
+        Boolean(idx.sparse) === Boolean(spec.options.sparse) &&
+        JSON.stringify(idx.partialFilterExpression ?? null) ===
+          JSON.stringify(spec.options.partialFilterExpression ?? null) &&
+        idx.expireAfterSeconds === spec.options.expireAfterSeconds
+    );
+
+    if (alreadyExists) {
+      skipped += 1;
+      details.push({
+        collection: spec.collection,
+        name: spec.name,
+        action: "skipped",
+      });
+      continue;
+    }
+
+    if (!dryRun) {
+      await assertNoDuplicateKeys(col, spec);
+      await col.createIndex(spec.key, spec.options);
+      details.push({
+        collection: spec.collection,
+        name: spec.name,
+        action: "created",
+      });
+    } else {
+      details.push({
+        collection: spec.collection,
+        name: spec.name,
+        action: "would_create",
+      });
+    }
+    created += 1;
+  }
+
+  console.log(
+    `[ensure-upgrade-indexes] Hoàn tất: ${created} ${dryRun ? "sẽ tạo" : "đã tạo"}, ${skipped} bỏ qua (tổng: ${UPGRADE_INDEX_SPECS.length}).`
+  );
+
+  return {
+    checked: UPGRADE_INDEX_SPECS.length,
+    created,
+    skipped,
+    details,
+  };
+}
+
+async function main(): Promise<void> {
+  const isDryRun =
+    process.argv.includes("--dry-run") ||
+    process.argv.includes("--dryRun") ||
+    process.env.npm_config_dry_run === "true";
+
+  await connectDB();
+  try {
+    await runEnsureUpgradeIndexes(isDryRun);
+  } finally {
+    await disconnectDB();
+  }
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  fileURLToPath(import.meta.url).toLowerCase() ===
+    path.resolve(process.argv[1]).toLowerCase();
+
+if (isDirectRun) {
+  main().catch((error) => {
+    console.error("[ensure-upgrade-indexes] Thất bại:", error);
+    process.exit(1);
+  });
+}

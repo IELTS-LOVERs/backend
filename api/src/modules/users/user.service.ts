@@ -10,6 +10,10 @@ import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { logger } from "../../common/utils/logger.js";
 import { invalidateAuthUserCache } from "../../common/middlewares/auth.middleware.js";
 import {
+  invalidateGraderScopeCache,
+  resolveGraderScope,
+} from "../../common/utils/grader-scope.util.js";
+import {
   assertTeacherCanManageStudent,
   getTeacherStudentScope,
 } from "../../common/utils/student-access.js";
@@ -27,7 +31,9 @@ import {
   UserModel,
   type AccountTier,
   type IMilestoneTestEntry,
+  type ITeacherProfile,
   type IUser,
+  type TeacherMode,
   type UserStatus,
 } from "./user.model.js";
 import type {
@@ -37,6 +43,7 @@ import type {
   ListUsersQuery,
   UpdateProfileBody,
   UpdateStudentTrackingBody,
+  UpdateTeacherProfileBody,
 } from "./user.validation.js";
 
 export {
@@ -54,6 +61,7 @@ const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
 export interface ActorContext {
   id: string;
   role: string;
+  teacherMode?: TeacherMode;
 }
 
 export async function attachAvatarUrls(users: IUser[]): Promise<IUser[]> {
@@ -345,8 +353,36 @@ export async function listRegisteredStudents(
     }
   }
 
-  if (actor?.role === "teacher" && !filters.forClassPicker) {
-    const scope = await getTeacherStudentScope(actor.id);
+  let graderClassIds: mongoose.Types.ObjectId[] | undefined;
+
+  if (actor?.role === "teacher" && actor.teacherMode === "grader") {
+    if (filters.unassigned || filters.status === "pending" || filters.forClassPicker) {
+      return {
+        students: [],
+        page: filters.page,
+        limit: filters.limit,
+        total: 0,
+        totalPages: 1,
+        upcomingExamCount: 0,
+      };
+    }
+
+    const graderScope = await resolveGraderScope(actor.id);
+    if (graderScope.studentIds.length === 0) {
+      return {
+        students: [],
+        page: filters.page,
+        limit: filters.limit,
+        total: 0,
+        totalPages: 1,
+        upcomingExamCount: 0,
+      };
+    }
+
+    graderClassIds = graderScope.classIds;
+    andConditions.push({ _id: { $in: graderScope.studentIds } });
+  } else if (actor?.role === "teacher" && !filters.forClassPicker) {
+    const scope = await getTeacherStudentScope(actor.id, actor.teacherMode);
     const excludedIds = [
       ...scope.allEnrolledStudentIds,
       ...scope.foreignAssignedStudentIds,
@@ -420,7 +456,11 @@ export async function listRegisteredStudents(
 
   const userIds = users.map((user) => user._id.toString());
   const [classesByStudent, , warningCounts] = await Promise.all([
-    getClassesByStudent(userIds, filters.forClassPicker ? undefined : actor),
+    getClassesByStudent(
+      userIds,
+      filters.forClassPicker ? undefined : actor,
+      graderClassIds
+    ),
     attachAvatarUrls(users),
     getWarningCountsByStudent(userIds),
   ]);
@@ -445,7 +485,8 @@ export async function listRegisteredStudents(
 /** Gom lớp của từng học sinh trong một truy vấn (tránh N+1). */
 async function getClassesByStudent(
   studentIds: string[],
-  actor?: ActorContext
+  actor?: ActorContext,
+  graderClassIds?: mongoose.Types.ObjectId[]
 ): Promise<Map<string, StudentClassRef[]>> {
   const result = new Map<string, StudentClassRef[]>();
   const validIds = studentIds.filter((id) => mongoose.isValidObjectId(id));
@@ -454,7 +495,12 @@ async function getClassesByStudent(
   const classFilter: Record<string, unknown> = {
     students: { $in: validIds.map((id) => new mongoose.Types.ObjectId(id)) },
   };
-  if (actor?.role === "teacher" && mongoose.isValidObjectId(actor.id)) {
+  if (actor?.role === "teacher" && actor.teacherMode === "grader") {
+    if (!graderClassIds || graderClassIds.length === 0) {
+      return result;
+    }
+    classFilter._id = { $in: graderClassIds };
+  } else if (actor?.role === "teacher" && mongoose.isValidObjectId(actor.id)) {
     classFilter.teacherId = new mongoose.Types.ObjectId(actor.id);
   }
 
@@ -542,6 +588,7 @@ export async function approveUser(
       { _id: targetClass._id },
       { $addToSet: { students: user._id } }
     );
+    invalidateGraderScopeCache();
     user.pendingClassCode = undefined;
   }
 
@@ -758,6 +805,7 @@ export async function deleteUser(
   ]);
 
   invalidateAuthUserCache(userId);
+  invalidateGraderScopeCache();
   logger.info("users.deleted", { userId, deletedBy: actor.id, role: user.role });
 }
 
@@ -779,4 +827,195 @@ export async function revokeSessions(userId: string): Promise<void> {
   invalidateAuthUserCache(userId);
 
   logger.info("auth.admin_revoke_sessions", { userId });
+}
+
+export interface TeacherProfileDetail {
+  mode: TeacherMode;
+  assignedClassIds: string[];
+  assignedStudentIds: string[];
+  assignedClasses: Array<{
+    id: string;
+    name: string;
+    code: string;
+    teacherName: string | null;
+  }>;
+  assignedStudents: Array<{
+    id: string;
+    fullName: string;
+    email: string;
+  }>;
+  canGradeWriting: boolean;
+  canGradeSpeaking: boolean;
+  canGradePaidRequests: boolean;
+  updatedAt: Date | null;
+}
+
+export async function getTeacherProfile(targetUserId: string): Promise<TeacherProfileDetail> {
+  if (!OBJECT_ID_REGEX.test(targetUserId)) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID người dùng không hợp lệ.");
+  }
+
+  const user = await UserModel.findById(targetUserId)
+    .select("role fullName email teacherProfile")
+    .lean<{
+      _id: mongoose.Types.ObjectId;
+      role: string;
+      fullName: string;
+      email: string;
+      teacherProfile?: ITeacherProfile;
+    } | null>();
+
+  if (!user) {
+    throw new NotFoundError("Người dùng không tồn tại.");
+  }
+
+  if (user.role !== "teacher") {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      "Chỉ tài khoản giáo viên mới có cấu hình phân quyền chấm bài."
+    );
+  }
+
+  const profile = user.teacherProfile;
+  const classIds = (profile?.assignedClassIds ?? []).map((id) => new mongoose.Types.ObjectId(id));
+  const studentIds = (profile?.assignedStudentIds ?? []).map((id) => new mongoose.Types.ObjectId(id));
+
+  const [classes, students] = await Promise.all([
+    classIds.length > 0
+      ? ClassModel.find({ _id: { $in: classIds } })
+          .select("_id name code teacherId")
+          .populate("teacherId", "fullName")
+          .lean<
+            Array<{
+              _id: mongoose.Types.ObjectId;
+              name: string;
+              code: string;
+              teacherId?: { fullName?: string } | mongoose.Types.ObjectId | null;
+            }>
+          >()
+      : Promise.resolve([]),
+    studentIds.length > 0
+      ? UserModel.find({ _id: { $in: studentIds }, role: "student" })
+          .select("_id fullName email")
+          .lean<
+            Array<{
+              _id: mongoose.Types.ObjectId;
+              fullName: string;
+              email: string;
+            }>
+          >()
+      : Promise.resolve([]),
+  ]);
+
+  return {
+    mode: profile?.mode === "grader" ? "grader" : "full",
+    assignedClassIds: classIds.map((id) => id.toString()),
+    assignedStudentIds: studentIds.map((id) => id.toString()),
+    assignedClasses: classes.map((cls) => {
+      const teacherRef = cls.teacherId;
+      const teacherName =
+        teacherRef && typeof teacherRef === "object" && "fullName" in teacherRef
+          ? (teacherRef.fullName ?? null)
+          : null;
+      return {
+        id: cls._id.toString(),
+        name: cls.name,
+        code: cls.code,
+        teacherName,
+      };
+    }),
+    assignedStudents: students.map((stu) => ({
+      id: stu._id.toString(),
+      fullName: stu.fullName,
+      email: stu.email,
+    })),
+    canGradeWriting: profile?.canGradeWriting ?? true,
+    canGradeSpeaking: profile?.canGradeSpeaking ?? true,
+    canGradePaidRequests: profile?.canGradePaidRequests ?? false,
+    updatedAt: profile?.updatedAt ?? null,
+  };
+}
+
+export async function updateTeacherProfile(
+  targetUserId: string,
+  body: UpdateTeacherProfileBody,
+  adminId: string
+): Promise<IUser> {
+  if (!OBJECT_ID_REGEX.test(targetUserId)) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID người dùng không hợp lệ.");
+  }
+
+  const user = await UserModel.findById(targetUserId);
+  if (!user) {
+    throw new NotFoundError("Người dùng không tồn tại.");
+  }
+
+  if (user.role !== "teacher") {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      "Chỉ tài khoản giáo viên mới có cấu hình phân quyền chấm bài."
+    );
+  }
+
+  const uniqueClassIds = Array.from(
+    new Set(
+      body.assignedClassIds !== undefined
+        ? body.assignedClassIds
+        : (user.teacherProfile?.assignedClassIds ?? []).map((id) => id.toString())
+    )
+  );
+  const uniqueStudentIds = Array.from(
+    new Set(
+      body.assignedStudentIds !== undefined
+        ? body.assignedStudentIds
+        : (user.teacherProfile?.assignedStudentIds ?? []).map((id) => id.toString())
+    )
+  );
+
+  const classObjIds = uniqueClassIds.map((id) => new mongoose.Types.ObjectId(id));
+  const studentObjIds = uniqueStudentIds.map((id) => new mongoose.Types.ObjectId(id));
+
+  if (body.assignedClassIds !== undefined && classObjIds.length > 0) {
+    const foundClasses = await ClassModel.countDocuments({ _id: { $in: classObjIds } });
+    if (foundClasses !== classObjIds.length) {
+      throw new BadRequestError("VALIDATION_ERROR", "Có lớp học được phân công không tồn tại.");
+    }
+  }
+
+  if (body.assignedStudentIds !== undefined && studentObjIds.length > 0) {
+    const foundStudents = await UserModel.countDocuments({
+      _id: { $in: studentObjIds },
+      role: "student",
+    });
+    if (foundStudents !== studentObjIds.length) {
+      throw new BadRequestError(
+        "VALIDATION_ERROR",
+        "Có học viên được phân công không tồn tại hoặc không phải học viên."
+      );
+    }
+  }
+
+  user.teacherProfile = {
+    mode: body.mode,
+    assignedClassIds: classObjIds,
+    assignedStudentIds: studentObjIds,
+    canGradeWriting: body.canGradeWriting ?? user.teacherProfile?.canGradeWriting ?? true,
+    canGradeSpeaking: body.canGradeSpeaking ?? user.teacherProfile?.canGradeSpeaking ?? true,
+    canGradePaidRequests:
+      body.canGradePaidRequests ?? user.teacherProfile?.canGradePaidRequests ?? false,
+    updatedBy: OBJECT_ID_REGEX.test(adminId) ? new mongoose.Types.ObjectId(adminId) : undefined,
+    updatedAt: new Date(),
+  };
+
+  await user.save();
+  invalidateAuthUserCache(targetUserId);
+  invalidateGraderScopeCache(targetUserId);
+
+  logger.info("users.teacher_profile_updated", {
+    targetUserId,
+    mode: user.teacherProfile.mode,
+    updatedBy: adminId,
+  });
+
+  return attachAvatarUrl(user);
 }

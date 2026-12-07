@@ -1,21 +1,26 @@
+import type { Request, Response } from "express";
 import mongoose from "mongoose";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as graderScopeUtil from "../../common/utils/grader-scope.util.js";
 import { EXAM_GRACE_PERIOD_SECONDS } from "../../config/constants.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel } from "../exams/exam.model.js";
+import { getSuspiciousReport } from "./anti-cheat.controller.js";
 import { ExamEventModel } from "./exam-event.model.js";
 import {
   evaluateSuspicious,
   computeAttemptRiskScore,
   getAttemptEvents,
   getSuspiciousAttempts,
+  getTriageAttempts,
   logEvent,
   summarizeEvents,
 } from "./anti-cheat.service.js";
 
 afterEach(() => {
+  graderScopeUtil.invalidateGraderScopeCache();
   vi.restoreAllMocks();
 });
 
@@ -260,6 +265,195 @@ describe("getSuspiciousAttempts", () => {
 
     const result = await getSuspiciousAttempts(teacherId, "teacher", 50);
     expect(result).toEqual({ items: [], total: 0 });
+  });
+
+  function spyEmptyMongooseFind(model: { find: unknown }) {
+    return vi.spyOn(model as typeof ExamModel, "find").mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    } as never);
+  }
+
+  it("isolates grader scope via resolveGraderScope and ignores previously authored exams/classes", async () => {
+    const inScopeStudentId = new mongoose.Types.ObjectId();
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      classIds: [new mongoose.Types.ObjectId()],
+      studentIds: [inScopeStudentId],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+    });
+    const examFindSpy = spyEmptyMongooseFind(ExamModel);
+    const classFindSpy = spyEmptyMongooseFind(ClassModel);
+    const assignmentFindSpy = spyEmptyMongooseFind(AssignmentModel);
+
+    let capturedQuery: Record<string, unknown> | undefined;
+    vi.spyOn(AttemptModel, "find").mockImplementationOnce((q) => {
+      capturedQuery = q as Record<string, unknown>;
+      return {
+        select: vi.fn().mockReturnThis(),
+        populate: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue([]),
+      } as never;
+    });
+
+    await getSuspiciousAttempts(teacherId, "teacher", 50, "grader");
+
+    expect(examFindSpy).not.toHaveBeenCalled();
+    expect(classFindSpy).not.toHaveBeenCalled();
+    expect(assignmentFindSpy).not.toHaveBeenCalled();
+    expect(capturedQuery?.$or).toEqual([{ studentId: { $in: [inScopeStudentId] } }]);
+  });
+
+  it("returns empty without querying attempts when grader has no assigned students", async () => {
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      classIds: [],
+      studentIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+    });
+    const examFindSpy = spyEmptyMongooseFind(ExamModel);
+    const classFindSpy = spyEmptyMongooseFind(ClassModel);
+    const assignmentFindSpy = spyEmptyMongooseFind(AssignmentModel);
+    const attemptFindSpy = vi.spyOn(AttemptModel, "find");
+
+    const result = await getSuspiciousAttempts(teacherId, "teacher", 50, "grader");
+
+    expect(examFindSpy).not.toHaveBeenCalled();
+    expect(classFindSpy).not.toHaveBeenCalled();
+    expect(assignmentFindSpy).not.toHaveBeenCalled();
+    expect(result).toEqual({ items: [], total: 0 });
+    expect(attemptFindSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("getTriageAttempts & getSuspiciousReport grader scope isolation", () => {
+  const teacherId = new mongoose.Types.ObjectId().toString();
+
+  function spyEmptyMongooseFind(model: { find: unknown }) {
+    return vi.spyOn(model as typeof ExamModel, "find").mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    } as never);
+  }
+
+  it("getTriageAttempts scopes grader strictly to resolveGraderScope.studentIds and never leaks authored exams", async () => {
+    const inScopeStudentId = new mongoose.Types.ObjectId();
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      classIds: [new mongoose.Types.ObjectId()],
+      studentIds: [inScopeStudentId],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+    });
+    const examFindSpy = spyEmptyMongooseFind(ExamModel);
+    spyEmptyMongooseFind(ClassModel);
+    spyEmptyMongooseFind(AssignmentModel);
+
+    let capturedFilter: { $and?: Array<Record<string, unknown>> } | undefined;
+    vi.spyOn(AttemptModel, "find").mockImplementationOnce((q) => {
+      capturedFilter = q as { $and?: Array<Record<string, unknown>> };
+      return {
+        select: vi.fn().mockReturnThis(),
+        populate: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([]),
+      } as never;
+    });
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(AttemptModel, "aggregate").mockResolvedValueOnce([] as never);
+
+    const res = await getTriageAttempts(teacherId, "teacher", { limit: 20 }, "grader");
+
+    expect(examFindSpy).not.toHaveBeenCalled();
+    expect(capturedFilter?.$and).toEqual(
+      expect.arrayContaining([{ $or: [{ studentId: { $in: [inScopeStudentId] } }] }])
+    );
+    expect(res.items).toEqual([]);
+  });
+
+  it("getTriageAttempts returns empty pagination when grader scope has no students", async () => {
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      classIds: [],
+      studentIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+    });
+    const examFindSpy = spyEmptyMongooseFind(ExamModel);
+    spyEmptyMongooseFind(ClassModel);
+    spyEmptyMongooseFind(AssignmentModel);
+    const attemptFindSpy = vi.spyOn(AttemptModel, "find");
+
+    const res = await getTriageAttempts(teacherId, "teacher", { limit: 20 }, "grader");
+
+    expect(examFindSpy).not.toHaveBeenCalled();
+    expect(res.items).toEqual([]);
+    expect(res.pagination.total).toBe(0);
+    expect(attemptFindSpy).not.toHaveBeenCalled();
+  });
+
+  it("getSuspiciousReport controller propagates user.teacherMode so grader does not trigger ExamModel scope lookup", async () => {
+    const inScopeStudentId = new mongoose.Types.ObjectId();
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      classIds: [new mongoose.Types.ObjectId()],
+      studentIds: [inScopeStudentId],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+    });
+    const examFindSpy = spyEmptyMongooseFind(ExamModel);
+    spyEmptyMongooseFind(ClassModel);
+    spyEmptyMongooseFind(AssignmentModel);
+
+    let capturedFilter: { $and?: Array<Record<string, unknown>> } | undefined;
+    vi.spyOn(AttemptModel, "find").mockImplementationOnce((q) => {
+      capturedFilter = q as { $and?: Array<Record<string, unknown>> };
+      return {
+        select: vi.fn().mockReturnThis(),
+        populate: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([]),
+      } as never;
+    });
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(0 as never);
+    vi.spyOn(AttemptModel, "aggregate").mockResolvedValueOnce([] as never);
+
+    const jsonMock = vi.fn();
+    const statusMock = vi.fn().mockReturnValue({ json: jsonMock });
+    const req = {
+      user: {
+        id: teacherId,
+        role: "teacher",
+        email: "grader@example.com",
+        accountTier: "free",
+        teacherMode: "grader",
+      },
+      path: "/suspicious",
+      query: { limit: 20 },
+    } as unknown as Request;
+    const res = { status: statusMock, json: jsonMock } as unknown as Response;
+
+    await getSuspiciousReport(req, res);
+
+    expect(statusMock).toHaveBeenCalledWith(200);
+    expect(examFindSpy).not.toHaveBeenCalled();
+    expect(capturedFilter?.$and).toEqual(
+      expect.arrayContaining([{ $or: [{ studentId: { $in: [inScopeStudentId] } }] }])
+    );
   });
 });
 

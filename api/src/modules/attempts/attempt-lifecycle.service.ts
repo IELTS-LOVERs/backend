@@ -8,7 +8,7 @@ import {
   NotFoundError,
 } from "../../common/errors/AppError.js";
 import { resolveBandScore } from "../../common/utils/band-conversion.js";
-import { countExamPoints } from "../../common/utils/exam-points.util.js";
+import { countExamPoints, isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
 import { calculateOverallBand } from "../../common/utils/ielts-calculator.js";
 import { logger } from "../../common/utils/logger.js";
 import {
@@ -21,8 +21,16 @@ import { ClassModel } from "../classes/class.model.js";
 import {
   ExamModel,
   type ExamKind,
+  type ExamPurpose,
   type IBandConversion,
 } from "../exams/exam.model.js";
+import { PlacementInvitationModel } from "../placement/placement-invitation.model.js";
+import {
+  PlacementResultModel,
+  upsertEntranceMilestone,
+  type IPlacementEstimatedBands,
+  type IPlacementGroupTypeStat,
+} from "../placement/placement-result.model.js";
 import {
   buildCollectionPremiumMap,
   isExamPremiumForPractice,
@@ -50,6 +58,7 @@ import {
   AttemptModel,
   type IAttempt,
   type IAttemptScores,
+  type IWritingOutline,
 } from "./attempt.model.js";
 import type {
   AttemptExamResult,
@@ -59,7 +68,13 @@ import type {
   CandidateExam,
   StartAttemptResult,
   SubmitAttemptResult,
+  UpsertWritingOutlineResult,
+  WritingOutlineDto,
 } from "./attempt.types.js";
+import type {
+  TelemetryDeltaInput,
+  UpsertWritingOutlineBody,
+} from "./attempt.validation.js";
 
 function isDuplicateKeyError(error: unknown): boolean {
   return (
@@ -84,6 +99,50 @@ async function findOwnedAttempt(attemptId: string, studentId: string): Promise<I
   }
 
   return attempt;
+}
+
+export function serializeWritingOutline(outline: IWritingOutline): WritingOutlineDto {
+  const t1 = outline.task1;
+  const t2 = outline.task2;
+  return {
+    questionId: outline.questionId.toString(),
+    task: outline.task,
+    ...(t1
+      ? {
+          task1: {
+            ...(t1.diagramAbout !== undefined ? { diagramAbout: t1.diagramAbout } : {}),
+            ...(t1.overview !== undefined ? { overview: t1.overview } : {}),
+            ...(t1.bodyGroups !== undefined
+              ? {
+                  bodyGroups: t1.bodyGroups.map((bg) => ({
+                    label: bg.label,
+                    details: bg.details,
+                  })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(t2
+      ? {
+          task2: {
+            ...(t2.position !== undefined ? { position: t2.position } : {}),
+            ...(t2.organisation !== undefined ? { organisation: t2.organisation } : {}),
+            ...(t2.paragraphs !== undefined
+              ? {
+                  paragraphs: t2.paragraphs.map((p) => ({
+                    ...(p.point !== undefined ? { point: p.point } : {}),
+                    ...(p.explanation !== undefined ? { explanation: p.explanation } : {}),
+                    ...(p.example !== undefined ? { example: p.example } : {}),
+                    ...(p.link !== undefined ? { link: p.link } : {}),
+                  })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    updatedAt: outline.updatedAt,
+  };
 }
 
 function serializeStartResult(
@@ -147,12 +206,37 @@ export async function startAttempt(
   }
 
   const isPractice = exam.kind === "practice";
+  const isPlacement = exam.purpose === "placement";
   const examScoringMode: "band" | "raw" =
     isPractice ? "raw" : exam.scoringMode ?? "band";
   const bandConversionSnapshot: IBandConversion | undefined =
     !isPractice && examScoringMode === "band" ? exam.bandConversion : undefined;
 
-  if (env.REQUIRE_ASSIGNMENT_FOR_ATTEMPT && !assignmentId && !isPractice) {
+  let activePlacementInvitation: {
+    _id: mongoose.Types.ObjectId;
+    attemptId?: mongoose.Types.ObjectId;
+    status: string;
+  } | null = null;
+  if (isPlacement) {
+    activePlacementInvitation = await PlacementInvitationModel.findOne({
+      studentId: new mongoose.Types.ObjectId(studentId),
+      examId: exam._id,
+      status: { $in: ["assigned", "in_progress"] },
+    });
+    if (!activePlacementInvitation) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Tài khoản chưa được cấp quyền làm bài kiểm tra đầu vào."
+      );
+    }
+  }
+
+  if (
+    env.REQUIRE_ASSIGNMENT_FOR_ATTEMPT &&
+    !assignmentId &&
+    !isPractice &&
+    !activePlacementInvitation
+  ) {
     throw new BadRequestError(
       "ASSIGNMENT_REQUIRED",
       "Cần bắt đầu bài thi từ bài tập được giao."
@@ -308,6 +392,13 @@ export async function startAttempt(
     );
     existingAttempt = null;
 
+    if (isPlacement && activePlacementInvitation) {
+      throw new ConflictError(
+        "PLACEMENT_ALREADY_COMPLETED",
+        "Bài kiểm tra đầu vào đã được nộp do hết thời gian làm bài."
+      );
+    }
+
     if (assignmentDoc) {
       const updatedCompleted = await AttemptModel.countDocuments({
         studentId,
@@ -339,6 +430,17 @@ export async function startAttempt(
       await existingAttempt.save();
     }
 
+    if (
+      activePlacementInvitation &&
+      (activePlacementInvitation.status !== "in_progress" ||
+        activePlacementInvitation.attemptId?.toString() !== existingAttempt._id.toString())
+    ) {
+      await PlacementInvitationModel.updateOne(
+        { _id: activePlacementInvitation._id },
+        { $set: { status: "in_progress", attemptId: existingAttempt._id } }
+      );
+    }
+
     return serializeStartResult(
       existingAttempt,
       applyQuestionOrder(candidateExam, existingAttempt.questionOrder ?? []),
@@ -360,7 +462,7 @@ export async function startAttempt(
   const skills = [...new Set((populatedExam.sections ?? []).map((s) => s.skill))];
   let questionCount = 0;
   for (const s of populatedExam.sections ?? []) {
-    if (s.skill === "writing") continue;
+    if (isOpenEndedSkill(s.skill)) continue;
     for (const g of s.questionGroups ?? []) {
       questionCount += (g.questions ?? []).length;
     }
@@ -380,6 +482,7 @@ export async function startAttempt(
       suspicious: false,
       questionOrder,
       examKind: (exam.kind ?? "mock") as ExamKind,
+      examPurpose: (exam.purpose ?? "standard") as ExamPurpose,
       ...(effectivePracticeMode ? { practiceMode: effectivePracticeMode } : {}),
       ...(isUnlimitedRequest ? { isUnlimitedTime: true } : {}),
       ...(customDurationMinutes !== undefined ? { customDurationMinutes } : {}),
@@ -389,6 +492,13 @@ export async function startAttempt(
       questionCount,
       totalPoints,
     });
+
+    if (activePlacementInvitation) {
+      await PlacementInvitationModel.updateOne(
+        { _id: activePlacementInvitation._id },
+        { $set: { status: "in_progress", attemptId: attempt._id } }
+      );
+    }
 
     return serializeStartResult(
       attempt,
@@ -427,6 +537,13 @@ export async function startAttempt(
         if (assignmentDoc && !concurrentAttempt.assignmentId) {
           concurrentAttempt.assignmentId = assignmentDoc._id;
           await concurrentAttempt.save();
+        }
+
+        if (activePlacementInvitation) {
+          await PlacementInvitationModel.updateOne(
+            { _id: activePlacementInvitation._id },
+            { $set: { status: "in_progress", attemptId: concurrentAttempt._id } }
+          );
         }
 
         return serializeStartResult(
@@ -501,6 +618,7 @@ export async function finalizeAttempt(
       hasListening,
       hasReading,
       hasWriting,
+      hasSpeaking,
     } = collectExamQuestionBuckets(examObj);
 
     const existingScores = claimedAttempt.scores ?? attempt.scores ?? {};
@@ -512,6 +630,7 @@ export async function finalizeAttempt(
       writingTask1Band: existingScores.writingTask1Band,
       writingTask2Band: existingScores.writingTask2Band,
       writingBand: existingScores.writingBand,
+      speakingBand: existingScores.speakingBand,
       overallBand: existingScores.overallBand,
     };
 
@@ -570,8 +689,9 @@ export async function finalizeAttempt(
     if (rawMode) {
       scores.listeningBand = undefined;
       scores.readingBand = undefined;
+      scores.speakingBand = undefined;
       scores.overallBand = undefined;
-    } else if (!hasWriting && (hasListening || hasReading)) {
+    } else if (!hasWriting && !hasSpeaking && (hasListening || hasReading)) {
       scores.overallBand = calculateOverallBand({
         listening: scores.listeningBand,
         reading: scores.readingBand,
@@ -622,12 +742,133 @@ export async function finalizeAttempt(
       status: targetStatus,
       expired: targetStatus === "expired",
     });
+    void ExamModel.updateOne(
+      { _id: attempt.examId },
+      {
+        $inc: { "stats.submittedAttemptCount": 1 },
+        $set: { "stats.lastSubmittedAt": submittedAt },
+      }
+    ).catch((err: unknown) =>
+      logger.warn("exam.stats_inc_failed", {
+        examId: attempt.examId.toString(),
+        message: err instanceof Error ? err.message : String(err),
+      })
+    );
     void touchUserLastActive(attempt.studentId.toString());
     if (assignment?.classId && mongoose.connection.readyState === 1) {
       void ClassModel.updateOne({ _id: assignment.classId }, { $max: { lastActivityAt: submittedAt } }, { timestamps: false })
         .catch((error: unknown) => logger.warn("class.activity_update_failed", { message: String(error) }));
     }
     await refreshAttemptRiskScore(updatedAttempt, populatedExam.durationMinutes);
+
+    const isPlacementAttempt =
+      (claimedAttempt.examPurpose ??
+        attempt.examPurpose ??
+        (populatedExam as { purpose?: ExamPurpose }).purpose ??
+        "standard") === "placement";
+
+    if (isPlacementAttempt) {
+      const statBuckets = new Map<
+        string,
+        { skill: "listening" | "reading"; groupType: string; correct: number; total: number }
+      >();
+      for (const detail of snapshot.details) {
+        if ((detail.skill !== "listening" && detail.skill !== "reading") || !detail.groupType) {
+          continue;
+        }
+        const key = `${detail.skill}::${detail.groupType}`;
+        const bucket = statBuckets.get(key) ?? {
+          skill: detail.skill,
+          groupType: detail.groupType,
+          correct: 0,
+          total: 0,
+        };
+        bucket.total += 1;
+        if (detail.isCorrect) bucket.correct += 1;
+        statBuckets.set(key, bucket);
+      }
+      const groupTypeStats: IPlacementGroupTypeStat[] = Array.from(
+        statBuckets.values()
+      ).map((b) => ({
+        skill: b.skill,
+        groupType: b.groupType,
+        correct: b.correct,
+        total: b.total,
+        accuracyPct: b.total > 0 ? Math.round((b.correct / b.total) * 100) : 0,
+      }));
+      const weakGroupTypes = Array.from(
+        new Set(
+          [...groupTypeStats]
+            .filter((s) => s.accuracyPct < 80)
+            .sort((a, b) => a.accuracyPct - b.accuracyPct || b.total - a.total)
+            .map((s) => s.groupType)
+        )
+      ).slice(0, 3);
+
+      const estimatedBands: IPlacementEstimatedBands = {};
+      if (hasListening && listeningGrouped.length > 0) {
+        const totalL = listeningGrouped.length;
+        const rawL = scores.listeningRaw ?? 0;
+        const isEstimate = totalL < 40;
+        const scaledL = isEstimate ? Math.round((rawL * 40) / totalL) : rawL;
+        estimatedBands.listening = {
+          band: resolveBandScore(scaledL, "listening", bandConversion),
+          isEstimate,
+        };
+      }
+      if (hasReading && readingGrouped.length > 0) {
+        const totalR = readingGrouped.length;
+        const rawR = scores.readingRaw ?? 0;
+        const isEstimate = totalR < 40;
+        const scaledR = isEstimate ? Math.round((rawR * 40) / totalR) : rawR;
+        estimatedBands.reading = {
+          band: resolveBandScore(scaledR, "reading", bandConversion),
+          isEstimate,
+        };
+      }
+
+      const invitation = await PlacementInvitationModel.findOne({
+        $or: [
+          { attemptId: attempt._id },
+          {
+            studentId: attempt.studentId,
+            examId: attempt.examId,
+            status: { $in: ["assigned", "in_progress"] },
+          },
+        ],
+      });
+      const visibleToStudent = invitation?.showScoreAfterSubmit ?? true;
+
+      await PlacementResultModel.findOneAndUpdate(
+        { attemptId: attempt._id },
+        {
+          $set: {
+            userId: attempt.studentId,
+            examId: attempt.examId,
+            ...(invitation ? { invitationId: invitation._id } : {}),
+            groupTypeStats,
+            weakGroupTypes,
+            estimatedBands,
+            syncedToEntranceMilestoneAt: submittedAt,
+            visibleToStudent,
+          },
+        },
+        { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+      );
+
+      await upsertEntranceMilestone(attempt.studentId, {
+        testDate: submittedAt,
+        ...(estimatedBands.listening ? { listening: estimatedBands.listening.band } : {}),
+        ...(estimatedBands.reading ? { reading: estimatedBands.reading.band } : {}),
+      });
+
+      if (invitation) {
+        await PlacementInvitationModel.updateOne(
+          { _id: invitation._id },
+          { $set: { status: "completed", attemptId: attempt._id } }
+        );
+      }
+    }
 
     return {
       attemptId: updatedAttempt._id.toString(),
@@ -680,6 +921,9 @@ export async function getAttemptForRecovery(
     );
   }
 
+  const isPracticeAttempt =
+    (attempt.examKind ?? populatedExam.kind ?? "mock") === "practice";
+
   return {
     attemptId: attempt._id.toString(),
     status: attempt.status,
@@ -690,10 +934,15 @@ export async function getAttemptForRecovery(
     ...(attempt.customDurationMinutes !== undefined
       ? { customDurationMinutes: attempt.customDurationMinutes }
       : {}),
-    answers: attempt.answers.map((answer) => ({
+    answers: (attempt.answers ?? []).map((answer) => ({
       questionId: answer.questionId.toString(),
       value: answer.value,
     })),
+    ...(isPracticeAttempt
+      ? {
+          writingOutlines: (attempt.writingOutlines ?? []).map(serializeWritingOutline),
+        }
+      : {}),
     exam: applyQuestionOrder(
       buildCandidateExam(
         populatedExam,
@@ -770,11 +1019,19 @@ export async function getAttemptExam(
     )
   );
 
+  const isPracticeAttempt =
+    (attempt.examKind ?? populatedExam.kind ?? "mock") === "practice";
+
   return {
     exam: applyQuestionOrder(
       buildCandidateExam(populatedExam, mediaUrlMap),
       attempt.questionOrder ?? []
     ),
+    ...(isPracticeAttempt
+      ? {
+          writingOutlines: (attempt.writingOutlines ?? []).map(serializeWritingOutline),
+        }
+      : {}),
     revision: populatedExam.contentRevision ?? 0,
     remainingSeconds: isUnlimitedTime
       ? 0
@@ -784,10 +1041,175 @@ export async function getAttemptExam(
   };
 }
 
+export async function upsertWritingOutline(
+  attemptId: string,
+  studentId: string,
+  input: UpsertWritingOutlineBody
+): Promise<UpsertWritingOutlineResult> {
+  if (!/^[0-9a-fA-F]{24}$/.test(String(attemptId).trim())) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID bài làm không hợp lệ.");
+  }
+  if (!/^[0-9a-fA-F]{24}$/.test(String(input.questionId ?? "").trim())) {
+    throw new BadRequestError("VALIDATION_ERROR", "ID câu hỏi không hợp lệ.");
+  }
+
+  const attempt = await findOwnedAttempt(attemptId, studentId);
+  if (attempt.status !== "in_progress" || attempt.isSubmitting) {
+    throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
+  }
+
+  const isUnlimited = Boolean(attempt.isUnlimitedTime);
+  const graceDeadline =
+    attempt.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
+  if (!isUnlimited && Date.now() > graceDeadline) {
+    throw new ForbiddenError(
+      "EXAM_EXPIRED",
+      "Thời gian làm bài thi đã kết thúc. Không thể lưu dàn ý."
+    );
+  }
+
+  const exam = (await ExamModel.findById(attempt.examId)
+    .select("kind sections.skill")
+    .lean()) as unknown as {
+    kind?: ExamKind;
+    sections?: Array<{ skill?: string }>;
+  } | null;
+
+  if (!exam) {
+    throw new NotFoundError("Đề thi không tồn tại.");
+  }
+
+  const isPractice = (exam.kind ?? attempt.examKind ?? "mock") === "practice";
+  const hasWriting = (exam.sections ?? []).some((s) => s.skill === "writing");
+  if (!isPractice || !hasWriting) {
+    throw new BadRequestError(
+      "LESSON_STEP_UNAVAILABLE",
+      "Chức năng lập dàn ý chỉ khả dụng cho bài luyện tập Writing."
+    );
+  }
+
+  const existingIds = new Set(
+    (attempt.writingOutlines ?? []).map((o) => o.questionId.toString())
+  );
+  if (!existingIds.has(input.questionId) && existingIds.size >= 2) {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      "Số lượng dàn ý tối đa là 2 câu Writing."
+    );
+  }
+
+  const now = new Date();
+  const qObjId = new mongoose.Types.ObjectId(input.questionId);
+  const outlineDoc: IWritingOutline = {
+    questionId: qObjId,
+    task: input.task,
+    ...(input.task === 1 && input.task1
+      ? {
+          task1: {
+            ...(input.task1.diagramAbout !== undefined
+              ? { diagramAbout: input.task1.diagramAbout }
+              : {}),
+            ...(input.task1.overview !== undefined
+              ? { overview: input.task1.overview }
+              : {}),
+            ...(input.task1.bodyGroups !== undefined
+              ? {
+                  bodyGroups: input.task1.bodyGroups.map((bg) => ({
+                    label: bg.label,
+                    details: bg.details,
+                  })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(input.task === 2 && input.task2
+      ? {
+          task2: {
+            ...(input.task2.position !== undefined
+              ? { position: input.task2.position }
+              : {}),
+            ...(input.task2.organisation !== undefined
+              ? { organisation: input.task2.organisation }
+              : {}),
+            ...(input.task2.paragraphs !== undefined
+              ? {
+                  paragraphs: input.task2.paragraphs.map((p) => ({
+                    ...(p.point !== undefined ? { point: p.point } : {}),
+                    ...(p.explanation !== undefined
+                      ? { explanation: p.explanation }
+                      : {}),
+                    ...(p.example !== undefined ? { example: p.example } : {}),
+                    ...(p.link !== undefined ? { link: p.link } : {}),
+                  })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    updatedAt: now,
+  };
+
+  const graceCutoff = new Date(Date.now() - EXAM_GRACE_PERIOD_SECONDS * 1000);
+  const updated = await AttemptModel.findOneAndUpdate(
+    {
+      _id: new mongoose.Types.ObjectId(attemptId),
+      studentId: new mongoose.Types.ObjectId(studentId),
+      status: "in_progress",
+      isSubmitting: { $ne: true },
+      $or: [{ isUnlimitedTime: true }, { expiresAt: { $gte: graceCutoff } }],
+    },
+    [
+      {
+        $set: {
+          writingOutlines: {
+            $slice: [
+              {
+                $concatArrays: [
+                  {
+                    $filter: {
+                      input: { $ifNull: ["$writingOutlines", []] },
+                      as: "o",
+                      cond: { $ne: ["$$o.questionId", qObjId] },
+                    },
+                  },
+                  [{ $literal: outlineDoc }],
+                ],
+              },
+              -2,
+            ],
+          },
+        },
+      },
+    ],
+    { new: true, updatePipeline: true, select: "_id" }
+  );
+
+  if (!updated) {
+    const latest = await findOwnedAttempt(attemptId, studentId);
+    if (latest.status !== "in_progress" || latest.isSubmitting) {
+      throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
+    }
+    const latestGraceDeadline =
+      latest.expiresAt.getTime() + EXAM_GRACE_PERIOD_SECONDS * 1000;
+    if (!latest.isUnlimitedTime && Date.now() > latestGraceDeadline) {
+      throw new ForbiddenError(
+        "EXAM_EXPIRED",
+        "Thời gian làm bài thi đã kết thúc. Không thể lưu dàn ý."
+      );
+    }
+    throw new BadRequestError("VALIDATION_ERROR", "Không thể lưu dàn ý.");
+  }
+
+  void touchUserLastActive(studentId);
+  return { outline: serializeWritingOutline(outlineDoc) };
+}
+
 export async function autosaveAnswers(
   attemptId: string,
   studentId: string,
-  answers: { questionId: string; value: string }[]
+  answers: { questionId: string; value: string }[],
+  writingTelemetry?: TelemetryDeltaInput[]
 ): Promise<AutosaveResult> {
   if (!/^[0-9a-fA-F]{24}$/.test(String(attemptId).trim())) {
     throw new BadRequestError("VALIDATION_ERROR", "ID bài làm không hợp lệ.");
@@ -803,7 +1225,49 @@ export async function autosaveAnswers(
     deduped.set(qId, incoming.value ?? "");
   }
 
-  if (deduped.size === 0) {
+  const telemetryMap = new Map<
+    string,
+    {
+      questionId: mongoose.Types.ObjectId;
+      activeWritingMsDelta: number;
+      keystrokesDelta: number;
+      blockedPasteCountDelta: number;
+      suspectedInsertCountDelta: number;
+      structuredModeMsDelta: number;
+    }
+  >();
+  for (const rawDelta of writingTelemetry ?? []) {
+    const qId = String(rawDelta.questionId ?? "").trim();
+    if (!/^[0-9a-fA-F]{24}$/.test(qId)) {
+      throw new BadRequestError("VALIDATION_ERROR", "ID câu hỏi không hợp lệ.");
+    }
+    const existing = telemetryMap.get(qId);
+    if (existing) {
+      existing.activeWritingMsDelta += rawDelta.activeWritingMsDelta ?? 0;
+      existing.keystrokesDelta += rawDelta.keystrokesDelta ?? 0;
+      existing.blockedPasteCountDelta += rawDelta.blockedPasteCountDelta ?? 0;
+      existing.suspectedInsertCountDelta += rawDelta.suspectedInsertCountDelta ?? 0;
+      existing.structuredModeMsDelta += rawDelta.structuredModeMsDelta ?? 0;
+    } else {
+      telemetryMap.set(qId, {
+        questionId: new mongoose.Types.ObjectId(qId),
+        activeWritingMsDelta: rawDelta.activeWritingMsDelta ?? 0,
+        keystrokesDelta: rawDelta.keystrokesDelta ?? 0,
+        blockedPasteCountDelta: rawDelta.blockedPasteCountDelta ?? 0,
+        suspectedInsertCountDelta: rawDelta.suspectedInsertCountDelta ?? 0,
+        structuredModeMsDelta: rawDelta.structuredModeMsDelta ?? 0,
+      });
+    }
+  }
+  if (telemetryMap.size > 2) {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      "Số lượng telemetry Writing tối đa 2 câu mỗi lần lưu."
+    );
+  }
+  const telemetryList = [...telemetryMap.values()];
+
+  if (deduped.size === 0 && telemetryList.length === 0) {
     const attempt = await findOwnedAttempt(attemptId, studentId);
     if (attempt.status !== "in_progress" || attempt.isSubmitting) {
       throw new BadRequestError("EXAM_ALREADY_SUBMITTED", "Bài thi đã được nộp trước đó.");
@@ -875,6 +1339,74 @@ export async function autosaveAnswers(
       },
     },
   };
+
+  const telemetrySetFields: Record<string, unknown> = {};
+  if (telemetryList.length > 0) {
+    const incomingTelemetryIds = telemetryList.map((t) => t.questionId);
+    const mergedTelemetryItems = telemetryList.map((delta) => ({
+      $let: {
+        vars: {
+          existing: {
+            $first: {
+              $filter: {
+                input: { $ifNull: ["$writingTelemetry", []] },
+                as: "stored",
+                cond: { $eq: ["$$stored.questionId", delta.questionId] },
+              },
+            },
+          },
+        },
+        in: {
+          questionId: delta.questionId,
+          activeWritingMs: {
+            $add: [{ $ifNull: ["$$existing.activeWritingMs", 0] }, delta.activeWritingMsDelta],
+          },
+          firstInputAt: { $ifNull: ["$$existing.firstInputAt", savedAt] },
+          lastInputAt: savedAt,
+          keystrokes: {
+            $add: [{ $ifNull: ["$$existing.keystrokes", 0] }, delta.keystrokesDelta],
+          },
+          blockedPasteCount: {
+            $add: [
+              { $ifNull: ["$$existing.blockedPasteCount", 0] },
+              delta.blockedPasteCountDelta,
+            ],
+          },
+          suspectedInsertCount: {
+            $add: [
+              { $ifNull: ["$$existing.suspectedInsertCount", 0] },
+              delta.suspectedInsertCountDelta,
+            ],
+          },
+          structuredModeMs: {
+            $add: [
+              { $ifNull: ["$$existing.structuredModeMs", 0] },
+              delta.structuredModeMsDelta,
+            ],
+          },
+        },
+      },
+    }));
+
+    telemetrySetFields.writingTelemetry = {
+      $slice: [
+        {
+          $concatArrays: [
+            {
+              $filter: {
+                input: { $ifNull: ["$writingTelemetry", []] },
+                as: "t",
+                cond: { $not: { $in: ["$$t.questionId", incomingTelemetryIds] } },
+              },
+            },
+            mergedTelemetryItems,
+          ],
+        },
+        -2,
+      ],
+    };
+  }
+
   const graceCutoff = new Date(Date.now() - EXAM_GRACE_PERIOD_SECONDS * 1000);
 
   const updated = await AttemptModel.findOneAndUpdate(
@@ -891,27 +1423,36 @@ export async function autosaveAnswers(
     [
       {
         $set: {
-          answers: {
-            $concatArrays: [
-              {
-                $filter: {
-                  input: { $ifNull: ["$answers", []] },
-                  as: "a",
-                  cond: { $not: { $in: ["$$a.questionId", incomingObjectIds] } },
-                },
-              },
-              incomingDocs.map((answer) => answer.value.startsWith("$")
-                ? { ...answer, value: { $literal: answer.value } }
-                : answer),
-            ],
-          },
-          sameQuestionWordJumps: {
-            $cond: [
-              { $in: ["writing", { $ifNull: ["$skills", []] }] },
-              wordJumpExpression,
-              "$sameQuestionWordJumps",
-            ],
-          },
+          answers:
+            deduped.size > 0
+              ? {
+                  $concatArrays: [
+                    {
+                      $filter: {
+                        input: { $ifNull: ["$answers", []] },
+                        as: "a",
+                        cond: { $not: { $in: ["$$a.questionId", incomingObjectIds] } },
+                      },
+                    },
+                    incomingDocs.map((answer) =>
+                      answer.value.startsWith("$")
+                        ? { ...answer, value: { $literal: answer.value } }
+                        : answer
+                    ),
+                  ],
+                }
+              : "$answers",
+          sameQuestionWordJumps:
+            deduped.size > 0
+              ? {
+                  $cond: [
+                    { $in: ["writing", { $ifNull: ["$skills", []] }] },
+                    wordJumpExpression,
+                    "$sameQuestionWordJumps",
+                  ],
+                }
+              : "$sameQuestionWordJumps",
+          ...telemetrySetFields,
         },
       },
     ],
@@ -967,7 +1508,18 @@ export async function submitAttempt(
           "expired"
         )
       : await finalizeAttempt(attempt, now);
-  return attempt.assignmentId && hidden.has(attempt.assignmentId.toString())
-    ? maskHiddenAttemptFields(result)
-    : result;
+  let shouldHide = Boolean(
+    attempt.assignmentId && hidden.has(attempt.assignmentId.toString())
+  );
+  if (!shouldHide && (attempt.examPurpose ?? "standard") === "placement") {
+    const placementResult = await PlacementResultModel.findOne({
+      attemptId: attempt._id,
+    })
+      .select("visibleToStudent")
+      .lean();
+    if (placementResult && placementResult.visibleToStudent === false) {
+      shouldHide = true;
+    }
+  }
+  return shouldHide ? maskHiddenAttemptFields(result) : result;
 }

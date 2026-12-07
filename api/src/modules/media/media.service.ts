@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { randomUUID } from "node:crypto";
 import {
   BadRequestError,
+  ConflictError,
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
@@ -15,20 +16,57 @@ import {
 import { logger } from "../../common/utils/logger.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { CollectionModel } from "../collections/collection.model.js";
+import { ExamImportJobModel } from "../exam-import/exam-import-job.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { QuestionModel } from "../questions/question.model.js";
+import { SpeakingRecordingModel } from "../speaking/speaking-recording.model.js";
 import { UserModel } from "../users/user.model.js";
+import { UserVocabularyModel } from "../vocabulary/user-vocabulary.model.js";
 import { MediaModel, type MediaType } from "./media.model.js";
-import type {
-  ListMediaQuery,
-  PresignAvatarUploadBody,
-  PresignUploadBody,
+import {
+  AUDIO_MIME_TYPES,
+  DOCUMENT_MIME_TYPES,
+  IMAGE_MIME_TYPES,
+  MAX_AUDIO_BYTES,
+  MAX_DOCUMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  type ListMediaQuery,
+  type PresignAvatarUploadBody,
+  type PresignUploadBody,
 } from "./media.validation.js";
 
 export const PRESIGN_EXPIRES_IN_SECONDS = 15 * 60;
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
-export const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = MAX_AUDIO_BYTES;
+export { MAX_AUDIO_BYTES, MAX_DOCUMENT_BYTES, MAX_IMAGE_BYTES };
 const MAGIC_HEADER_BYTES = 64;
+
+const AUDIO_MIME_SET = new Set<string>(AUDIO_MIME_TYPES);
+const IMAGE_MIME_SET = new Set<string>(IMAGE_MIME_TYPES);
+const DOCUMENT_MIME_SET = new Set<string>(DOCUMENT_MIME_TYPES);
+
+function isMimeAllowedForType(type: MediaType, mimeType: string): boolean {
+  if (type === "audio") return AUDIO_MIME_SET.has(mimeType);
+  if (type === "image") return IMAGE_MIME_SET.has(mimeType);
+  if (type === "document") return DOCUMENT_MIME_SET.has(mimeType);
+  return false;
+}
+
+function getMaxBytesForMedia(type?: MediaType, mimeType?: string): number {
+  const resolvedType: MediaType | undefined =
+    type ??
+    (mimeType && IMAGE_MIME_SET.has(mimeType)
+      ? "image"
+      : mimeType && DOCUMENT_MIME_SET.has(mimeType)
+        ? "document"
+        : mimeType && AUDIO_MIME_SET.has(mimeType)
+          ? "audio"
+          : undefined);
+
+  if (resolvedType === "image") return MAX_IMAGE_BYTES;
+  if (resolvedType === "document") return MAX_DOCUMENT_BYTES;
+  return MAX_AUDIO_BYTES;
+}
 
 /** TTL for media-library preview URLs, used only when the bucket is private. */
 const MEDIA_GET_URL_EXPIRES_IN_SECONDS = 15 * 60;
@@ -143,6 +181,20 @@ export async function createPresignedUpload(
   data: PresignUploadBody,
   userId: string
 ): Promise<PresignedUploadResult> {
+  if (!isMimeAllowedForType(data.type, data.mimeType)) {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      "mimeType không khớp với loại media đã chọn."
+    );
+  }
+  const maxBytes = getMaxBytesForMedia(data.type, data.mimeType);
+  if (!Number.isFinite(data.size) || data.size <= 0 || data.size > maxBytes) {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      `Kích thước file không hợp lệ (tối đa ${Math.round(maxBytes / (1024 * 1024))}MB).`
+    );
+  }
+
   const key = buildMediaObjectKey(data.type, data.filename);
   return signAndCreateMediaRecord({
     key,
@@ -219,9 +271,18 @@ export function normalizeUploadedContentType(raw: unknown): string | null {
     case "audio/wave":
     case "audio/vnd.wave":
       return "audio/wav";
+    case "audio/x-webm":
+      return "audio/webm";
+    case "application/ogg":
+      return "audio/ogg";
+    case "audio/x-m4a":
+    case "audio/m4a":
+      return "audio/mp4";
     case "image/jpg":
     case "image/pjpeg":
       return "image/jpeg";
+    case "application/x-pdf":
+      return "application/pdf";
     default:
       return base;
   }
@@ -289,12 +350,34 @@ export function matchesMagicBytes(mimeType: string, buf: Buffer): boolean {
         (b1 & 0x18) !== 0x08
       );
     }
+    case "audio/ogg":
+      return buf.length >= 4 && buf.subarray(0, 4).toString("ascii") === "OggS";
+    case "audio/webm":
+      return (
+        buf.length >= 4 &&
+        buf[0] === 0x1a &&
+        buf[1] === 0x45 &&
+        buf[2] === 0xdf &&
+        buf[3] === 0xa3
+      );
+    case "audio/mp4":
+      return buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp";
+    case "application/pdf":
+      return buf.length >= 5 && buf.subarray(0, 5).toString("ascii") === "%PDF-";
+    case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+      return (
+        buf.length >= 4 &&
+        buf[0] === 0x50 &&
+        buf[1] === 0x4b &&
+        buf[2] === 0x03 &&
+        buf[3] === 0x04
+      );
     default:
       return false;
   }
 }
 
-async function readPartialObjectHeader(key: string, length: number): Promise<Buffer> {
+export async function readPartialObjectHeader(key: string, length: number): Promise<Buffer> {
   const stream = await minioClient.getPartialObject(env.MINIO_BUCKET, key, 0, length);
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -337,7 +420,7 @@ async function readPartialObjectHeader(key: string, length: number): Promise<Buf
   });
 }
 
-async function removeInvalidObjectAndThrow(key: string, message: string): Promise<never> {
+export async function removeInvalidObjectAndThrow(key: string, message: string): Promise<never> {
   await minioClient.removeObject(env.MINIO_BUCKET, key).catch((err: unknown) => {
     logger.warn("media.invalid_cleanup_failed", {
       key,
@@ -381,7 +464,7 @@ export async function confirmUpload(
 
   const maxBytes = media.key.startsWith("avatars/")
     ? MAX_AVATAR_BYTES
-    : MAX_MEDIA_BYTES;
+    : getMaxBytesForMedia(media.type, media.mimeType);
 
   if (
     typeof stat.size !== "number" ||
@@ -514,33 +597,94 @@ export async function deleteMedia(
 
   const keyRegex = new RegExp(`(?:^|/)${escapeRegExp(media.key)}(?:\\?|$)`);
 
-  const [usedByQuestion, usedByExam, usedByUserAvatar, usedByCollection] = await Promise.all([
+  const mediaIdStr = media._id.toString();
+
+  const [
+    usedByQuestion,
+    usedByExam,
+    usedByUserAvatar,
+    usedByCollection,
+    usedByVocabulary,
+  ] = await Promise.all([
     QuestionModel.exists({
       $or: [
+        { richMediaIds: media._id },
         { "questions.mediaIds": media._id },
-        // Group-level image stored as an id string inside the group config.
-        { "config.imageMediaId": media._id.toString() },
+        { "questions.speakingSupport.sampleAnswerAudioMediaId": media._id },
+        // Group-level image / intro audio stored as an id string inside the group config.
+        { "config.imageMediaId": mediaIdStr },
+        { "config.introAudioMediaId": mediaIdStr },
       ],
     }),
     ExamModel.exists({
       $or: [
+        { richMediaIds: media._id },
         { listeningAudioMediaId: media._id },
         { "sections.mediaIds": media._id },
         { "sections.questionGroups.questions.mediaIds": media._id },
-        { "sections.questionGroups.config.imageMediaId": media._id.toString() },
+        { "sections.questionGroups.questions.speakingSupport.sampleAnswerAudioMediaId": media._id },
+        { "sections.questionGroups.config.imageMediaId": mediaIdStr },
+        { "sections.questionGroups.config.introAudioMediaId": mediaIdStr },
+        { "sections.questionGroups.config.sampleAnswerImageMediaId": mediaIdStr },
         { bannerUrl: keyRegex },
         { "postSubmissionResources.solutionVideoUrl": keyRegex },
         { "postSubmissionResources.solutionDocumentUrl": keyRegex },
+        { "postSubmissionResources.solutionDocumentMediaId": media._id },
+        { "postSubmissionResources.vocabularyItems.audioMediaId": media._id },
+        { "postSubmissionResources.vocabularyItems.imageMediaId": media._id },
+        { "lessonContent.preVocabulary.introImageMediaId": media._id },
+        { "lessonContent.preVocabulary.cards.audioMediaId": media._id },
+        { "lessonContent.preVocabulary.cards.imageMediaId": media._id },
+        { "lessonContent.preVocabulary.warmupGroups.questions.mediaIds": media._id },
+        { "lessonContent.preVocabulary.warmupGroups.config.imageMediaId": mediaIdStr },
+        { "lessonContent.postVocabulary.imageMatching.items.imageMediaId": media._id },
+        { "lessonContent.postVocabulary.miniReading.questionGroups.questions.mediaIds": media._id },
+        { "lessonContent.postVocabulary.miniReading.questionGroups.config.imageMediaId": mediaIdStr },
+        { "lessonContent.postVocabulary.exerciseGroups.questions.mediaIds": media._id },
+        { "lessonContent.postVocabulary.exerciseGroups.config.imageMediaId": mediaIdStr },
       ],
     }),
     UserModel.exists({ avatarMediaId: media._id }),
     CollectionModel.exists({ bannerUrl: keyRegex }),
+    UserVocabularyModel.exists({
+      $or: [{ audioMediaId: media._id }, { imageMediaId: media._id }],
+    }),
   ]);
 
-  if (usedByQuestion || usedByExam || usedByUserAvatar || usedByCollection) {
+  if (
+    usedByQuestion ||
+    usedByExam ||
+    usedByUserAvatar ||
+    usedByCollection ||
+    usedByVocabulary
+  ) {
     throw new BadRequestError(
       "MEDIA_IN_USE",
-      "Không thể xóa media đang được sử dụng bởi câu hỏi, đề thi, bộ đề hoặc ảnh đại diện."
+      "Không thể xóa media đang được sử dụng bởi câu hỏi, đề thi, bộ đề, từ vựng hoặc ảnh đại diện."
+    );
+  }
+
+  const usedBySpeakingRecording = await SpeakingRecordingModel.exists({
+    mediaId: media._id,
+    $or: [{ status: "uploaded" }, { isSelected: true }],
+  });
+
+  if (usedBySpeakingRecording) {
+    throw new BadRequestError(
+      "MEDIA_IN_USE",
+      "Không thể xóa media đang được sử dụng bởi bản thu âm Speaking."
+    );
+  }
+
+  const usedByExamImport = await ExamImportJobModel.exists({
+    status: { $ne: "committed" },
+    $or: [{ "source.mediaId": media._id }, { "source.mediaIds": media._id }],
+  });
+
+  if (usedByExamImport) {
+    throw new ConflictError(
+      "MEDIA_IN_USE",
+      "Không thể xóa media đang được sử dụng bởi tác vụ nhập đề."
     );
   }
 

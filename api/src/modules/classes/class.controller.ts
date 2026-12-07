@@ -6,7 +6,7 @@ import * as classService from "./class.service.js";
 
 export async function getClasses(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
-  const classes = await classService.getClassesByUser(user.id, user.role);
+  const classes = await classService.getClassesByUser(user.id, user.role, user.teacherMode);
   sendSuccess(res, classes);
 }
 
@@ -19,7 +19,7 @@ export async function createClass(req: Request, res: Response): Promise<void> {
 export async function getClassDetail(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const classId = req.params.id as string;
-  const cls = await classService.getClassDetail(classId, user.id, user.role);
+  const cls = await classService.getClassDetail(classId, user.id, user.role, user.teacherMode);
   sendSuccess(res, cls);
 }
 

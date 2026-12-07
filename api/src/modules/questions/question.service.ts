@@ -5,6 +5,7 @@ import {
   NotFoundError,
 } from "../../common/errors/AppError.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { collectRichDocMediaIds } from "../rich-text/rich-doc.validation.js";
 import { QuestionModel, type IBankQuestionItem, type IQuestion, type RichDocValue } from "./question.model.js";
 import type { CreateQuestionBody, ListQuestionsQuery, UpdateQuestionBody } from "./question.validation.js";
 
@@ -15,6 +16,7 @@ export interface SerializedBankQuestionItem {
   acceptedAnswers: string[];
   points: number;
   explanation: string | null;
+  explanationDoc?: RichDocValue | null;
   mediaIds: string[];
 }
 
@@ -55,6 +57,24 @@ function toObjectIds(ids: string[] = []): mongoose.Types.ObjectId[] {
   });
 }
 
+export function collectQuestionRichMediaIds(input: {
+  instructionsDoc?: unknown;
+  config?: Record<string, unknown> | null;
+  questions?: Array<{
+    promptDoc?: unknown;
+    explanationDoc?: unknown;
+  }>;
+}): mongoose.Types.ObjectId[] {
+  const ids = new Set<string>();
+  for (const id of collectRichDocMediaIds(input.instructionsDoc)) ids.add(id);
+  for (const id of collectRichDocMediaIds(input.config?.templateDoc)) ids.add(id);
+  for (const q of input.questions ?? []) {
+    for (const id of collectRichDocMediaIds(q.promptDoc)) ids.add(id);
+    for (const id of collectRichDocMediaIds(q.explanationDoc)) ids.add(id);
+  }
+  return [...ids].map((id) => new mongoose.Types.ObjectId(id));
+}
+
 function serializeItem(item: IBankQuestionItem): SerializedBankQuestionItem {
   return {
     id: item._id.toString(),
@@ -63,6 +83,7 @@ function serializeItem(item: IBankQuestionItem): SerializedBankQuestionItem {
     acceptedAnswers: item.acceptedAnswers ?? [],
     points: item.points ?? 1,
     explanation: item.explanation ?? null,
+    ...(item.explanationDoc ? { explanationDoc: item.explanationDoc } : {}),
     mediaIds: (item.mediaIds ?? []).map((id) => id.toString()),
   };
 }
@@ -101,6 +122,12 @@ export async function create(
   data: CreateQuestionBody,
   userId: string
 ): Promise<SerializedBankQuestionGroup> {
+  const richMediaIds = collectQuestionRichMediaIds({
+    instructionsDoc: data.instructionsDoc,
+    config: data.config,
+    questions: data.questions,
+  });
+
   const question = await QuestionModel.create({
     skill: data.skill,
     part: data.part,
@@ -114,8 +141,10 @@ export async function create(
       acceptedAnswers: item.acceptedAnswers ?? [],
       points: item.points ?? 1,
       explanation: item.explanation,
+      explanationDoc: item.explanationDoc ?? undefined,
       mediaIds: toObjectIds(item.mediaIds),
     })),
+    richMediaIds,
     createdBy: new mongoose.Types.ObjectId(userId),
   });
 
@@ -230,8 +259,28 @@ export async function update(
       acceptedAnswers: item.acceptedAnswers ?? [],
       points: item.points ?? 1,
       explanation: item.explanation,
+      explanationDoc: item.explanationDoc ?? undefined,
       mediaIds: toObjectIds(item.mediaIds),
     }));
+  }
+
+  const nextInstructionsDoc =
+    data.instructionsDoc === null
+      ? undefined
+      : data.instructionsDoc !== undefined
+        ? data.instructionsDoc
+        : question.instructionsDoc;
+  const nextConfig = data.config !== undefined ? data.config : question.config;
+  const nextQuestions = data.questions !== undefined ? data.questions : question.questions;
+  const nextRichMediaIds = collectQuestionRichMediaIds({
+    instructionsDoc: nextInstructionsDoc,
+    config: nextConfig,
+    questions: nextQuestions,
+  });
+  const hadRichMediaIds =
+    Array.isArray(question.richMediaIds) && question.richMediaIds.length > 0;
+  if (nextRichMediaIds.length > 0 || hadRichMediaIds) {
+    set.richMediaIds = nextRichMediaIds;
   }
 
   const updateDoc: Record<string, unknown> = {};

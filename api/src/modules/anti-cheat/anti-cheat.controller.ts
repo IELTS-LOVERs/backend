@@ -31,7 +31,8 @@ export async function getSuspiciousReport(req: Request, res: Response): Promise<
     user.role,
     req.path === "/suspicious" && query.riskTier === undefined && query.reviewStatus === undefined
       ? { ...query, riskTier: "actionable" }
-      : query
+      : query,
+    user.teacherMode
   );
   sendSuccess(res, result.items, 200, result.pagination);
 }

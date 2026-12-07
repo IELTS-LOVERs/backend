@@ -153,12 +153,15 @@ describe("GetMyAttemptsSchema", () => {
     }
   });
 
-  it("rejects invalid examKind, skill, or oversized search", () => {
+  it("accepts speaking skill and rejects invalid examKind, skill, or oversized search", () => {
+    expect(
+      GetMyAttemptsSchema.safeParse({ query: { skill: "speaking" } }).success
+    ).toBe(true);
     expect(
       GetMyAttemptsSchema.safeParse({ query: { examKind: "quiz" } }).success
     ).toBe(false);
     expect(
-      GetMyAttemptsSchema.safeParse({ query: { skill: "speaking" } }).success
+      GetMyAttemptsSchema.safeParse({ query: { skill: "unknown" } }).success
     ).toBe(false);
     expect(
       GetMyAttemptsSchema.safeParse({ query: { search: "x".repeat(121) } }).success

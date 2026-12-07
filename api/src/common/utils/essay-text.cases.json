@@ -1,0 +1,56 @@
+{
+  "normalizeCases": [
+    {
+      "name": "returns empty string for empty input",
+      "input": "",
+      "expected": ""
+    },
+    {
+      "name": "returns empty string for whitespace and newlines only",
+      "input": "  \t\r\n  \r  \n\n\n \t ",
+      "expected": ""
+    },
+    {
+      "name": "converts CRLF and standalone CR to LF",
+      "input": "First paragraph.\r\n\r\nSecond paragraph.\rLine two.",
+      "expected": "First paragraph.\n\nSecond paragraph.\nLine two."
+    },
+    {
+      "name": "clears whitespace-only lines and collapses 3+ consecutive newlines to double newline",
+      "input": "Intro line.\n   \t  \n\n\nBody paragraph 1.\n\n\n\n\nBody paragraph 2.",
+      "expected": "Intro line.\n\nBody paragraph 1.\n\nBody paragraph 2."
+    },
+    {
+      "name": "trims leading and trailing whitespace and newlines",
+      "input": "\r\n  \t  Leading paragraph.\n\nTrailing paragraph.\t  \r\n\n",
+      "expected": "Leading paragraph.\n\nTrailing paragraph."
+    },
+    {
+      "name": "preserves single newline inside a paragraph and double newline between paragraphs",
+      "input": "Line one\nLine two\n\nParagraph two line one\nParagraph two line two",
+      "expected": "Line one\nLine two\n\nParagraph two line one\nParagraph two line two"
+    },
+    {
+      "name": "handles short single-sentence essay",
+      "input": "  Education plays a vital role in society.  ",
+      "expected": "Education plays a vital role in society."
+    }
+  ],
+  "wordCountCases": [
+    {
+      "name": "counts zero for empty or whitespace-only text",
+      "input": "   \n\t  ",
+      "expected": 0
+    },
+    {
+      "name": "counts words across spaces, tabs, and newlines",
+      "input": "First sentence has five words.\n\nSecond\tline   has four.",
+      "expected": 9
+    },
+    {
+      "name": "counts short text accurately",
+      "input": "Hello world",
+      "expected": 2
+    }
+  ]
+}

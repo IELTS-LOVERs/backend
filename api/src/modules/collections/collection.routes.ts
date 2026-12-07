@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
+import { requireTeacherMode } from "../../common/middlewares/teacher-mode.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as collectionController from "./collection.controller.js";
 import {
@@ -21,6 +22,7 @@ const router = Router();
 router.get(
   "/",
   authenticate,
+  requireTeacherMode("full"),
   validate(ListCollectionsSchema),
   collectionController.listCollections
 );
@@ -28,17 +30,19 @@ router.get(
 router.get(
   "/tree",
   authenticate,
+  requireTeacherMode("full"),
   collectionController.getCollectionTree
 );
 
 router.get(
   "/:id",
   authenticate,
+  requireTeacherMode("full"),
   validate(GetCollectionSchema),
   collectionController.getCollection
 );
 
-router.use(authenticate, requireRoles("teacher", "admin"));
+router.use(authenticate, requireRoles("teacher", "admin"), requireTeacherMode("full"));
 
 router.post(
   "/",

@@ -19,10 +19,14 @@ export async function getExamAnalytics(req: Request, res: Response): Promise<voi
 export async function getClassAnalytics(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const id = req.params.id as string;
-  const range = req.query.range as ClassAnalyticsRange | undefined;
-  const result = await (range
-    ? analyticsService.getClassAnalytics(id, user.id, user.role, range)
-    : analyticsService.getClassAnalytics(id, user.id, user.role));
+  const range = (req.query.range as ClassAnalyticsRange | undefined) ?? "all";
+  const result = await analyticsService.getClassAnalytics(
+    id,
+    user.id,
+    user.role,
+    range,
+    user.teacherMode
+  );
   sendSuccess(res, result);
 }
 
@@ -30,7 +34,7 @@ export async function getStudentProgress(req: Request, res: Response): Promise<v
   const user = requireUser(req);
   const query = req.query as unknown as StudentProgressQueryInput;
   const result = await analyticsService.getStudentProgress(
-    { id: user.id, role: user.role },
+    { id: user.id, role: user.role, teacherMode: user.teacherMode },
     query
   );
   sendSuccess(res, result);

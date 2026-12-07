@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
+import { requireTeacherMode } from "../../common/middlewares/teacher-mode.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as mediaController from "./media.controller.js";
 import {
@@ -16,6 +17,7 @@ router.get(
   "/",
   authenticate,
   requireRoles("teacher", "admin"),
+  requireTeacherMode("full"),
   validate(ListMediaSchema),
   mediaController.listMedia
 );
@@ -23,6 +25,7 @@ router.post(
   "/presign",
   authenticate,
   requireRoles("teacher", "admin"),
+  requireTeacherMode("full"),
   validate(PresignUploadSchema),
   mediaController.presignUpload
 );
@@ -42,6 +45,7 @@ router.delete(
   "/:id",
   authenticate,
   requireRoles("teacher", "admin"),
+  requireTeacherMode("full"),
   validate(MediaIdParamSchema),
   mediaController.deleteMedia
 );

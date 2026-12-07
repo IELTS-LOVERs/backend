@@ -11,6 +11,7 @@ import type {
   ListUsersQuery,
   RejectUserBody,
   UpdateStudentTrackingBody,
+  UpdateTeacherProfileBody,
   UpdateUserStatusBody,
   UpdateUserTierBody,
 } from "./user.validation.js";
@@ -73,10 +74,12 @@ export async function listStudents(req: Request, res: Response): Promise<void> {
   const result = await userService.listRegisteredStudents(query, {
     id: actor.id,
     role: actor.role,
+    teacherMode: actor.teacherMode,
   });
 
   const hideTrackingForCrossClassPicker =
     Boolean(query.forClassPicker) && actor.role === "teacher";
+  const isGrader = actor.role === "teacher" && actor.teacherMode === "grader";
 
   sendSuccess(
     res,
@@ -90,6 +93,14 @@ export async function listStudents(req: Request, res: Response): Promise<void> {
               tuitionFee: null,
               academicNotes: null,
               milestoneTests: [],
+            }
+          : {}),
+        ...(isGrader
+          ? {
+              phone: null,
+              parentPhone: null,
+              tuitionFee: null,
+              academicNotes: null,
             }
           : {}),
         classes,
@@ -179,4 +190,18 @@ export async function revokeSessions(req: Request, res: Response): Promise<void>
   const userId = req.params.id as string;
   await userService.revokeSessions(userId);
   sendSuccess(res, { message: "Đã đăng xuất người dùng khỏi mọi thiết bị" });
+}
+
+export async function getTeacherProfile(req: Request, res: Response): Promise<void> {
+  const userId = req.params.id as string;
+  const profile = await userService.getTeacherProfile(userId);
+  sendSuccess(res, profile);
+}
+
+export async function updateTeacherProfile(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const userId = req.params.id as string;
+  const body = req.body as UpdateTeacherProfileBody;
+  const user = await userService.updateTeacherProfile(userId, body, actor.id);
+  sendSuccess(res, toSafeUser(user));
 }

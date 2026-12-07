@@ -1,13 +1,16 @@
-import type { Types } from "mongoose";
+import mongoose, { type Types } from "mongoose";
 import {
   BadRequestError,
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
+import { isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
+import { resolveGraderScope } from "../../common/utils/grader-scope.util.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { buildResultDetails } from "../attempts/attempt-grading.js";
 import { resolveHiddenAssignmentIdsForStudent } from "../attempts/attempt-visibility.util.js";
+import { resolveHiddenPlacementAttemptIdsForStudent } from "../placement/placement-result.model.js";
 import {
   AttemptModel,
   OUTCOME_EXCLUDED_REVIEW_STATUSES,
@@ -20,7 +23,7 @@ import { ExamModel } from "../exams/exam.model.js";
 import { assertOwnership } from "../exams/exam.service.js";
 import type { SkillType } from "../questions/question.model.js";
 import { computeExamDeadlineMeta } from "../users/student-tracking.util.js";
-import { UserModel, type IMilestoneTestEntry } from "../users/user.model.js";
+import { UserModel, type IMilestoneTestEntry, type TeacherMode } from "../users/user.model.js";
 import { serializeMilestoneTests } from "../users/user.serializer.js";
 import { getStudentIntelligence, summarizeMastery } from "./student-intelligence.js";
 import { getClassIntelligence, type ClassAnalyticsRange, type ClassLearningAttempt } from "./class-intelligence.js";
@@ -162,14 +165,14 @@ async function analyzeExam(examId: string, scope:
   >();
   const singleSectionCountBySkill = new Map<SkillType, number>();
   const singleSectionKeyBySkill = new Map<SkillType, string>();
-  const writingQuestionIds = new Set<string>();
+  const openEndedQuestionIds = new Set<string>();
 
   for (const section of examObj.sections ?? []) {
-    if (section.skill === "writing") {
+    if (isOpenEndedSkill(section.skill)) {
       for (const group of section.questionGroups ?? []) {
         for (const q of group.questions ?? []) {
           if (q._id) {
-            writingQuestionIds.add(q._id.toString());
+            openEndedQuestionIds.add(q._id.toString());
           }
         }
       }
@@ -258,7 +261,12 @@ async function analyzeExam(examId: string, scope:
       durationSum += Math.max(0, (+attempt.submittedAt - +attempt.startedAt) / 1000);
       durationSamples += 1;
     }
-    const objective = details.filter((row) => row.skill !== "writing" && !row.groupType?.startsWith("writing"));
+    const objective = details.filter(
+      (row) =>
+        !isOpenEndedSkill(row.skill) &&
+        !row.groupType?.startsWith("writing") &&
+        !row.groupType?.startsWith("speaking")
+    );
     if (objective.length) {
       blankSum += objective.filter((row) => !row.studentAnswer?.trim()).length / objective.length * 100;
       blankSamples += 1;
@@ -282,9 +290,10 @@ async function analyzeExam(examId: string, scope:
       countedIds.add(qId);
 
       if (
-        detail.skill === "writing" ||
+        isOpenEndedSkill(detail.skill) ||
         detail.groupType?.startsWith("writing") ||
-        writingQuestionIds.has(qId)
+        detail.groupType?.startsWith("speaking") ||
+        openEndedQuestionIds.has(qId)
       ) {
         continue;
       }
@@ -382,7 +391,14 @@ async function analyzeExam(examId: string, scope:
   const hardestQuestions = allQuestionsAnalysis.slice(0, 10);
   const mastery = new Map<string, Parameters<typeof summarizeMastery>[0]>();
   for (const row of allQuestionsAnalysis) {
-    if (!row.groupType || !row.totalSubmitted || row.skill === "writing") continue;
+    if (
+      !row.groupType ||
+      !row.totalSubmitted ||
+      isOpenEndedSkill(row.skill) ||
+      (row.skill !== "listening" && row.skill !== "reading")
+    ) {
+      continue;
+    }
     const key = `${row.skill}:${row.groupType}`;
     const counts = mastery.get(key) ?? {
       skill: row.skill, groupType: row.groupType, totalQuestions: 0, correctCount: 0,
@@ -454,7 +470,8 @@ export async function getClassAnalytics(
   classId: string,
   userId: string,
   role: string,
-  range: ClassAnalyticsRange = "all"
+  range: ClassAnalyticsRange = "all",
+  teacherMode?: TeacherMode
 ): Promise<ClassAnalytics> {
   if (!OBJECT_ID_REGEX.test(classId)) {
     throw new BadRequestError("INVALID_CLASS_ID", "Mã lớp học không hợp lệ.");
@@ -475,7 +492,16 @@ export async function getClassAnalytics(
     throw new NotFoundError("Lớp học không tồn tại.");
   }
 
-  if (role !== "admin" && cls.teacherId.toString() !== userId) {
+  if (role === "teacher" && teacherMode === "grader") {
+    const scope = await resolveGraderScope(userId);
+    const allowed =
+      scope.mode === "grader"
+        ? scope.classIds.some((id) => id.toString() === cls._id.toString())
+        : cls.teacherId.toString() === userId;
+    if (!allowed) {
+      throw new ForbiddenError("FORBIDDEN", "Người dùng không đủ quyền thực hiện hành động.");
+    }
+  } else if (role !== "admin" && cls.teacherId.toString() !== userId) {
     throw new ForbiddenError("FORBIDDEN", "Người dùng không đủ quyền thực hiện hành động.");
   }
 
@@ -583,7 +609,7 @@ export async function getClassAnalytics(
 }
 
 export async function getStudentProgress(
-  currentUser: { id: string; role: string },
+  currentUser: { id: string; role: string; teacherMode?: TeacherMode },
   query: StudentProgressQuery
 ): Promise<StudentProgress> {
   let studentId: string;
@@ -620,9 +646,14 @@ export async function getStudentProgress(
     );
   }
 
+  const isGrader =
+    currentUser.role === "teacher" && currentUser.teacherMode === "grader";
+
   const student = (await UserModel.findById(studentId)
     .select(
-      "fullName email role targetBand examDate phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests"
+      isGrader
+        ? "fullName email role targetBand examDate classLevelLabel milestoneTests"
+        : "fullName email role targetBand examDate phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests"
     )
     .lean()) as {
     _id: Types.ObjectId;
@@ -648,9 +679,9 @@ export async function getStudentProgress(
     status: { $in: ["submitted", "expired"] },
   })
     .select(
-      "_id examId assignmentId startedAt submittedAt scores examKind scoringMode skills questionCount totalPoints correctCount wrongCount blankCount antiCheatReview"
+      "_id examId assignmentId startedAt submittedAt scores examKind examPurpose scoringMode skills questionCount totalPoints correctCount wrongCount blankCount antiCheatReview"
     )
-    .populate("examId", "title kind scoringMode sections.skill sections.part curriculum")
+    .populate("examId", "title kind purpose scoringMode sections.skill sections.part curriculum")
     .sort({ submittedAt: -1, _id: -1 })
     .limit(query.limit ?? 100)
     .lean()) as unknown as Array<{
@@ -661,6 +692,7 @@ export async function getStudentProgress(
     submittedAt?: Date;
     scores?: IAttemptScores;
     examKind?: "practice" | "mock";
+    examPurpose?: "standard" | "placement";
     scoringMode?: "band" | "raw";
     skills?: string[];
     questionCount?: number;
@@ -672,7 +704,23 @@ export async function getStudentProgress(
   }>;
   const hiddenIds = currentUser.role === "student" ? await resolveHiddenAssignmentIdsForStudent(studentId) : [];
   const hiddenAssignmentIds = new Set(hiddenIds);
-  const intelligence = await getStudentIntelligence(studentId, hiddenIds, student.targetBand ?? null, student.examDate);
+  const hasPlacementAttempt = rawAttempts.some(
+    (a) =>
+      a.examPurpose === "placement" ||
+      (a.examId as { purpose?: string } | null)?.purpose === "placement"
+  );
+  const hiddenPlacementAttemptIds =
+    currentUser.role === "student" &&
+    (hasPlacementAttempt || mongoose.connection.readyState === 1)
+      ? await resolveHiddenPlacementAttemptIdsForStudent(studentId)
+      : new Set<string>();
+  const intelligence = await getStudentIntelligence(
+    studentId,
+    hiddenIds,
+    student.targetBand ?? null,
+    student.examDate,
+    { excludeHiddenPlacement: currentUser.role === "student" }
+  );
 
   // Sort chronologically (oldest -> newest) among the latest N attempts so trend charts flow left-to-right.
   const attempts = [...rawAttempts].sort((a, b) => {
@@ -695,8 +743,9 @@ export async function getStudentProgress(
     const scoringMode =
       examKind === "practice" ? "raw" : (attempt.scoringMode ?? exam?.scoringMode);
     if (
-      (attempt.assignmentId && hiddenAssignmentIds.has(attempt.assignmentId.toString()))
-      || OUTCOME_EXCLUDED_REVIEW_STATUSES.some((status) => status === attempt.antiCheatReview?.status)
+      (attempt.assignmentId && hiddenAssignmentIds.has(attempt.assignmentId.toString())) ||
+      hiddenPlacementAttemptIds.has(attempt._id.toString()) ||
+      OUTCOME_EXCLUDED_REVIEW_STATUSES.some((status) => status === attempt.antiCheatReview?.status)
     ) {
       return {
         attemptId: attempt._id.toString(),
@@ -770,15 +819,15 @@ export async function getStudentProgress(
       email: student.email ?? "",
     },
     studentTracking: {
-      phone: student.phone ?? null,
-      parentPhone: student.parentPhone ?? null,
+      phone: isGrader ? null : (student.phone ?? null),
+      parentPhone: isGrader ? null : (student.parentPhone ?? null),
       classLevelLabel: student.classLevelLabel ?? null,
       targetBand: student.targetBand ?? null,
       examDate: student.examDate ?? null,
       daysToExam: examMeta.daysToExam,
       isExamWithinTwoMonths: examMeta.isExamWithinTwoMonths,
-      tuitionFee: student.tuitionFee ?? null,
-      academicNotes: student.academicNotes ?? null,
+      tuitionFee: isGrader ? null : (student.tuitionFee ?? null),
+      academicNotes: isGrader ? null : (student.academicNotes ?? null),
       milestoneTests: serializeMilestoneTests(student.milestoneTests),
     },
     latest,

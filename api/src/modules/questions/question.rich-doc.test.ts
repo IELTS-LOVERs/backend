@@ -45,6 +45,54 @@ describe("question bank rich-text validation", () => {
 
     expect(result.success).toBe(true);
   });
+
+  it("accepts explanationDoc on bank question items and rejects invalid image nodes", () => {
+    const mediaId = new mongoose.Types.ObjectId().toString();
+    const docWithImg = {
+      type: "doc",
+      content: [{ type: "image", attrs: { mediaId } }],
+    };
+
+    const valid = CreateQuestionSchema.safeParse({
+      body: {
+        skill: "reading",
+        part: 1,
+        groupType: "short_answer",
+        instructions: "Answer",
+        config: {},
+        questions: [
+          {
+            prompt: "Q1",
+            acceptedAnswers: ["ans"],
+            explanation: "Because...",
+            explanationDoc: docWithImg,
+          },
+        ],
+      },
+    });
+    expect(valid.success).toBe(true);
+    if (valid.success) {
+      expect(valid.data.body.questions[0]?.explanationDoc?.type).toBe("doc");
+    }
+
+    const invalid = CreateQuestionSchema.safeParse({
+      body: {
+        skill: "reading",
+        part: 1,
+        groupType: "short_answer",
+        instructions: "Answer",
+        config: {},
+        questions: [
+          {
+            prompt: "Q1",
+            acceptedAnswers: ["ans"],
+            explanationDoc: { type: "doc", content: [{ type: "image", attrs: { src: "data:image/png;base64,abc" } }] },
+          },
+        ],
+      },
+    });
+    expect(invalid.success).toBe(false);
+  });
 });
 
 describe("question bank rich-text serialization", () => {
@@ -64,6 +112,8 @@ describe("question bank rich-text serialization", () => {
           promptDoc: richDoc,
           acceptedAnswers: ["hello"],
           points: 1,
+          explanation: "World",
+          explanationDoc: richDoc,
           mediaIds: [],
         },
         {
@@ -83,11 +133,15 @@ describe("question bank rich-text serialization", () => {
 
     expect(serialized.instructionsDoc?.type).toBe("doc");
     expect(serialized.questions[0]?.promptDoc?.type).toBe("doc");
+    expect(serialized.questions[0]?.explanationDoc?.type).toBe("doc");
     expect(serialized.questions[1]?.promptDoc).toBeUndefined();
+    expect(serialized.questions[1]?.explanationDoc).toBeUndefined();
   });
 
-  it("registers the doc paths on the bank schema", () => {
+  it("registers the doc and richMediaIds paths on the bank schema", () => {
     expect(QuestionModel.schema.path("instructionsDoc")).toBeDefined();
     expect(QuestionModel.schema.path("questions.promptDoc")).toBeDefined();
+    expect(QuestionModel.schema.path("questions.explanationDoc")).toBeDefined();
+    expect(QuestionModel.schema.path("richMediaIds")).toBeDefined();
   });
 });

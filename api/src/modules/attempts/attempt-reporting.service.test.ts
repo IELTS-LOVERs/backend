@@ -5,10 +5,13 @@ import {
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
+import * as minioConfig from "../../config/minio.js";
+import { MediaModel } from "../media/media.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
+import { WritingRevisionModel } from "../writing-revisions/writing-revision.model.js";
 import { UserModel } from "../users/user.model.js";
 import { AttemptModel } from "./attempt.model.js";
 import {
@@ -1227,5 +1230,348 @@ describe("getMyAttempts & listSubmissions", () => {
         ],
       },
     });
+  });
+});
+
+describe("Phase 2 explanationDoc masking & post-submit presigning (getAttemptResult & getAttemptReview)", () => {
+  const studentId = new mongoose.Types.ObjectId().toString();
+  const examId = new mongoose.Types.ObjectId();
+  const qId = new mongoose.Types.ObjectId();
+  const expImgId = new mongoose.Types.ObjectId();
+  const notesImgId = new mongoose.Types.ObjectId();
+  const solDocId = new mongoose.Types.ObjectId();
+  const vocabAudioId = new mongoose.Types.ObjectId();
+  const vocabImgId = new mongoose.Types.ObjectId();
+
+  const expDoc = {
+    type: "doc",
+    content: [{ type: "image", attrs: { mediaId: expImgId.toString() } }],
+  };
+  const notesDoc = {
+    type: "doc",
+    content: [{ type: "image", attrs: { mediaId: notesImgId.toString() } }],
+  };
+
+  it("masks explanationDoc to null and omits richMedia / postSubmissionResources when showScore is false (Invariant I2)", async () => {
+    const attemptId = new mongoose.Types.ObjectId().toString();
+    const mockAttempt = {
+      _id: attemptId,
+      studentId,
+      examId: { _id: examId, title: "Hidden Exam", durationMinutes: 60 },
+      assignmentId: { _id: new mongoose.Types.ObjectId(), showScoreAfterSubmit: false },
+      status: "submitted",
+      answers: [{ questionId: qId, value: "answer" }],
+      scores: { listeningRaw: 1 },
+      resultDetails: [
+        {
+          questionId: qId,
+          questionNumber: 1,
+          groupType: "short_answer",
+          skill: "listening",
+          studentAnswer: "answer",
+          acceptedAnswers: ["answer"],
+          isCorrect: true,
+          explanation: "Secret text",
+          explanationDoc: expDoc,
+          prompt: "Q1",
+        },
+      ],
+    };
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(mockAttempt),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce(
+      mockExamSelectLean({
+        _id: examId,
+        kind: "practice",
+        postSubmissionResources: {
+          solutionNotesDoc: notesDoc,
+          solutionDocumentMediaId: solDocId,
+          vocabularyItems: [
+            { word: "test", meaning: "thử", audioMediaId: vocabAudioId, imageMediaId: vocabImgId },
+          ],
+        },
+        sections: [],
+      })
+    );
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+    const mediaSpy = vi.spyOn(MediaModel, "find");
+
+    const result = await getAttemptResult(attemptId, {
+      id: studentId,
+      role: "student",
+    });
+
+    expect(result.showScore).toBe(false);
+    expect(result.details[0]?.explanation).toBeNull();
+    expect(result.details[0]?.explanationDoc).toBeNull();
+    expect(result.postSubmissionResources).toBeNull();
+    expect(result.richMedia).toBeUndefined();
+    expect(mediaSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns snapshot explanationDoc and presigns richMedia, solutionDocumentUrl, and vocab URLs when showScore is true", async () => {
+    const attemptId = new mongoose.Types.ObjectId().toString();
+    const mockAttempt = {
+      _id: attemptId,
+      studentId,
+      examId: { _id: examId, title: "Visible Exam", durationMinutes: 60 },
+      assignmentId: null,
+      status: "submitted",
+      practiceMode: "premium",
+      answers: [{ questionId: qId, value: "answer" }],
+      scores: { listeningRaw: 1 },
+      resultDetails: [
+        {
+          questionId: qId,
+          questionNumber: 1,
+          groupType: "short_answer",
+          skill: "listening",
+          studentAnswer: "answer",
+          acceptedAnswers: ["answer"],
+          isCorrect: true,
+          explanation: "Snapshot text",
+          explanationDoc: expDoc,
+          prompt: "Q1",
+        },
+      ],
+    };
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(mockAttempt),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce(
+      mockExamSelectLean({
+        _id: examId,
+        kind: "practice",
+        status: "published",
+        postSubmissionResources: {
+          solutionNotesDoc: notesDoc,
+          solutionDocumentMediaId: solDocId,
+          vocabularyItems: [
+            { word: "test", meaning: "thử", audioMediaId: vocabAudioId, imageMediaId: vocabImgId },
+          ],
+        },
+        sections: [],
+      })
+    );
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValueOnce(1 as never);
+    vi.spyOn(MediaModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([
+        { _id: expImgId, key: "uploads/image/exp.png", type: "image", originalName: "exp.png" },
+        { _id: notesImgId, key: "uploads/image/notes.png", type: "image", originalName: "notes.png" },
+        { _id: solDocId, key: "uploads/document/sol.pdf", type: "document", originalName: "sol.pdf" },
+        { _id: vocabAudioId, key: "uploads/audio/v.mp3", type: "audio", originalName: "v.mp3" },
+        { _id: vocabImgId, key: "uploads/image/v.png", type: "image", originalName: "v.png" },
+      ]),
+    } as never);
+    vi.spyOn(minioConfig, "presignGetObject").mockImplementation((key: string) =>
+      Promise.resolve(`https://cdn.example.com/signed/${key}`)
+    );
+
+    const result = await getAttemptResult(attemptId, {
+      id: studentId,
+      role: "student",
+      accountTier: "premium",
+    });
+
+    expect(result.showScore).toBe(true);
+    expect(result.details[0]?.explanationDoc).toEqual(expDoc);
+    expect(result.richMedia).toEqual({
+      [expImgId.toString()]: "https://cdn.example.com/signed/uploads/image/exp.png",
+      [notesImgId.toString()]: "https://cdn.example.com/signed/uploads/image/notes.png",
+    });
+    expect(result.postSubmissionResources?.solutionDocumentUrl).toBe(
+      "https://cdn.example.com/signed/uploads/document/sol.pdf"
+    );
+    expect(result.postSubmissionResources?.vocabularyItems?.[0]?.audioUrl).toBe(
+      "https://cdn.example.com/signed/uploads/audio/v.mp3"
+    );
+    expect(result.postSubmissionResources?.vocabularyItems?.[0]?.imageUrl).toBe(
+      "https://cdn.example.com/signed/uploads/image/v.png"
+    );
+  });
+
+  it("gates post-submit richMedia in getAttemptReview on showScore && !resourcesLocked", async () => {
+    const attemptId = new mongoose.Types.ObjectId().toString();
+    const passageImgId = new mongoose.Types.ObjectId();
+
+    const makeExamDoc = () => ({
+      _id: examId,
+      title: "Review Exam",
+      kind: "practice",
+      durationMinutes: 30,
+      postSubmissionResources: {
+        solutionNotesDoc: notesDoc,
+      },
+      sections: [
+        {
+          _id: new mongoose.Types.ObjectId(),
+          skill: "reading",
+          part: 1,
+          title: "P1",
+          passageDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: passageImgId.toString() } }] },
+          mediaIds: [],
+          questionGroups: [
+            {
+              _id: new mongoose.Types.ObjectId(),
+              groupType: "short_answer",
+              instructions: "",
+              config: {},
+              questions: [
+                {
+                  _id: qId,
+                  questionNumber: 1,
+                  prompt: "Q1",
+                  acceptedAnswers: ["a"],
+                  points: 1,
+                  explanationDoc: expDoc,
+                  mediaIds: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      toObject() {
+        return this;
+      },
+    });
+
+    // 1. Hidden score -> only passageImgId presigned, NOT expImgId / notesImgId
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examId,
+        assignmentId: { _id: new mongoose.Types.ObjectId(), showScoreAfterSubmit: false },
+        status: "submitted",
+        answers: [],
+        questionOrder: [],
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(makeExamDoc()),
+    } as never);
+    vi.spyOn(MediaModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([
+        { _id: passageImgId, key: "uploads/image/p.png", type: "image", originalName: "p.png" },
+      ]),
+    } as never);
+    vi.spyOn(minioConfig, "presignGetObject").mockImplementation((key: string) =>
+      Promise.resolve(`https://cdn.example.com/signed/${key}`)
+    );
+
+    const hiddenReview = await getAttemptReview(attemptId, {
+      id: studentId,
+      role: "student",
+    });
+    expect(hiddenReview.showScore).toBe(false);
+    expect(hiddenReview.exam.richMedia).toEqual({
+      [passageImgId.toString()]: "https://cdn.example.com/signed/uploads/image/p.png",
+    });
+    expect(hiddenReview.richMedia).toBeUndefined();
+
+    // 2. Visible score & unlocked -> post-submit richMedia included
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId: new mongoose.Types.ObjectId(studentId),
+        examId,
+        assignmentId: null,
+        practiceMode: "premium",
+        status: "submitted",
+        answers: [],
+        questionOrder: [],
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(makeExamDoc()),
+    } as never);
+    vi.spyOn(MediaModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue([
+        { _id: passageImgId, key: "uploads/image/p.png", type: "image", originalName: "p.png" },
+        { _id: expImgId, key: "uploads/image/e.png", type: "image", originalName: "e.png" },
+        { _id: notesImgId, key: "uploads/image/n.png", type: "image", originalName: "n.png" },
+      ]),
+    } as never);
+
+    const visibleReview = await getAttemptReview(attemptId, {
+      id: studentId,
+      role: "student",
+      accountTier: "premium",
+    });
+    expect(visibleReview.showScore).toBe(true);
+    expect(visibleReview.richMedia).toEqual({
+      [expImgId.toString()]: "https://cdn.example.com/signed/uploads/image/e.png",
+      [notesImgId.toString()]: "https://cdn.example.com/signed/uploads/image/n.png",
+    });
+  });
+});
+
+describe("getAttemptResult revisionAvailable (BE-6B)", () => {
+  it("returns revisionAvailable=true when published revision exists and showScore=true, and omits it when showScore=false", async () => {
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(mongoose.connection, "readyState", "get").mockReturnValue(1);
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValue(null);
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId,
+        examId,
+        assignmentId: null,
+        status: "submitted",
+        answers: [],
+        scores: {},
+        resultDetails: [],
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce(
+      mockExamSelectLean({ _id: examId, title: "Writing", kind: "practice", sections: [] })
+    );
+    const existsSpy = vi
+      .spyOn(WritingRevisionModel, "exists")
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() } as never);
+
+    const visible = await getAttemptResult(attemptId.toString(), {
+      id: studentId.toString(),
+      role: "student",
+    });
+    expect(existsSpy).toHaveBeenCalledWith({
+      attemptId,
+      publishedToStudent: true,
+    });
+    expect(visible.revisionAvailable).toBe(true);
+
+    // Hidden score -> revisionAvailable not exposed and exists not called
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId,
+        examId,
+        assignmentId: { _id: new mongoose.Types.ObjectId(), showScoreAfterSubmit: false },
+        status: "submitted",
+        answers: [],
+        scores: {},
+        resultDetails: [],
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce(
+      mockExamSelectLean({ _id: examId, title: "Writing", kind: "practice", sections: [] })
+    );
+
+    const hidden = await getAttemptResult(attemptId.toString(), {
+      id: studentId.toString(),
+      role: "student",
+    });
+    expect(hidden.showScore).toBe(false);
+    expect(hidden.revisionAvailable).toBeUndefined();
+    expect(existsSpy).toHaveBeenCalledTimes(1);
   });
 });

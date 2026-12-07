@@ -732,3 +732,103 @@ describe("loadPopulatedExam & presignMediaMap (BE-HIGH-05)", () => {
     ]);
   });
 });
+
+describe("Phase 2 live privacy split (AG-07) & richMedia scoping", () => {
+  it("collectExamMediaIds defaults to includePostSubmitContent=false and omits explanationDoc/solutionNotesDoc/solutionDocumentMediaId/vocab media", () => {
+    const secInstrImg = new mongoose.Types.ObjectId().toString();
+    const passageImg = new mongoose.Types.ObjectId().toString();
+    const grpInstrImg = new mongoose.Types.ObjectId().toString();
+    const tplImg = new mongoose.Types.ObjectId().toString();
+    const promptImg = new mongoose.Types.ObjectId().toString();
+    const expImg = new mongoose.Types.ObjectId().toString();
+    const notesImg = new mongoose.Types.ObjectId().toString();
+    const solDocId = new mongoose.Types.ObjectId().toString();
+    const vocabAudioId = new mongoose.Types.ObjectId().toString();
+    const vocabImgId = new mongoose.Types.ObjectId().toString();
+
+    const examStub = {
+      _id: new mongoose.Types.ObjectId(),
+      title: "Privacy Split Exam",
+      postSubmissionResources: {
+        solutionDocumentMediaId: solDocId,
+        solutionNotesDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: notesImg } }] },
+        vocabularyItems: [
+          {
+            word: "ephemeral",
+            meaning: "ngắn ngủi",
+            audioMediaId: vocabAudioId,
+            imageMediaId: vocabImgId,
+          },
+        ],
+      },
+      sections: [
+        {
+          skill: "reading",
+          part: 1,
+          title: "Passage 1",
+          instructionsDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: secInstrImg } }] },
+          passageDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: passageImg } }] },
+          mediaIds: [],
+          questionGroups: [
+            {
+              _id: new mongoose.Types.ObjectId(),
+              groupType: "note_completion",
+              instructions: "Complete",
+              instructionsDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: grpInstrImg } }] },
+              config: {
+                templateDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: tplImg } }] },
+              },
+              questions: [
+                {
+                  _id: new mongoose.Types.ObjectId(),
+                  questionNumber: 1,
+                  prompt: "Q1",
+                  promptDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: promptImg } }] },
+                  explanationDoc: { type: "doc", content: [{ type: "image", attrs: { mediaId: expImg } }] },
+                  acceptedAnswers: ["ans"],
+                  points: 1,
+                  mediaIds: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    } as unknown as IExam;
+
+    const liveIds = collectExamMediaIds(examStub);
+    expect(liveIds).toContain(secInstrImg);
+    expect(liveIds).toContain(passageImg);
+    expect(liveIds).toContain(grpInstrImg);
+    expect(liveIds).toContain(tplImg);
+    expect(liveIds).toContain(promptImg);
+    expect(liveIds).not.toContain(expImg);
+    expect(liveIds).not.toContain(notesImg);
+    expect(liveIds).not.toContain(solDocId);
+    expect(liveIds).not.toContain(vocabAudioId);
+    expect(liveIds).not.toContain(vocabImgId);
+
+    const postSubmitIds = collectExamMediaIds(examStub, { includePostSubmitContent: true });
+    expect(postSubmitIds).toContain(expImg);
+    expect(postSubmitIds).toContain(notesImg);
+    expect(postSubmitIds).toContain(solDocId);
+    expect(postSubmitIds).toContain(vocabAudioId);
+    expect(postSubmitIds).toContain(vocabImgId);
+
+    // buildCandidateExam must attach richMedia ONLY for candidate-visible docs
+    const fullUrlMap = new Map<string, string>([
+      [passageImg, "https://cdn.example.com/passage.png"],
+      [promptImg, "https://cdn.example.com/prompt.png"],
+      [expImg, "https://cdn.example.com/secret-exp.png"],
+      [notesImg, "https://cdn.example.com/secret-notes.png"],
+    ]);
+    const candidate = buildCandidateExam(examStub, fullUrlMap);
+    expect(candidate.richMedia).toEqual({
+      [passageImg]: "https://cdn.example.com/passage.png",
+      [promptImg]: "https://cdn.example.com/prompt.png",
+    });
+    expect(JSON.stringify(candidate)).not.toContain("secret-exp");
+    expect(JSON.stringify(candidate)).not.toContain("secret-notes");
+    expect(JSON.stringify(candidate)).not.toContain("explanationDoc");
+  });
+});

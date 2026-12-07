@@ -1,3 +1,4 @@
+import type { TeacherMode } from "../users/user.model.js";
 import * as lifecycle from "./attempt-lifecycle.service.js";
 import * as reporting from "./attempt-reporting.service.js";
 import type { IAttempt } from "./attempt.model.js";
@@ -87,7 +88,12 @@ export async function submitAttempt(
 
 export async function getAttemptResult(
   attemptId: string,
-  currentUser: { id: string; role: string; accountTier?: "free" | "premium" }
+  currentUser: {
+    id: string;
+    role: string;
+    accountTier?: "free" | "premium";
+    teacherMode?: TeacherMode;
+  }
 ): Promise<AttemptResult> {
   return reporting.getAttemptResult(attemptId, currentUser);
 }
@@ -101,13 +107,18 @@ export async function getMyAttempts(
 
 export async function getAttemptReview(
   attemptId: string,
-  currentUser: { id: string; role: string; accountTier?: "free" | "premium" }
+  currentUser: {
+    id: string;
+    role: string;
+    accountTier?: "free" | "premium";
+    teacherMode?: TeacherMode;
+  }
 ): Promise<AttemptReviewResult> {
   return reporting.getAttemptReview(attemptId, currentUser);
 }
 
 export async function listSubmissions(
-  currentUser: { id: string; role: string },
+  currentUser: { id: string; role: string; teacherMode?: TeacherMode },
   query: ListSubmissionsQuery
 ): Promise<SubmissionListResult> {
   return reporting.listSubmissions(currentUser, query);

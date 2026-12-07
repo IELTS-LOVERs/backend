@@ -70,6 +70,45 @@ describe("CreateQuestionSchema", () => {
       }).success
     ).toBe(false);
   });
+
+  it("preserves and validates speakingSupport on BankQuestionItemSchema", () => {
+    const sampleAudioId = "66e8621c262f3b9200000009";
+    const parsed = CreateQuestionSchema.safeParse({
+      body: {
+        skill: "speaking",
+        part: 1,
+        groupType: "speaking_part_1",
+        instructions: "Answer the question",
+        questions: [
+          {
+            prompt: "Do you like reading?",
+            speakingSupport: {
+              sampleAnswerText: "Yes, I read every evening before bed.",
+              sampleAnswerAudioMediaId: sampleAudioId,
+              builder: {
+                directAnswer: "Yes, I really enjoy reading.",
+                reason: "It helps me relax.",
+              },
+              suggestedVocabulary: ["unwind", "page-turner"],
+            },
+          },
+        ],
+      },
+    });
+
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.body.questions[0].speakingSupport).toEqual({
+        sampleAnswerText: "Yes, I read every evening before bed.",
+        sampleAnswerAudioMediaId: sampleAudioId,
+        builder: {
+          directAnswer: "Yes, I really enjoy reading.",
+          reason: "It helps me relax.",
+        },
+        suggestedVocabulary: ["unwind", "page-turner"],
+      });
+    }
+  });
 });
 
 describe("UpdateQuestionSchema", () => {

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authenticate } from "../../common/middlewares/auth.middleware.js";
 import { requireRoles } from "../../common/middlewares/rbac.middleware.js";
+import { requireTeacherMode } from "../../common/middlewares/teacher-mode.middleware.js";
 import { validate } from "../../common/middlewares/validate.middleware.js";
 import * as analyticsController from "./analytics.controller.js";
 import {
@@ -15,6 +16,7 @@ router.get(
   "/exams/:id",
   authenticate,
   requireRoles("teacher", "admin"),
+  requireTeacherMode("full"),
   validate(ExamAnalyticsSchema),
   analyticsController.getExamAnalytics
 );

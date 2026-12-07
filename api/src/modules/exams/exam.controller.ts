@@ -5,7 +5,9 @@ import * as examService from "./exam.service.js";
 import type {
   DeleteExamQuery,
   ListExamsQuery,
+  ReorderCurriculumBody,
   UpdateExamCurriculumBody,
+  UpdateExamLessonBody,
   UpdateExamMetadataBody,
   UpdateExamResourcesBody,
 } from "./exam.validation.js";
@@ -71,6 +73,28 @@ export async function updateExamCurriculum(req: Request, res: Response): Promise
     user.role
   );
   sendSuccess(res, { id, curriculum, message: "Cập nhật lộ trình thành công" });
+}
+
+export async function reorderCurriculum(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const body = req.body as ReorderCurriculumBody;
+  const result = await examService.reorderCurriculum(body.items, {
+    id: user.id,
+    role: user.role,
+  });
+  sendSuccess(res, result);
+}
+
+export async function updateExamLesson(req: Request, res: Response): Promise<void> {
+  const user = requireUser(req);
+  const id = req.params.id as string;
+  const result = await examService.updateLesson(
+    id,
+    user.id,
+    user.role,
+    req.body as UpdateExamLessonBody
+  );
+  sendSuccess(res, result);
 }
 
 export async function deleteExam(req: Request, res: Response): Promise<void> {

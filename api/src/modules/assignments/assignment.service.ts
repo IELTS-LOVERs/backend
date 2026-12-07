@@ -211,6 +211,13 @@ export async function create(
     throw new BadRequestError("EXAM_NOT_PUBLISHED", "Đề thi chưa được xuất bản.");
   }
 
+  if (exam.purpose === "placement") {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      "Không thể giao đề kiểm tra đầu vào qua bài tập thông thường."
+    );
+  }
+
   if (exam.kind === "practice" && data.allowPractice !== true) {
     throw new BadRequestError(
       "PRACTICE_NOT_ASSIGNABLE",
@@ -276,6 +283,13 @@ export async function bulkCreate(
 
   if (exam.status !== "published") {
     throw new BadRequestError("EXAM_NOT_PUBLISHED", "Đề thi chưa được xuất bản.");
+  }
+
+  if (exam.purpose === "placement") {
+    throw new BadRequestError(
+      "VALIDATION_ERROR",
+      "Không thể giao đề kiểm tra đầu vào qua bài tập thông thường."
+    );
   }
 
   if (exam.kind === "practice" && data.allowPractice !== true) {

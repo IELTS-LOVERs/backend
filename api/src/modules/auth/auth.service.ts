@@ -13,8 +13,10 @@ import {
   UserModel,
   type IUser,
   type IRefreshSession,
+  type TeacherMode,
 } from "../users/user.model.js";
 import { invalidateAuthUserCache } from "../../common/middlewares/auth.middleware.js";
+import { invalidateGraderScopeCache } from "../../common/utils/grader-scope.util.js";
 import { ClassModel } from "../classes/class.model.js";
 import { isSingleDeviceRole } from "./auth.policy.js";
 import type { ChangePasswordBody, LoginBody, RegisterBody } from "./auth.validation.js";
@@ -67,6 +69,8 @@ export interface AccessTokenPayload {
   type?: "access";
   /** ID phiên đăng nhập (dùng cho chính sách một thiết bị). */
   sid?: string;
+  /** Chế độ giáo viên ("full" | "grader"), chỉ gắn cho role === "teacher". */
+  tm?: TeacherMode;
 }
 
 export interface RefreshTokenPayload {
@@ -88,8 +92,15 @@ function buildPayload(user: IUser) {
 }
 
 export function signAccessToken(user: IUser, sid: string = crypto.randomUUID()): string {
+  const tm: TeacherMode | undefined =
+    user.role === "teacher" ? (user.teacherProfile?.mode ?? "full") : undefined;
   return jwt.sign(
-    { ...buildPayload(user), type: "access", sid },
+    {
+      ...buildPayload(user),
+      type: "access",
+      sid,
+      ...(tm !== undefined ? { tm } : {}),
+    },
     env.JWT_ACCESS_SECRET,
     {
       expiresIn: env.JWT_ACCESS_EXPIRES_IN as jwt.SignOptions["expiresIn"],
@@ -313,6 +324,7 @@ export async function register(
         { _id: targetClass._id },
         { $addToSet: { students: user._id } }
       );
+      invalidateGraderScopeCache();
       user.pendingClassCode = undefined;
       await UserModel.updateOne(
         { _id: user._id },
