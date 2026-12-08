@@ -6,8 +6,10 @@ import { app } from "../../app.js";
 import { invalidateAuthUserCache } from "../../common/middlewares/auth.middleware.js";
 import { env } from "../../config/env.js";
 import { minioClient, minioPresignClient } from "../../config/minio.js";
+import * as graderScopeUtil from "../../common/utils/grader-scope.util.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { signAccessToken } from "../auth/auth.service.js";
+import { TeacherGradingRequestModel } from "../billing/teacher-grading-request.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { UserModel, type IUser } from "../users/user.model.js";
@@ -695,5 +697,46 @@ describe("SpeakingRecording lifecycle service", () => {
     const body = (await res.json()) as { success: boolean; data: { uploadUrl: string } };
     expect(body.success).toBe(true);
     expect(body.data.uploadUrl).toBe("https://minio.local/put");
+  });
+
+  it("listAttemptRecordings passes 'speaking' to canTeacherViewAttempt and blocks writing-only paid-request grader", async () => {
+    const graderId = new mongoose.Types.ObjectId();
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValueOnce({
+        _id: attemptId,
+        studentId,
+        examId: { _id: examId, createdBy: new mongoose.Types.ObjectId() },
+        assignmentId: null,
+        status: "submitted",
+        skills: ["writing", "speaking"],
+      }),
+    } as never);
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: false,
+      canGradePaidRequests: true,
+    });
+    const reqFindSpy = vi
+      .spyOn(TeacherGradingRequestModel, "findOne")
+      .mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue(null),
+        }),
+      } as never);
+
+    await expect(
+      listAttemptRecordings(attemptId.toString(), {
+        id: graderId.toString(),
+        role: "teacher",
+        teacherMode: "grader",
+      })
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    expect(reqFindSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId, skill: "speaking" })
+    );
   });
 });

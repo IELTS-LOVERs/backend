@@ -16,9 +16,12 @@ import {
 import { logger } from "../../common/utils/logger.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { CollectionModel } from "../collections/collection.model.js";
+import { CourseLessonModel } from "../courses/course-lesson.model.js";
+import { CourseModel } from "../courses/course.model.js";
 import { ExamImportJobModel } from "../exam-import/exam-import-job.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { QuestionModel } from "../questions/question.model.js";
+import { collectRichDocMediaIds } from "../rich-text/rich-doc.validation.js";
 import { SpeakingRecordingModel } from "../speaking/speaking-recording.model.js";
 import { UserModel } from "../users/user.model.js";
 import { UserVocabularyModel } from "../vocabulary/user-vocabulary.model.js";
@@ -611,9 +614,10 @@ export async function deleteMedia(
         { richMediaIds: media._id },
         { "questions.mediaIds": media._id },
         { "questions.speakingSupport.sampleAnswerAudioMediaId": media._id },
-        // Group-level image / intro audio stored as an id string inside the group config.
+        // Group-level image / intro audio / sample image stored as an id string inside the group config.
         { "config.imageMediaId": mediaIdStr },
         { "config.introAudioMediaId": mediaIdStr },
+        { "config.sampleAnswerImageMediaId": mediaIdStr },
       ],
     }),
     ExamModel.exists({
@@ -686,6 +690,59 @@ export async function deleteMedia(
       "MEDIA_IN_USE",
       "Không thể xóa media đang được sử dụng bởi tác vụ nhập đề."
     );
+  }
+
+  const [usedByCourse, usedByCourseLesson] = await Promise.all([
+    CourseModel.exists({ coverMediaId: media._id }),
+    CourseLessonModel.exists({ "documents.mediaId": media._id }),
+  ]);
+
+  if (usedByCourse || usedByCourseLesson) {
+    throw new BadRequestError(
+      "MEDIA_IN_USE",
+      "Không thể xóa media đang được sử dụng bởi khóa học hoặc tài liệu bài học."
+    );
+  }
+
+  const [hasCourseDescriptions, hasLessonSummaries] = await Promise.all([
+    CourseModel.exists({ descriptionDoc: { $ne: null } }),
+    CourseLessonModel.exists({ summaryDoc: { $ne: null } }),
+  ]);
+
+  if (hasCourseDescriptions) {
+    const coursesWithDocs = (await CourseModel.find({
+      descriptionDoc: { $ne: null },
+    })
+      .select("descriptionDoc")
+      .lean()) as unknown as Array<{ descriptionDoc?: unknown }>;
+    if (
+      coursesWithDocs.some((c) =>
+        collectRichDocMediaIds(c.descriptionDoc).includes(mediaIdStr)
+      )
+    ) {
+      throw new BadRequestError(
+        "MEDIA_IN_USE",
+        "Không thể xóa media đang được sử dụng trong mô tả khóa học."
+      );
+    }
+  }
+
+  if (hasLessonSummaries) {
+    const lessonsWithDocs = (await CourseLessonModel.find({
+      summaryDoc: { $ne: null },
+    })
+      .select("summaryDoc")
+      .lean()) as unknown as Array<{ summaryDoc?: unknown }>;
+    if (
+      lessonsWithDocs.some((l) =>
+        collectRichDocMediaIds(l.summaryDoc).includes(mediaIdStr)
+      )
+    ) {
+      throw new BadRequestError(
+        "MEDIA_IN_USE",
+        "Không thể xóa media đang được sử dụng trong tóm tắt bài học."
+      );
+    }
   }
 
   try {

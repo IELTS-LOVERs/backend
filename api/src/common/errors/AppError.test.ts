@@ -6,6 +6,7 @@ import {
   ForbiddenError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  UnauthorizedError,
   type StandardErrorCode,
 } from "./AppError.js";
 
@@ -131,5 +132,37 @@ describe("AppError and StandardErrorCode contracts", () => {
     const mediaInUse = new BadRequestError("MEDIA_IN_USE", "Đang sử dụng");
     expect(mediaInUse.statusCode).toBe(400);
     expect(mediaInUse.errorCode).toBe("MEDIA_IN_USE");
+  });
+
+  it("includes all Phase 10 and Phase 11 StandardErrorCode values", () => {
+    const dot4Errors: Array<{ code: StandardErrorCode; err: AppError; status: number }> = [
+      { code: "BILLING_PLAN_NOT_FOUND", err: new BadRequestError("BILLING_PLAN_NOT_FOUND", "Không tìm thấy gói"), status: 400 },
+      { code: "BILLING_PLAN_INACTIVE", err: new BadRequestError("BILLING_PLAN_INACTIVE", "Gói tạm ngừng"), status: 400 },
+      { code: "ORDER_NOT_FOUND", err: new BadRequestError("ORDER_NOT_FOUND", "Không tìm thấy đơn"), status: 400 },
+      { code: "ORDER_EXPIRED", err: new BadRequestError("ORDER_EXPIRED", "Đơn hết hạn"), status: 400 },
+      { code: "ORDER_ALREADY_PAID", err: new ConflictError("ORDER_ALREADY_PAID", "Đơn đã thanh toán"), status: 409 },
+      { code: "ORDER_CANCEL_FORBIDDEN", err: new BadRequestError("ORDER_CANCEL_FORBIDDEN", "Không thể hủy đơn"), status: 400 },
+      { code: "WEBHOOK_SIGNATURE_INVALID", err: new UnauthorizedError("WEBHOOK_SIGNATURE_INVALID", "Sai chữ ký"), status: 401 },
+      { code: "TEACHER_GRADING_ALREADY_REQUESTED", err: new ConflictError("TEACHER_GRADING_ALREADY_REQUESTED", "Đã yêu cầu"), status: 409 },
+      { code: "TEACHER_GRADING_NOT_ELIGIBLE", err: new BadRequestError("TEACHER_GRADING_NOT_ELIGIBLE", "Không đủ điều kiện"), status: 400 },
+      { code: "INSUFFICIENT_GRADING_CREDITS", err: new ForbiddenError("INSUFFICIENT_GRADING_CREDITS", "Hết lượt"), status: 403 },
+      { code: "COURSE_NOT_FOUND", err: new BadRequestError("COURSE_NOT_FOUND", "Không thấy khóa học"), status: 400 },
+      { code: "COURSE_NOT_PUBLISHED", err: new ForbiddenError("COURSE_NOT_PUBLISHED", "Chưa xuất bản"), status: 403 },
+      { code: "COURSE_ALREADY_ENROLLED", err: new ConflictError("COURSE_ALREADY_ENROLLED", "Đã ghi danh"), status: 409 },
+      { code: "COURSE_NOT_ENROLLED", err: new ForbiddenError("COURSE_NOT_ENROLLED", "Chưa ghi danh"), status: 403 },
+      { code: "COURSE_SLUG_CONFLICT", err: new ConflictError("COURSE_SLUG_CONFLICT", "Trùng slug"), status: 409 },
+      { code: "COURSE_LESSON_NOT_FOUND", err: new BadRequestError("COURSE_LESSON_NOT_FOUND", "Không thấy bài"), status: 400 },
+      { code: "COURSE_PDF_NOT_FOUND", err: new BadRequestError("COURSE_PDF_NOT_FOUND", "Không thấy PDF"), status: 400 },
+      { code: "GOOGLE_AUTH_NOT_CONFIGURED", err: new ServiceUnavailableError("GOOGLE_AUTH_NOT_CONFIGURED", "Chưa cấu hình Google"), status: 503 },
+      { code: "GOOGLE_TOKEN_INVALID", err: new UnauthorizedError("GOOGLE_TOKEN_INVALID", "Token Google lỗi"), status: 401 },
+      { code: "GOOGLE_EMAIL_UNVERIFIED", err: new UnauthorizedError("GOOGLE_EMAIL_UNVERIFIED", "Email chưa xác thực"), status: 401 },
+      { code: "NOTIFICATION_NOT_FOUND", err: new BadRequestError("NOTIFICATION_NOT_FOUND", "Không thấy thông báo"), status: 400 },
+    ];
+
+    expect(dot4Errors).toHaveLength(21);
+    for (const item of dot4Errors) {
+      expect(item.err.errorCode).toBe(item.code);
+      expect(item.err.statusCode).toBe(item.status);
+    }
   });
 });

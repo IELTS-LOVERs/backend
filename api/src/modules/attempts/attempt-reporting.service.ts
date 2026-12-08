@@ -15,6 +15,8 @@ import { isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { computeLessonSteps, hasRichContent } from "../../common/utils/lesson-steps.util.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
+import { hasProAccess } from "../../common/utils/pro-access.util.js";
+import { TeacherGradingRequestModel } from "../billing/teacher-grading-request.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { serializePostSubmissionResources } from "../exams/exam.mapper.js";
 import { ExamModel, type ExamKind } from "../exams/exam.model.js";
@@ -107,6 +109,7 @@ async function assertCanViewSubmittedAttempt(
 
     await assertTeacherCanViewAttempt(
       {
+        _id: attempt._id,
         studentId: attempt.studentId,
         examId: examOwnership,
         assignmentId: attempt.assignmentId,
@@ -160,6 +163,8 @@ export async function getAttemptResult(
     id: string;
     role: string;
     accountTier?: "free" | "premium";
+    proExpiresAt?: Date | null;
+    proTrialEndsAt?: Date | null;
     teacherMode?: TeacherMode;
   }
 ): Promise<AttemptResult & { revisionAvailable?: boolean }> {
@@ -394,13 +399,15 @@ export async function getAttemptResult(
     deadline?: Date | null;
   } | null;
 
+  const userHasPro = hasProAccess(currentUser);
   const resourcesLocked = Boolean(
     env.ENABLE_PREMIUM_TIERS &&
       showScore &&
       currentUser.role === "student" &&
       examKind === "practice" &&
       !assignmentDoc &&
-      attempt.practiceMode === "free"
+      attempt.practiceMode === "free" &&
+      !userHasPro
   );
 
   const rawResources =
@@ -495,14 +502,46 @@ export async function getAttemptResult(
   const hasExplanations = details.some((d) =>
     hasRichContent(d.explanationDoc, d.explanation)
   );
+  const isProForSteps = Boolean(assignmentDoc) || hasProAccess(currentUser);
   const postLessonSteps = showScore
-    ? computeLessonSteps(populatedExam, { hasExplanations }).filter(
-        (step) => step !== "pre_vocabulary" && step !== "attempt"
-      )
+    ? computeLessonSteps(populatedExam, {
+        hasExplanations,
+        isProUser: isProForSteps,
+      }).filter((step) => step !== "pre_vocabulary" && step !== "attempt")
     : [];
 
+  const canQueryGradingRequests =
+    Boolean((TeacherGradingRequestModel.find as { mock?: unknown })?.mock) ||
+    (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db));
+
+  const gradingRequestRows =
+    showScore && canQueryGradingRequests
+      ? ((await TeacherGradingRequestModel.find({ attemptId: attempt._id })
+          .select("skill status createdAt completedAt")
+          .sort({ createdAt: -1 })
+          .lean()) as unknown as Array<{
+          _id: Types.ObjectId | string;
+          skill: "writing" | "speaking";
+          status: string;
+          createdAt: Date;
+          completedAt?: Date | null;
+        }>)
+      : [];
+
+  const gradingRequests = gradingRequestRows.map((row) => ({
+    id: String(row._id),
+    skill: row.skill,
+    status: row.status,
+    createdAt: row.createdAt,
+    completedAt: row.completedAt ?? null,
+  }));
+
+  const canQueryWritingRevision =
+    Boolean((WritingRevisionModel.exists as { mock?: unknown })?.mock) ||
+    (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db));
+
   const revisionAvailable =
-    showScore && mongoose.connection.readyState === 1
+    showScore && canQueryWritingRevision
       ? Boolean(
           await WritingRevisionModel.exists({
             attemptId: attempt._id,
@@ -521,6 +560,7 @@ export async function getAttemptResult(
     status: attempt.status,
     showScore,
     ...(showScore ? { revisionAvailable } : {}),
+    ...(showScore && gradingRequests.length > 0 ? { gradingRequests } : {}),
     startedAt,
     submittedAt,
     durationSeconds,
@@ -776,6 +816,8 @@ export async function getAttemptReview(
     id: string;
     role: string;
     accountTier?: "free" | "premium";
+    proExpiresAt?: Date | null;
+    proTrialEndsAt?: Date | null;
     teacherMode?: TeacherMode;
   }
 ): Promise<AttemptReviewResult> {
@@ -790,23 +832,29 @@ export async function getAttemptReview(
 
   const populatedExam = await loadPopulatedExam(examIdRef);
   const examKind = (populatedExam.kind ?? "mock") as ExamKind;
+  const userHasPro = hasProAccess(currentUser);
   const resourcesLocked = Boolean(
     env.ENABLE_PREMIUM_TIERS &&
       showScore &&
       currentUser.role === "student" &&
       examKind === "practice" &&
       !attempt.assignmentId &&
-      attempt.practiceMode === "free"
+      attempt.practiceMode === "free" &&
+      !userHasPro
   );
   const includePostSubmit = showScore && !resourcesLocked;
   const mediaUrlMap = await presignMediaMap(
     populatedExam,
     examMediaPresignTtl(populatedExam.durationMinutes),
-    { includePostSubmitContent: includePostSubmit }
+    {
+      includePostSubmitContent: includePostSubmit,
+      lockPremiumSupport: resourcesLocked,
+    }
   );
   const candidateExam = applyQuestionOrder(
     buildCandidateExam(populatedExam, mediaUrlMap, {
       includePostSubmitContent: includePostSubmit,
+      lockPremiumSupport: resourcesLocked,
     }),
     attempt.questionOrder ?? []
   );

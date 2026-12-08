@@ -19,6 +19,7 @@ import {
 } from "../../common/utils/student-access.js";
 import { toVnDateKey, vnDayStartUtc } from "../practice/vn-date.util.js";
 import { ClassModel } from "../classes/class.model.js";
+import { SubscriptionModel } from "../billing/subscription.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { resolveMediaUrlsByIds } from "../media/media.service.js";
 import {
@@ -647,8 +648,40 @@ export async function updateUserTier(
   assertCanManageTargetUser(user, actor);
   await assertTeacherCanManageStudent(actor, user, { allowUnassigned: false });
 
+  const now = new Date();
   user.accountTier = accountTier;
+  if (accountTier === "free") {
+    user.proExpiresAt = null;
+    user.proTrialEndsAt = null;
+  } else {
+    user.proExpiresAt = null;
+  }
   await user.save();
+
+  if (
+    accountTier === "free" &&
+    (Boolean((SubscriptionModel.updateMany as { mock?: unknown })?.mock) ||
+      (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db)))
+  ) {
+    const actorObjId = OBJECT_ID_REGEX.test(actor.id)
+      ? new mongoose.Types.ObjectId(actor.id)
+      : undefined;
+    await SubscriptionModel.updateMany(
+      { userId: user._id, status: "active" },
+      {
+        $set: { status: "cancelled", endAt: now },
+        $push: {
+          history: {
+            action: "cancelled",
+            source: "admin_grant",
+            ...(actorObjId ? { grantedBy: actorObjId } : {}),
+            note: "Hạ bậc tài khoản về FREE",
+            at: now,
+          },
+        },
+      }
+    );
+  }
   invalidateAuthUserCache(userId);
 
   logger.info("users.tier_updated", {

@@ -26,9 +26,53 @@ describe("ensure-upgrade-indexes script", () => {
     const result = await runEnsureUpgradeIndexes(false);
 
     expect(result.checked).toBe(UPGRADE_INDEX_SPECS.length);
-    expect(result.checked).toBe(51);
-    expect(result.created).toBe(51);
+    expect(result.checked).toBe(98);
+    expect(result.created).toBe(98);
     expect(result.skipped).toBe(0);
+
+    expect(createIndexByCollection.get("ai_jobs")).toHaveBeenCalledWith(
+      { idempotencyKey: 1 },
+      expect.objectContaining({
+        unique: true,
+        partialFilterExpression: { status: { $in: ["queued", "running"] } },
+        background: true,
+      })
+    );
+    expect(createIndexByCollection.get("ai_usage_logs")).toHaveBeenCalledWith(
+      { userId: 1, createdAt: -1 },
+      expect.objectContaining({ background: true })
+    );
+    expect(createIndexByCollection.get("ai_quota_counters")).toHaveBeenCalledWith(
+      { userId: 1, feature: 1, periodKey: 1 },
+      expect.objectContaining({ unique: true, background: true })
+    );
+    expect(createIndexByCollection.get("gradingclaims")).toHaveBeenCalledWith(
+      { attemptId: 1, kind: 1 },
+      expect.objectContaining({ unique: true, background: true })
+    );
+
+    expect(createIndexByCollection.get("users")).toHaveBeenCalledWith(
+      { googleSub: 1 },
+      expect.objectContaining({ unique: true, sparse: true, background: true })
+    );
+    expect(createIndexByCollection.get("paymentorders")).toHaveBeenCalledWith(
+      { orderCode: 1 },
+      expect.objectContaining({ unique: true, background: true })
+    );
+    expect(createIndexByCollection.get("paymentwebhookevents")).toHaveBeenCalledWith(
+      { provider: 1, eventId: 1 },
+      expect.objectContaining({ unique: true, background: true })
+    );
+    expect(createIndexByCollection.get("teachergradingrequests")).toHaveBeenCalledWith(
+      { attemptId: 1, skill: 1 },
+      expect.objectContaining({
+        unique: true,
+        partialFilterExpression: {
+          status: { $in: ["pending_assignment", "queued", "assigned"] },
+        },
+        background: true,
+      })
+    );
 
     expect(createIndexByCollection.get("writingrevisions")).toHaveBeenCalledWith(
       { attemptId: 1, task: 1 },
@@ -160,6 +204,30 @@ describe("ensure-upgrade-indexes script", () => {
       { commentId: 1, userId: 1 },
       expect.objectContaining({ unique: true, background: true })
     );
+    expect(createIndexByCollection.get("courses")).toHaveBeenCalledWith(
+      { slug: 1 },
+      expect.objectContaining({ unique: true, background: true })
+    );
+    expect(createIndexByCollection.get("courseenrollments")).toHaveBeenCalledWith(
+      { userId: 1, courseId: 1 },
+      expect.objectContaining({ unique: true, background: true })
+    );
+    expect(createIndexByCollection.get("courselessonprogresses")).toHaveBeenCalledWith(
+      { userId: 1, lessonId: 1 },
+      expect.objectContaining({ unique: true, background: true })
+    );
+    expect(createIndexByCollection.get("discussioncomments")).toHaveBeenCalledWith(
+      { courseLessonId: 1, rootId: 1, isPinned: -1, upvoteCount: -1, createdAt: -1 },
+      expect.objectContaining({ background: true })
+    );
+    expect(createIndexByCollection.get("inappnotifications")).toHaveBeenCalledWith(
+      { userId: 1, isRead: 1, createdAt: -1 },
+      expect.objectContaining({ background: true })
+    );
+    expect(createIndexByCollection.get("inappnotifications")).toHaveBeenCalledWith(
+      { createdAt: 1 },
+      expect.objectContaining({ expireAfterSeconds: 7_776_000, background: true })
+    );
   });
 
   it("supports dry-run without calling createIndex", async () => {
@@ -180,8 +248,8 @@ describe("ensure-upgrade-indexes script", () => {
 
     const result = await runEnsureUpgradeIndexes(true);
 
-    expect(result.checked).toBe(51);
-    expect(result.created).toBe(51);
+    expect(result.checked).toBe(98);
+    expect(result.created).toBe(98);
     expect(result.skipped).toBe(0);
     expect(result.details.every((d) => d.action === "would_create")).toBe(true);
     expect(createIndexSpy).not.toHaveBeenCalled();
@@ -214,9 +282,9 @@ describe("ensure-upgrade-indexes script", () => {
 
     const result = await runEnsureUpgradeIndexes(false);
 
-    expect(result.checked).toBe(51);
+    expect(result.checked).toBe(98);
     expect(result.created).toBe(0);
-    expect(result.skipped).toBe(51);
+    expect(result.skipped).toBe(98);
     expect(createIndexSpy).not.toHaveBeenCalled();
   });
 

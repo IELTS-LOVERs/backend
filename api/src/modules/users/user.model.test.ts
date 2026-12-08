@@ -107,4 +107,28 @@ describe("UserModel", () => {
     });
     await expect(invalidTeacher.validate()).rejects.toThrow();
   });
+
+  it("registers Phase 10/11 fields (googleSub, proExpiresAt, proTrialEndsAt, gradingCredits) with expected defaults and indexes", async () => {
+    expect(UserModel.schema.path("googleSub")).toBeDefined();
+    expect(UserModel.schema.path("proExpiresAt")).toBeDefined();
+    expect(UserModel.schema.path("proTrialEndsAt")).toBeDefined();
+    expect(UserModel.schema.path("gradingCredits")).toBeDefined();
+
+    const indexes = UserModel.schema.indexes();
+    const googleIdx = indexes.find(([fields]) => "googleSub" in fields);
+    expect(googleIdx).toBeDefined();
+    expect(googleIdx?.[0]).toEqual({ googleSub: 1 });
+    expect(googleIdx?.[1]).toMatchObject({ unique: true, sparse: true });
+
+    const doc = new UserModel({
+      email: "pro@example.com",
+      passwordHash: "hashed123",
+      fullName: "Pro Student",
+    });
+    await expect(doc.validate()).resolves.toBeUndefined();
+    expect(doc.gradingCredits).toBe(0);
+
+    doc.gradingCredits = -1;
+    await expect(doc.validate()).rejects.toThrow();
+  });
 });

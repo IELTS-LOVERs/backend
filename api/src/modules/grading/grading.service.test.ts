@@ -14,6 +14,9 @@ import { GradingClaimModel } from "./grading-claim.model.js";
 import { WritingReviewModel } from "./writing-review.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
+import { InAppNotificationModel } from "../notifications/notification.model.js";
+import { PlacementInvitationModel } from "../placement/placement-invitation.model.js";
+import { PlacementResultModel } from "../placement/placement-result.model.js";
 import {
   assertTeacherOwnsAttempt,
   canTeacherGradeAttempt,
@@ -1223,6 +1226,135 @@ describe("BE-6B grading integration (revision & aiFeedback + publishedToStudent)
       { attemptId },
       { $set: { publishedToStudent: true } }
     );
+  });
+
+  it("omits numeric Band score from notifyUser on gradeWriting when placement attempt has visibleToStudent=false or showScoreAfterSubmit=false", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toString();
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    const placementAttempt = {
+      _id: attemptId,
+      studentId,
+      status: "submitted",
+      examKind: "mock",
+      examPurpose: "placement",
+      examId: { createdBy: new mongoose.Types.ObjectId(teacherId), kind: "mock", purpose: "placement" },
+      assignmentId: null,
+      scores: {},
+      save: vi.fn(),
+    };
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(placementAttempt),
+    } as never);
+    vi.spyOn(GradingClaimModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(null),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(null),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOneAndUpdate").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+    vi.spyOn(UserModel, "findById").mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({ milestoneTests: [] }),
+      }),
+    } as never);
+    vi.spyOn(UserModel, "updateOne").mockResolvedValue({} as never);
+    vi.spyOn(PlacementResultModel, "updateOne").mockResolvedValueOnce({} as never);
+    vi.spyOn(PlacementResultModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({ visibleToStudent: false }),
+      }),
+    } as never);
+    vi.spyOn(PlacementInvitationModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({ showScoreAfterSubmit: true }),
+      }),
+    } as never);
+    vi.spyOn(attemptRisk, "refreshAttemptRiskScore").mockResolvedValueOnce(false);
+    mockEmptyPendingQueue();
+    const notifSpy = vi
+      .spyOn(InAppNotificationModel, "create")
+      .mockResolvedValueOnce({} as never);
+
+    await gradeWriting(
+      { attemptId: attemptId.toString(), task1: { score: 7.5 } },
+      teacherId,
+      "teacher"
+    );
+
+    await vi.waitFor(() => {
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+    });
+    const payload = notifSpy.mock.calls[0]?.[0] as unknown as {
+      body: string;
+      metadata: Record<string, unknown>;
+    };
+    expect(payload.body).not.toMatch(/\d/);
+    expect(payload.metadata).not.toHaveProperty("overallWritingScore");
+  });
+
+  it("falls back safely without hanging when PlacementInvitationModel.findOne mockResolvedValueOnce is exhausted", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toString();
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    const placementAttempt = {
+      _id: attemptId,
+      studentId,
+      status: "submitted",
+      examKind: "mock",
+      examPurpose: "placement",
+      examId: { createdBy: new mongoose.Types.ObjectId(teacherId), kind: "mock", purpose: "placement" },
+      assignmentId: null,
+      scores: {},
+      save: vi.fn(),
+    };
+
+    // Exhaust mockResolvedValueOnce before calling gradeWriting (simulating finalizeAttempt -> gradeWriting in same test)
+    const invSpy = vi
+      .spyOn(PlacementInvitationModel, "findOne")
+      .mockResolvedValueOnce({ showScoreAfterSubmit: true } as never);
+    await PlacementInvitationModel.findOne({ attemptId });
+    expect(invSpy).toHaveBeenCalledTimes(1);
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(placementAttempt),
+    } as never);
+    vi.spyOn(GradingClaimModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(null),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(null),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOneAndUpdate").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+    vi.spyOn(UserModel, "findById").mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({ milestoneTests: [] }),
+      }),
+    } as never);
+    vi.spyOn(UserModel, "updateOne").mockResolvedValue({} as never);
+    vi.spyOn(PlacementResultModel, "updateOne").mockResolvedValueOnce({} as never);
+    vi.spyOn(attemptRisk, "refreshAttemptRiskScore").mockResolvedValueOnce(false);
+    mockEmptyPendingQueue();
+    const notifSpy = vi
+      .spyOn(InAppNotificationModel, "create")
+      .mockResolvedValueOnce({} as never);
+
+    const res = await gradeWriting(
+      { attemptId: attemptId.toString(), task1: { score: 7.0 } },
+      teacherId,
+      "teacher"
+    );
+    expect(res.overallWritingScore).toBe(7.0);
+    await vi.waitFor(() => {
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

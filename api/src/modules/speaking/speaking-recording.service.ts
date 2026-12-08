@@ -10,6 +10,7 @@ import {
   canGradeAttempt,
   canTeacherViewAttempt,
 } from "../../common/utils/attempt-access.util.js";
+import { isAttemptScoreHiddenForStudent } from "../../common/utils/score-visibility.util.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
 import { EXAM_GRACE_PERIOD_SECONDS } from "../../config/constants.js";
 import { env } from "../../config/env.js";
@@ -19,7 +20,6 @@ import {
   presignGetObject,
 } from "../../config/minio.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
-import { isHiddenStudentAttempt } from "../attempts/attempt-visibility.util.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { MediaModel } from "../media/media.model.js";
 import {
@@ -659,7 +659,7 @@ export async function listAttemptRecordings(
 
   const attempt = await AttemptModel.findById(attemptId).populate([
     { path: "assignmentId", select: "showScoreAfterSubmit teacherId classId" },
-    { path: "examId", select: "createdBy" },
+    { path: "examId", select: "createdBy purpose" },
   ]);
 
   if (!attempt) {
@@ -680,7 +680,7 @@ export async function listAttemptRecordings(
     } | null;
     if (
       (attempt.status === "submitted" || attempt.status === "expired") &&
-      isHiddenStudentAttempt(actor.role, assignment)
+      (await isAttemptScoreHiddenForStudent(attempt, assignment))
     ) {
       throw new ForbiddenError(
         "SCORE_HIDDEN",
@@ -690,7 +690,7 @@ export async function listAttemptRecordings(
   } else {
     const canView =
       (await canGradeAttempt(attempt, actor, "speaking")) ||
-      (await canTeacherViewAttempt(attempt, actor.id, actor.role, actor.teacherMode)) ||
+      (await canTeacherViewAttempt(attempt, actor.id, actor.role, actor.teacherMode, "speaking")) ||
       (await canStaffViewStudent(actor, studentOwnerId));
     if (!canView) {
       throw new ForbiddenError(

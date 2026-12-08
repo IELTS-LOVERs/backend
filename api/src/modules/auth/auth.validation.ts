@@ -25,6 +25,14 @@ export const ChangePasswordSchema = z.object({
   }),
 });
 
+export const GoogleAuthSchema = z.object({
+  body: z.object({
+    idToken: z.string().trim().min(10, "Google ID token không hợp lệ"),
+    pendingClassCode: z.string().trim().max(12).optional(),
+  }),
+});
+
 export type RegisterBody = z.infer<typeof RegisterSchema>["body"];
 export type LoginBody = z.infer<typeof LoginSchema>["body"];
 export type ChangePasswordBody = z.infer<typeof ChangePasswordSchema>["body"];
+export type GoogleAuthBody = z.infer<typeof GoogleAuthSchema>["body"];

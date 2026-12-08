@@ -20,9 +20,13 @@ export function hasProAccess(
   if (!env.ENABLE_PREMIUM_TIERS) return true;
   if (!user) return false;
   if (user.role === "admin" || user.role === "teacher") return true;
-  if (user.accountTier === "premium") return true;
 
   const nowMs = now.getTime();
+  if (user.accountTier === "premium") {
+    if (!user.proExpiresAt) return true;
+    if (isFutureTimestamp(user.proExpiresAt, nowMs)) return true;
+  }
+
   if (isFutureTimestamp(user.proExpiresAt, nowMs)) return true;
   if (isFutureTimestamp(user.proTrialEndsAt, nowMs)) return true;
 

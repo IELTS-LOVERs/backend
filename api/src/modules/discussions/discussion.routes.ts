@@ -18,7 +18,7 @@ import {
   UpdateDiscussionSchema,
 } from "./discussion.validation.js";
 
-const discussionCommentLimiter = rateLimit({
+export const discussionCommentLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
   limit: 10,
   standardHeaders: true,

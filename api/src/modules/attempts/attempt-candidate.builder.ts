@@ -183,9 +183,10 @@ export function isGroupSampleVisible(
  */
 export function collectExamMediaIds(
   exam: IExam,
-  options?: { includePostSubmitContent?: boolean }
+  options?: { includePostSubmitContent?: boolean; lockPremiumSupport?: boolean }
 ): string[] {
   const includePostSubmit = options?.includePostSubmitContent === true;
+  const lockPremiumSupport = options?.lockPremiumSupport === true;
   const examObj = toRawExamObject(exam) as RawExamObject & {
     sections?: Array<RawPopulatedSection & { questionGroups?: IQuestionGroup[] }>;
   };
@@ -212,7 +213,10 @@ export function collectExamMediaIds(
       addIfValid(group.config?.introAudioMediaId);
       for (const id of collectRichDocMediaIds(group.instructionsDoc)) ids.add(id);
       for (const id of collectRichDocMediaIds(group.config?.templateDoc)) ids.add(id);
-      if (isGroupSampleVisible(group.config, includePostSubmit, examKind)) {
+      if (
+        !lockPremiumSupport &&
+        isGroupSampleVisible(group.config, includePostSubmit, examKind)
+      ) {
         for (const id of collectRichDocMediaIds(group.config?.sampleAnswerDoc)) ids.add(id);
         addIfValid(group.config?.sampleAnswerImageMediaId);
       }
@@ -222,7 +226,11 @@ export function collectExamMediaIds(
           addIfValid(media);
         }
         for (const id of collectRichDocMediaIds(question.promptDoc)) ids.add(id);
-        if (examKind === "practice" && question.speakingSupport) {
+        if (
+          examKind === "practice" &&
+          !lockPremiumSupport &&
+          question.speakingSupport
+        ) {
           addIfValid(question.speakingSupport.sampleAnswerAudioMediaId);
           for (const id of collectRichDocMediaIds(question.speakingSupport.sampleAnswerDoc)) {
             ids.add(id);
@@ -321,7 +329,7 @@ export async function presignMediaIds(
 export async function presignMediaMap(
   exam: IExam,
   ttlSeconds: number,
-  options?: { includePostSubmitContent?: boolean }
+  options?: { includePostSubmitContent?: boolean; lockPremiumSupport?: boolean }
 ): Promise<Map<string, string>> {
   const ids = collectExamMediaIds(exam, options);
   return presignMediaIds(ids, ttlSeconds);
@@ -429,13 +437,16 @@ const POST_SUBMIT_CONFIG_KEYS = new Set<string>([
 export function stripGroupConfig(
   config: Record<string, unknown>,
   includePostSubmitContent = false,
-  opts?: { examKind?: ExamKind }
+  opts?: { examKind?: ExamKind; lockPremiumSupport?: boolean }
 ): Record<string, unknown> {
-  const showSample = isGroupSampleVisible(
-    config,
-    includePostSubmitContent,
-    opts?.examKind ?? "mock"
-  );
+  const showSample =
+    opts?.lockPremiumSupport === true
+      ? false
+      : isGroupSampleVisible(
+          config,
+          includePostSubmitContent,
+          opts?.examKind ?? "mock"
+        );
   const safe: Record<string, unknown> = {};
   for (const key of Object.keys(config)) {
     if (
@@ -452,7 +463,7 @@ export function buildCandidateQuestionGroups(
   groups: IQuestionGroup[],
   urlMap?: Map<string, string>,
   includePostSubmitContent = false,
-  opts?: { examKind?: ExamKind }
+  opts?: { examKind?: ExamKind; lockPremiumSupport?: boolean }
 ): CandidateQuestionGroup[] {
   return groups.map((group) => {
     const groupMedia = resolveGroupImageMedia(group, urlMap);
@@ -489,9 +500,10 @@ export function buildCandidateQuestionGroups(
           .map((item) => toCandidateMediaItem(item, urlMap))
           .filter((m): m is CandidateMediaItem => m !== null);
         const qMediaIds = (q.mediaIds ?? []).map(extractMediaId);
-        const speakingSupport = isPractice
-          ? serializeCandidateSpeakingSupport(q.speakingSupport, urlMap)
-          : undefined;
+        const speakingSupport =
+          isPractice && !opts?.lockPremiumSupport
+            ? serializeCandidateSpeakingSupport(q.speakingSupport, urlMap)
+            : undefined;
         return {
           id: q._id?.toString() ?? "",
           questionNumber: q.questionNumber,
@@ -605,9 +617,10 @@ function serializeCandidateWritingSupport(
 export function buildCandidateExam(
   exam: IExam,
   urlMap?: Map<string, string>,
-  options?: { includePostSubmitContent?: boolean }
+  options?: { includePostSubmitContent?: boolean; lockPremiumSupport?: boolean }
 ): CandidateExam {
   const includePostSubmit = options?.includePostSubmitContent === true;
+  const lockPremiumSupport = options?.lockPremiumSupport === true;
   const examObj = toRawExamObject(exam);
   const examKind = (exam.kind ?? examObj.kind ?? "mock") as ExamKind;
   const isPractice = examKind === "practice";
@@ -639,7 +652,10 @@ export function buildCandidateExam(
       for (const id of collectRichDocMediaIds(group.config?.templateDoc)) {
         candidateDocMediaIds.add(id);
       }
-      if (isGroupSampleVisible(group.config, includePostSubmit, examKind)) {
+      if (
+        !lockPremiumSupport &&
+        isGroupSampleVisible(group.config, includePostSubmit, examKind)
+      ) {
         for (const id of collectRichDocMediaIds(group.config?.sampleAnswerDoc)) {
           candidateDocMediaIds.add(id);
         }
@@ -652,7 +668,7 @@ export function buildCandidateExam(
         for (const id of collectRichDocMediaIds(q.promptDoc)) {
           candidateDocMediaIds.add(id);
         }
-        if (isPractice && q.speakingSupport?.sampleAnswerDoc) {
+        if (isPractice && !lockPremiumSupport && q.speakingSupport?.sampleAnswerDoc) {
           for (const id of collectRichDocMediaIds(q.speakingSupport.sampleAnswerDoc)) {
             candidateDocMediaIds.add(id);
           }
@@ -707,7 +723,7 @@ export function buildCandidateExam(
         section.questionGroups ?? [],
         urlMap,
         includePostSubmit,
-        { examKind }
+        { examKind, lockPremiumSupport }
       );
 
       return {

@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "../../app.js";
 import { invalidateAuthUserCache } from "../../common/middlewares/auth.middleware.js";
+import * as graderScopeUtil from "../../common/utils/grader-scope.util.js";
 import { invalidateGraderScopeCache } from "../../common/utils/grader-scope.util.js";
 import { env } from "../../config/env.js";
 import * as minioConfig from "../../config/minio.js";
@@ -10,6 +11,7 @@ import { signAccessToken } from "../auth/auth.service.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { evaluateQuestionGroupsPerItem } from "../attempts/attempt-grading.js";
 import { getAttemptResult } from "../attempts/attempt-reporting.service.js";
+import { TeacherGradingRequestModel } from "../billing/teacher-grading-request.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { CollectionModel } from "../collections/collection.model.js";
 import { ExamModel, type IExam, type IQuestionGroup } from "../exams/exam.model.js";
@@ -46,6 +48,8 @@ function mockAuthUser(
   opts: {
     id?: mongoose.Types.ObjectId;
     accountTier?: "free" | "premium";
+    proExpiresAt?: Date | null;
+    proTrialEndsAt?: Date | null;
     teacherMode?: TeacherMode;
     teacherProfile?: Record<string, unknown>;
   } = {}
@@ -59,6 +63,8 @@ function mockAuthUser(
     role,
     status: "active",
     accountTier: opts.accountTier ?? "free",
+    ...(opts.proExpiresAt !== undefined ? { proExpiresAt: opts.proExpiresAt } : {}),
+    ...(opts.proTrialEndsAt !== undefined ? { proTrialEndsAt: opts.proTrialEndsAt } : {}),
     teacherMode: opts.teacherMode,
     ...(opts.teacherProfile ? { teacherProfile: opts.teacherProfile } : {}),
     tokenVersion: 0,
@@ -1462,6 +1468,235 @@ describe("BE-3B Lesson Module & Helpers", () => {
       expect(queryStr).toContain("lessonContent.preVocabulary.cards.audioMediaId");
       expect(queryStr).toContain("lessonContent.preVocabulary.cards.imageMediaId");
       expect(queryStr).toContain("lessonContent.postVocabulary.imageMatching.items.imageMediaId");
+    });
+  });
+
+  describe("Phase 10 Pro access & FREE lesson step gating", () => {
+    const originalTierFlag = env.ENABLE_PREMIUM_TIERS;
+
+    afterEach(() => {
+      env.ENABLE_PREMIUM_TIERS = originalTierFlag;
+    });
+
+    it("skips pre_vocabulary, dictation, and post_vocabulary for FREE users when ENABLE_PREMIUM_TIERS=true", async () => {
+      env.ENABLE_PREMIUM_TIERS = true;
+      const { id: studentId, token } = mockAuthUser("student", { accountTier: "free" });
+      const { examDoc, ids } = makePracticeListeningExam();
+      const attemptId = new mongoose.Types.ObjectId();
+
+      vi.spyOn(ExamModel, "findById").mockImplementation((() => {
+        const res = Promise.resolve(examDoc) as Promise<typeof examDoc> & {
+          populate: () => Promise<typeof examDoc>;
+          select: () => { lean: () => Promise<typeof examDoc> };
+          lean: () => Promise<typeof examDoc>;
+        };
+        res.populate = vi.fn().mockResolvedValue(examDoc);
+        res.select = vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(examDoc) });
+        res.lean = vi.fn().mockResolvedValue(examDoc);
+        return res;
+      }) as never);
+      vi.spyOn(AttemptModel, "findById").mockReturnValue({
+        populate: vi.fn().mockResolvedValue({
+          _id: attemptId,
+          studentId,
+          examId: examDoc._id,
+          examKind: "practice",
+          practiceMode: "free",
+          status: "submitted",
+          assignmentId: null,
+          answers: [],
+          resultDetails: [],
+        }),
+      } as never);
+      vi.spyOn(LessonProgressModel, "findOne").mockReturnValue({
+        lean: vi.fn().mockResolvedValue(null),
+      } as never);
+      mockPresignForIds([]);
+      vi.spyOn(minioConfig, "presignGetObject").mockResolvedValue(
+        "https://minio.local/signed"
+      );
+
+      const preRes = await fetch(
+        `${baseUrl}/api/practice/exams/${examDoc._id.toString()}/lesson/pre`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      expect(preRes.status).toBe(200);
+      const preBody = (await preRes.json()) as {
+        data: { steps: string[]; preVocabulary: unknown; preVocabularyLocked?: boolean };
+      };
+      expect(preBody.data.steps).toEqual(["attempt", "resources"]);
+      expect(preBody.data.preVocabulary).toBeNull();
+      expect(preBody.data.preVocabularyLocked).toBe(true);
+
+      const warmupRes = await fetch(
+        `${baseUrl}/api/practice/exams/${examDoc._id.toString()}/lesson/warmup/check`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ answers: [] }),
+        }
+      );
+      expect(warmupRes.status).toBe(403);
+      const warmupBody = (await warmupRes.json()) as { error: { code: string } };
+      expect(warmupBody.error.code).toBe("PREMIUM_REQUIRED");
+
+      const lessonRes = await fetch(
+        `${baseUrl}/api/attempts/${attemptId.toString()}/lesson`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      expect(lessonRes.status).toBe(200);
+      const lessonBody = (await lessonRes.json()) as {
+        data: { steps: string[]; resourcesLocked: boolean };
+      };
+      expect(lessonBody.data.steps).toEqual(["attempt", "resources"]);
+      expect(lessonBody.data.resourcesLocked).toBe(true);
+
+      const progressRes = await fetch(
+        `${baseUrl}/api/attempts/${attemptId.toString()}/lesson/progress`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ currentStep: "dictation" }),
+        }
+      );
+      expect(progressRes.status).toBe(400);
+      const progressBody = (await progressRes.json()) as { error: { code: string } };
+      expect(progressBody.error.code).toBe("LESSON_STEP_UNAVAILABLE");
+
+      const checkRes = await fetch(
+        `${baseUrl}/api/attempts/${attemptId.toString()}/lesson/check`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            step: "dictation",
+            answers: { [`${ids.seg1Id.toString()}:b1`]: "hi" },
+          }),
+        }
+      );
+      expect(checkRes.status).toBe(400);
+      const checkBody = (await checkRes.json()) as { error: { code: string } };
+      expect(checkBody.error.code).toBe("LESSON_STEP_UNAVAILABLE");
+    });
+
+    it("grants Pro lesson access during active proTrialEndsAt and blocks expired proExpiresAt", async () => {
+      env.ENABLE_PREMIUM_TIERS = true;
+      const { examDoc } = makePracticeListeningExam({ isPremium: true });
+
+      vi.spyOn(ExamModel, "findById").mockImplementation((() => {
+        const res = Promise.resolve(examDoc) as Promise<typeof examDoc> & {
+          populate: () => Promise<typeof examDoc>;
+          select: () => { lean: () => Promise<typeof examDoc> };
+          lean: () => Promise<typeof examDoc>;
+        };
+        res.populate = vi.fn().mockResolvedValue(examDoc);
+        res.select = vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(examDoc) });
+        res.lean = vi.fn().mockResolvedValue(examDoc);
+        return res;
+      }) as never);
+      mockPresignForIds([]);
+      vi.spyOn(minioConfig, "presignGetObject").mockResolvedValue(
+        "https://minio.local/signed"
+      );
+
+      const trialAuth = mockAuthUser("student", {
+        accountTier: "free",
+        proTrialEndsAt: new Date(Date.now() + 3_600_000),
+      });
+      const trialRes = await fetch(
+        `${baseUrl}/api/practice/exams/${examDoc._id.toString()}/lesson/pre`,
+        { headers: { Authorization: `Bearer ${trialAuth.token}` } }
+      );
+      expect(trialRes.status).toBe(200);
+      const trialBody = (await trialRes.json()) as { data: { steps: string[] } };
+      expect(trialBody.data.steps).toEqual([
+        "pre_vocabulary",
+        "attempt",
+        "dictation",
+        "resources",
+        "post_vocabulary",
+      ]);
+
+      const expiredProAuth = mockAuthUser("student", {
+        accountTier: "premium",
+        proExpiresAt: new Date(Date.now() - 3_600_000),
+      });
+      const expiredRes = await fetch(
+        `${baseUrl}/api/practice/exams/${examDoc._id.toString()}/lesson/pre`,
+        { headers: { Authorization: `Bearer ${expiredProAuth.token}` } }
+      );
+      expect(expiredRes.status).toBe(403);
+      const expiredBody = (await expiredRes.json()) as { error: { code: string } };
+      expect(expiredBody.error.code).toBe("PREMIUM_REQUIRED");
+    });
+
+    it("passes _id: loadedAttempt._id to assertTeacherCanViewAttempt so paid-request grader can access GET /api/attempts/:id/lesson", async () => {
+      const { examDoc, ids } = makePracticeListeningExam();
+      const attemptId = new mongoose.Types.ObjectId();
+      const studentId = new mongoose.Types.ObjectId();
+      const graderId = new mongoose.Types.ObjectId();
+
+      const { token: graderToken } = mockAuthUser("teacher", {
+        id: graderId,
+        teacherMode: "grader",
+        teacherProfile: {
+          mode: "grader",
+          assignedStudentIds: [],
+          assignedClassIds: [],
+          canGradeWriting: true,
+          canGradeSpeaking: false,
+          canGradePaidRequests: true,
+        },
+      });
+      vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+        mode: "grader",
+        studentIds: [],
+        classIds: [],
+        canGradeWriting: true,
+        canGradeSpeaking: false,
+        canGradePaidRequests: true,
+      });
+      vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: attemptId,
+          studentId,
+          examId: ids.examId,
+          examKind: "practice",
+          status: "submitted",
+          assignmentId: null,
+          resultDetails: [],
+        }),
+      } as never);
+      vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValueOnce({
+        select: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValueOnce({
+            _id: new mongoose.Types.ObjectId(),
+            attemptId,
+            skill: "writing",
+          }),
+        }),
+      } as never);
+      vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue(examDoc),
+      } as never);
+      vi.spyOn(LessonProgressModel, "findOne").mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue(null),
+      } as never);
+      mockPresignForIds([ids.audioMediaId.toString()]);
+
+      const res = await fetch(`${baseUrl}/api/attempts/${attemptId.toString()}/lesson`, {
+        headers: { Authorization: `Bearer ${graderToken}` },
+      });
+      expect(res.status).toBe(200);
     });
   });
 });

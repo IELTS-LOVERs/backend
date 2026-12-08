@@ -11,6 +11,7 @@ import {
   ApproveUserSchema,
   CreateUserSchema,
   GetTeacherProfileSchema,
+  GrantProSchema,
   ListStudentsSchema,
   ListUsersSchema,
   RejectUserSchema,
@@ -149,5 +150,14 @@ router.post(
   userController.revokeSessions
 );
 
+const adminUserRouter = Router();
+adminUserRouter.use(authenticate, requireRoles("admin"));
+adminUserRouter.post(
+  "/:id/grant-pro",
+  validate(GrantProSchema),
+  userController.grantPro
+);
+
 export { router as userRoutes };
+export { adminUserRouter as adminUserRoutes };
 export default router;

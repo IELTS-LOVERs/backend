@@ -18,6 +18,10 @@ import * as gradingService from "./grading.service.js";
 import { WritingReviewModel } from "./writing-review.model.js";
 import { WritingRevisionModel } from "../writing-revisions/writing-revision.model.js";
 import { AiWritingFeedbackModel } from "../ai-feedback/ai-writing-feedback.model.js";
+import { TeacherGradingRequestModel } from "../billing/teacher-grading-request.model.js";
+import { InAppNotificationModel } from "../notifications/notification.model.js";
+import { PlacementInvitationModel } from "../placement/placement-invitation.model.js";
+import { PlacementResultModel } from "../placement/placement-result.model.js";
 
 let server: Server;
 let baseUrl: string;
@@ -534,6 +538,224 @@ describe("Speaking grading queue & detail endpoints", () => {
       cueCard: "Describe a memorable trip",
       bulletPoints: ["Where", "When"],
       recording: { url: "https://minio.local/rec.webm", durationMs: 45_000 },
+    });
+  });
+
+  it("POST /api/speaking-evaluations with attemptId completes active TeacherGradingRequest for Practice Speaking", async () => {
+    const graderId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const attemptId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+
+    const { token } = mockAuthUser("teacher", graderId, {
+      mode: "grader",
+      canGradeSpeaking: true,
+    });
+
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+      mode: "grader",
+      classIds: [],
+      studentIds: [],
+      canGradeWriting: false,
+      canGradeSpeaking: true,
+      canGradePaidRequests: true,
+    });
+
+    const attemptDoc = {
+      _id: attemptId,
+      studentId,
+      examId: { _id: examId, createdBy: new mongoose.Types.ObjectId(), kind: "practice" },
+      assignmentId: null,
+      status: "submitted",
+      examKind: "practice",
+      scoringMode: "raw",
+      bandScores: {},
+      save: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValueOnce(attemptDoc),
+    } as never);
+    vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }),
+      }),
+    } as never);
+    vi.spyOn(SpeakingEvaluationModel, "exists").mockResolvedValueOnce(null as never);
+    vi.spyOn(SpeakingEvaluationModel, "create").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+      studentId,
+      attemptId,
+      examId,
+      teacherId: graderId,
+      source: "attempt",
+      countsTowardBand: false,
+      criteria: { fc: 7, lr: 7, gra: 7, p: 7 },
+      overallBand: 7,
+      notes: "Good pace",
+      evaluatedAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    } as never);
+    const updateManySpy = vi
+      .spyOn(TeacherGradingRequestModel, "updateMany")
+      .mockResolvedValueOnce({ modifiedCount: 1 } as never);
+
+    const res = await fetch(`${baseUrl}/api/speaking-evaluations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        attemptId: attemptId.toString(),
+        criteria: { fc: 7, lr: 7, gra: 7, p: 7 },
+        overallBand: 7,
+        notes: "Good pace",
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    expect(updateManySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attemptId,
+        skill: "speaking",
+      }),
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          status: "completed",
+          completedBy: graderId,
+        }),
+      })
+    );
+  });
+
+  it("POST /api/speaking-evaluations omits numeric Band from notifyUser when placement attempt hides score", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const attemptId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+    const { token } = mockAuthUser("teacher", teacherId);
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValueOnce({
+        _id: attemptId,
+        studentId,
+        examId: { _id: examId, createdBy: teacherId, kind: "mock", purpose: "placement" },
+        assignmentId: null,
+        status: "submitted",
+        examKind: "mock",
+        examPurpose: "placement",
+        scores: {},
+        save: vi.fn().mockResolvedValue(undefined),
+      }),
+    } as never);
+    vi.spyOn(SpeakingEvaluationModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(SpeakingEvaluationModel, "create").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+      studentId,
+      teacherId,
+      attemptId,
+      examId,
+      source: "attempt",
+      countsTowardBand: true,
+      evaluatedAt: new Date(),
+      overallBand: 7.5,
+    } as never);
+    vi.spyOn(PlacementResultModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce({ visibleToStudent: true }),
+      }),
+    } as never);
+    vi.spyOn(PlacementInvitationModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce({ showScoreAfterSubmit: false }),
+      }),
+    } as never);
+    const notifSpy = vi
+      .spyOn(InAppNotificationModel, "create")
+      .mockResolvedValueOnce({} as never);
+
+    const res = await fetch(`${baseUrl}/api/speaking-evaluations`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        attemptId: attemptId.toString(),
+        overallBand: 7.5,
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    await vi.waitFor(() => {
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+    });
+    const payload = notifSpy.mock.calls[0]?.[0] as unknown as {
+      body: string;
+      metadata: Record<string, unknown>;
+    };
+    expect(payload.body).not.toMatch(/\d/);
+    expect(payload.metadata).not.toHaveProperty("overallBand");
+  });
+
+  it("POST /api/speaking-evaluations falls back safely when PlacementInvitationModel.findOne mockResolvedValueOnce is exhausted", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const attemptId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+    const { token } = mockAuthUser("teacher", teacherId);
+
+    // Exhaust mockResolvedValueOnce prior to the route call
+    vi.spyOn(PlacementInvitationModel, "findOne").mockResolvedValueOnce({
+      showScoreAfterSubmit: true,
+    } as never);
+    await PlacementInvitationModel.findOne({ attemptId });
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValueOnce({
+        _id: attemptId,
+        studentId,
+        examId: { _id: examId, createdBy: teacherId, kind: "mock", purpose: "placement" },
+        assignmentId: null,
+        status: "submitted",
+        examKind: "mock",
+        examPurpose: "placement",
+        scores: {},
+        save: vi.fn().mockResolvedValue(undefined),
+      }),
+    } as never);
+    vi.spyOn(SpeakingEvaluationModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(SpeakingEvaluationModel, "create").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+      studentId,
+      teacherId,
+      attemptId,
+      examId,
+      source: "attempt",
+      countsTowardBand: true,
+      evaluatedAt: new Date(),
+      overallBand: 6.5,
+    } as never);
+    const notifSpy = vi
+      .spyOn(InAppNotificationModel, "create")
+      .mockResolvedValueOnce({} as never);
+
+    const res = await fetch(`${baseUrl}/api/speaking-evaluations`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        attemptId: attemptId.toString(),
+        overallBand: 6.5,
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    await vi.waitFor(() => {
+      expect(notifSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

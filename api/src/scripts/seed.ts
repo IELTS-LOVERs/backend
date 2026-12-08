@@ -2,6 +2,7 @@ import bcrypt from "bcrypt";
 import mongoose from "mongoose";
 import { connectDB, disconnectDB } from "../config/database.js";
 import { AssignmentModel } from "../modules/assignments/assignment.model.js";
+import { ensureDefaultBillingPlans } from "../modules/billing/billing.seed.js";
 import { ClassModel } from "../modules/classes/class.model.js";
 import { generateClassCode } from "../modules/classes/class.service.js";
 import { ExamModel } from "../modules/exams/exam.model.js";
@@ -305,6 +306,8 @@ async function main(): Promise<void> {
     if (!exam) {
       throw new Error("Không thể tạo đề thi");
     }
+
+    await ensureDefaultBillingPlans();
 
     const deadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
     const assignment = await AssignmentModel.findOneAndUpdate(

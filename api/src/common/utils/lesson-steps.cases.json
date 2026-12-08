@@ -193,5 +193,65 @@
     },
     "ctx": { "hasExplanations": false },
     "expected": ["attempt"]
+  },
+  {
+    "name": "free user on full 5-step listening practice collapses to attempt and resources",
+    "exam": {
+      "kind": "practice",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "listening", "mediaIds": [] }],
+      "postSubmissionResources": { "solutionVideoUrl": "https://youtube.com/watch?v=abc" },
+      "lessonContent": {
+        "preVocabulary": { "cards": [{ "word": "lecture", "meaning": "bài giảng" }] },
+        "dictation": { "segments": [{ "order": 1 }] },
+        "postVocabulary": { "imageMatching": { "showWordBank": false, "items": [{ "acceptedAnswers": ["lecture"] }] } }
+      },
+      "practiceFlow": { "swapStep3And4": false }
+    },
+    "ctx": { "hasExplanations": false, "isProUser": false },
+    "expected": ["attempt", "resources"]
+  },
+  {
+    "name": "free user on full 4-step reading practice with swapStep3And4 collapses to attempt and resources",
+    "exam": {
+      "kind": "practice",
+      "sections": [{ "skill": "reading", "mediaIds": [] }],
+      "lessonContent": {
+        "preVocabulary": { "cards": [{ "word": "arid", "meaning": "khô cằn" }] },
+        "postVocabulary": {
+          "summaryWriting": { "promptText": "Summarize", "minWords": 100, "maxWords": 120 }
+        }
+      },
+      "practiceFlow": { "swapStep3And4": true }
+    },
+    "ctx": { "hasExplanations": true, "isProUser": false },
+    "expected": ["attempt", "resources"]
+  },
+  {
+    "name": "free user on legacy listening practice with no lessonContent and no resources returns only attempt",
+    "exam": {
+      "kind": "practice",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "listening", "mediaIds": [] }]
+    },
+    "ctx": { "hasExplanations": false, "isProUser": false },
+    "expected": ["attempt"]
+  },
+  {
+    "name": "pro user (isProUser: true) on full 5-step listening practice keeps all 5 steps",
+    "exam": {
+      "kind": "practice",
+      "listeningAudioMediaId": "66e8641c262f3b9200000001",
+      "sections": [{ "skill": "listening", "mediaIds": [] }],
+      "postSubmissionResources": { "solutionVideoUrl": "https://youtube.com/watch?v=abc" },
+      "lessonContent": {
+        "preVocabulary": { "cards": [{ "word": "lecture", "meaning": "bài giảng" }] },
+        "dictation": { "segments": [{ "order": 1 }] },
+        "postVocabulary": { "imageMatching": { "showWordBank": false, "items": [{ "acceptedAnswers": ["lecture"] }] } }
+      },
+      "practiceFlow": { "swapStep3And4": false }
+    },
+    "ctx": { "hasExplanations": false, "isProUser": true },
+    "expected": ["pre_vocabulary", "attempt", "dictation", "resources", "post_vocabulary"]
   }
 ]

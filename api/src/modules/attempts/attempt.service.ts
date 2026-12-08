@@ -25,7 +25,7 @@ export async function startAttempt(
   examId: string,
   assignmentId?: string,
   practiceMode?: "free" | "premium",
-  actor?: { role: string; accountTier?: "free" | "premium" },
+  actor?: lifecycle.AttemptActorContext,
   timerOptions?: {
     timerMode?: "default" | "unlimited" | "custom";
     customDurationMinutes?: number;
@@ -52,9 +52,10 @@ export async function finalizeAttempt(
 
 export async function getAttemptForRecovery(
   attemptId: string,
-  studentId: string
+  studentId: string,
+  actor?: lifecycle.AttemptActorContext
 ): Promise<AttemptRecoveryResult> {
-  return lifecycle.getAttemptForRecovery(attemptId, studentId);
+  return lifecycle.getAttemptForRecovery(attemptId, studentId, actor);
 }
 
 export async function getAttemptRevision(
@@ -66,9 +67,10 @@ export async function getAttemptRevision(
 
 export async function getAttemptExam(
   attemptId: string,
-  studentId: string
+  studentId: string,
+  actor?: lifecycle.AttemptActorContext
 ): Promise<AttemptExamResult> {
-  return lifecycle.getAttemptExam(attemptId, studentId);
+  return lifecycle.getAttemptExam(attemptId, studentId, actor);
 }
 
 export async function autosaveAnswers(
@@ -92,6 +94,8 @@ export async function getAttemptResult(
     id: string;
     role: string;
     accountTier?: "free" | "premium";
+    proExpiresAt?: Date | null;
+    proTrialEndsAt?: Date | null;
     teacherMode?: TeacherMode;
   }
 ): Promise<AttemptResult> {
@@ -111,6 +115,8 @@ export async function getAttemptReview(
     id: string;
     role: string;
     accountTier?: "free" | "premium";
+    proExpiresAt?: Date | null;
+    proTrialEndsAt?: Date | null;
     teacherMode?: TeacherMode;
   }
 ): Promise<AttemptReviewResult> {

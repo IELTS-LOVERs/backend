@@ -33,7 +33,11 @@ export async function listExams(req: Request, res: Response): Promise<void> {
 export async function getExam(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const id = req.params.id as string;
-  const exam = await examService.getById(id, user.id, user.role);
+  const exam = await examService.getById(id, user.id, user.role, {
+    accountTier: user.accountTier,
+    proExpiresAt: user.proExpiresAt,
+    proTrialEndsAt: user.proTrialEndsAt,
+  });
   sendSuccess(res, exam);
 }
 

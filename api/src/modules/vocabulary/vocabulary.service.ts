@@ -7,7 +7,7 @@ import {
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { normalizeLexeme } from "../../common/utils/lexeme.util.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
-import { assertScoreVisible } from "../../common/utils/score-visibility.util.js";
+import { assertAttemptScoreVisible } from "../../common/utils/score-visibility.util.js";
 import {
   createInitialSrsState,
   deriveStoredVocabStatus,
@@ -336,7 +336,10 @@ async function verifyPublishedExamAndPostResourcesAccess(
       throw new BadRequestError("EXAM_NOT_SUBMITTED", "Bài thi chưa được nộp.");
     }
 
-    assertScoreVisible(attempt, actor);
+    await assertAttemptScoreVisible(
+      { ...attempt, examId: exam },
+      actor
+    );
   }
 
   return exam;
@@ -976,7 +979,7 @@ export async function reviewVocabulary(
         status: nextStatus,
       },
     },
-    { new: true }
+    { returnDocument: "after" }
   ).lean()) as VocabDocLike | null;
 
   const finalDoc = updated ?? { ...vocab, srs: nextSrs, status: nextStatus };
@@ -1027,7 +1030,7 @@ export async function updateVocabulary(
       ? await UserVocabularyModel.findOneAndUpdate(
           { _id: vocabObjectId, userId: userObjectId },
           updatePayload,
-          { new: true }
+          { returnDocument: "after" }
         ).lean()
       : await UserVocabularyModel.findOne({
           _id: vocabObjectId,

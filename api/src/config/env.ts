@@ -152,6 +152,24 @@ export const EnvSchema = z.object({
   AI_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(2),
   AI_JOB_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
   PLACEMENT_RETAKE_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+
+  // Billing & SePay VietQR (Phase 10)
+  SEPAY_BANK_CODE: z.string().trim().default(""),
+  SEPAY_ACCOUNT_NUMBER: z.string().trim().default(""),
+  SEPAY_ACCOUNT_NAME: z.string().trim().default(""),
+  SEPAY_BANK_MEMO_PREFIX: z.string().trim().default(""),
+  SEPAY_WEBHOOK_AUTH_MODE: z.enum(["hmac", "apikey"]).default("hmac"),
+  SEPAY_WEBHOOK_SECRET: z.string().trim().default(""),
+  SEPAY_API_KEY: z.string().trim().default(""),
+  SEPAY_API_TOKEN: z.string().trim().default(""),
+  SEPAY_API_BASE_URL: z.string().url().default("https://userapi.sepay.vn/v2"),
+  SEPAY_ORDER_CODE_PREFIX: z.string().trim().default("IL"),
+  SEPAY_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
+  BILLING_ORDER_TTL_MINUTES: z.coerce.number().int().positive().default(15),
+  APP_BASE_URL: z.string().url().default("http://localhost:3000"),
+
+  // Google OAuth (Phase 11)
+  GOOGLE_CLIENT_ID: z.string().trim().default(""),
 })
 .superRefine((value, ctx) => {
   for (const message of validateProductionSecrets(value)) {

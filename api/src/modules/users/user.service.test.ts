@@ -9,6 +9,7 @@ import {
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { MediaModel } from "../media/media.model.js";
+import { SubscriptionModel } from "../billing/subscription.model.js";
 import { StudentWarningModel } from "../warnings/warning.model.js";
 import { UserModel, type IUser } from "./user.model.js";
 import { toSafeUser } from "./user.serializer.js";
@@ -64,7 +65,36 @@ describe("toSafeUser", () => {
     expect(safe.targetBand).toBe(7.0);
     expect(safe.status).toBe("active");
     expect(safe.avatarMediaId).toBe(avatarId.toString());
+    expect(safe.proExpiresAt).toBeNull();
+    expect(safe.proTrialEndsAt).toBeNull();
+    expect(safe.gradingCredits).toBe(0);
+    expect(safe.hasGoogleLinked).toBe(false);
     expect((safe as unknown as Record<string, unknown>).passwordHash).toBeUndefined();
+  });
+
+  it("serializes proExpiresAt, proTrialEndsAt, gradingCredits, and hasGoogleLinked when present", () => {
+    const proExpiresAt = new Date("2027-02-01T00:00:00.000Z");
+    const proTrialEndsAt = new Date("2026-12-25T00:00:00.000Z");
+    const safe = toSafeUser({
+      _id: new mongoose.Types.ObjectId(),
+      email: "google@example.com",
+      fullName: "Google User",
+      role: "student",
+      status: "active",
+      accountTier: "premium",
+      googleSub: "google-sub-123",
+      proExpiresAt,
+      proTrialEndsAt,
+      gradingCredits: 5,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    } as unknown as IUser);
+
+    expect(safe.proExpiresAt).toEqual(proExpiresAt);
+    expect(safe.proTrialEndsAt).toEqual(proTrialEndsAt);
+    expect(safe.gradingCredits).toBe(5);
+    expect(safe.hasGoogleLinked).toBe(true);
+    expect((safe as unknown as Record<string, unknown>).googleSub).toBeUndefined();
   });
 
   it("handles optional fields with null defaults", () => {
@@ -717,6 +747,21 @@ describe("user lifecycle, tier, deletion, warnings & IDOR (BE-CRIT-04)", () => {
 
     await updateUserTier(studentId.toString(), "premium", teacherActor);
     expect(studentDoc.accountTier).toBe("premium");
+    expect((studentDoc as { proExpiresAt?: Date | null }).proExpiresAt).toBeNull();
+
+    // Downgrade to free clears proExpiresAt and proTrialEndsAt and invalidates auth cache
+    const invCacheSpy = vi.spyOn(authMiddleware, "invalidateAuthUserCache");
+    (studentDoc as { proExpiresAt?: Date | null }).proExpiresAt = new Date("2027-01-01T00:00:00.000Z");
+    (studentDoc as { proTrialEndsAt?: Date | null }).proTrialEndsAt = new Date("2027-01-01T00:00:00.000Z");
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce(studentDoc as never);
+    vi.spyOn(ClassModel, "exists").mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() });
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null);
+
+    await updateUserTier(studentId.toString(), "free", teacherActor);
+    expect(studentDoc.accountTier).toBe("free");
+    expect((studentDoc as { proExpiresAt?: Date | null }).proExpiresAt).toBeNull();
+    expect((studentDoc as { proTrialEndsAt?: Date | null }).proTrialEndsAt).toBeNull();
+    expect(invCacheSpy).toHaveBeenCalledWith(studentId.toString());
 
     vi.spyOn(UserModel, "findById").mockResolvedValueOnce(studentDoc as never);
     vi.spyOn(ClassModel, "exists").mockResolvedValueOnce(null);
@@ -1078,5 +1123,42 @@ describe("teacherProfile management & grader listRegisteredStudents", () => {
     expect(scoped.students).toHaveLength(1);
     expect(JSON.stringify(capturedQuery)).toContain(s1.toString());
     expect(capturedClassFilter?._id).toEqual({ $in: [classId] });
+  });
+
+  it("updateUserTier('free') cancels active SubscriptionModel with endAt: now and appends history", async () => {
+    const adminActor = { id: new mongoose.Types.ObjectId().toString(), role: "admin" };
+    const studentId = new mongoose.Types.ObjectId();
+    const studentDoc = {
+      _id: studentId,
+      role: "student",
+      accountTier: "premium",
+      proExpiresAt: new Date(Date.now() + 86_400_000),
+      proTrialEndsAt: new Date(Date.now() + 86_400_000),
+      save: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(UserModel, "findById").mockResolvedValueOnce(studentDoc as never);
+    const subUpdateSpy = vi
+      .spyOn(SubscriptionModel, "updateMany")
+      .mockResolvedValueOnce({ modifiedCount: 1 } as never);
+
+    await updateUserTier(studentId.toString(), "free", adminActor);
+
+    expect(studentDoc.accountTier).toBe("free");
+    expect(studentDoc.proExpiresAt).toBeNull();
+    expect(studentDoc.proTrialEndsAt).toBeNull();
+    expect(subUpdateSpy).toHaveBeenCalledWith(
+      { userId: studentId, status: "active" },
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          status: "cancelled",
+          endAt: expect.any(Date),
+        }),
+        $push: expect.objectContaining({
+          history: expect.objectContaining({
+            action: "cancelled",
+          }),
+        }),
+      })
+    );
   });
 });

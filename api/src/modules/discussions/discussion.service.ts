@@ -8,6 +8,13 @@ import {
   NotFoundError,
 } from "../../common/errors/AppError.js";
 import { ExamModel, type RichDocValue } from "../exams/exam.model.js";
+import { CourseEnrollmentModel, type ICourseEnrollment } from "../courses/course-enrollment.model.js";
+import { CourseLessonModel, type ICourseLesson } from "../courses/course-lesson.model.js";
+import { CourseModel, type ICourse } from "../courses/course.model.js";
+import {
+  hasStudentCourseAccess,
+  isStudentCourseLessonUnlocked,
+} from "../courses/course.service.js";
 import { resolveMediaUrlsByIds } from "../media/media.service.js";
 import { UserModel, type TeacherMode, type UserRole } from "../users/user.model.js";
 import {
@@ -63,6 +70,9 @@ export interface DiscussionActor {
   id: string;
   role: string;
   teacherMode?: TeacherMode;
+  accountTier?: string;
+  proExpiresAt?: Date | null;
+  proTrialEndsAt?: Date | null;
 }
 
 export interface CommentAuthorDto {
@@ -74,7 +84,8 @@ export interface CommentAuthorDto {
 
 export interface CommentDto {
   id: string;
-  examId: string;
+  examId?: string;
+  courseLessonId?: string;
   rootId: string | null;
   replyToUserId?: string | null;
   replyToName?: string | null;
@@ -96,6 +107,13 @@ export interface CommentDto {
   canEdit: boolean;
   canDelete: boolean;
   canModerate: boolean;
+}
+
+function isModelMethodAvailable(fn: unknown): boolean {
+  return (
+    Boolean((fn as { mock?: unknown })?.mock) ||
+    (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db))
+  );
 }
 
 function isStaffFull(actor: DiscussionActor): boolean {
@@ -123,6 +141,15 @@ function decodeCursorOffset(cursor?: string): number {
   return Number.isInteger(n) && n >= 0 ? n : 0;
 }
 
+type DiscussionTarget =
+  | { kind: "exam"; examId: Types.ObjectId }
+  | {
+      kind: "course_lesson";
+      courseLessonId: Types.ObjectId;
+      course: ICourse;
+      lesson: ICourseLesson;
+    };
+
 async function assertExamSupportsDiscussion(examId: string): Promise<{
   _id: Types.ObjectId;
   kind: string;
@@ -141,14 +168,175 @@ async function assertExamSupportsDiscussion(examId: string): Promise<{
   };
 }
 
-async function checkStudentDiscussionUnlocked(
-  examObjId: Types.ObjectId,
+async function assertCourseLessonSupportsDiscussion(params: {
+  courseLessonId: string;
+  courseSlug?: string;
+  actor: DiscussionActor;
+}): Promise<{ course: ICourse; lesson: ICourseLesson }> {
+  const staff = isStaffFull(params.actor);
+  let course: ICourse | null = null;
+  let lesson: ICourseLesson | null;
+
+  if (params.courseSlug) {
+    course = (await CourseModel.findOne({
+      slug: params.courseSlug.trim().toLowerCase(),
+    }).lean()) as ICourse | null;
+    if (!course || (course.status !== "published" && !staff)) {
+      throw new NotFoundError("Không tìm thấy khóa học hỗ trợ thảo luận.");
+    }
+    lesson = (await CourseLessonModel.findOne({
+      _id: new mongoose.Types.ObjectId(params.courseLessonId),
+      courseId: course._id,
+    }).lean()) as ICourseLesson | null;
+  } else {
+    lesson = (await CourseLessonModel.findById(params.courseLessonId).lean()) as
+      | ICourseLesson
+      | null;
+    if (lesson) {
+      course = (await CourseModel.findById(lesson.courseId).lean()) as
+        | ICourse
+        | null;
+    }
+  }
+
+  if (
+    !course ||
+    !lesson ||
+    (!staff && (course.status !== "published" || lesson.status !== "published"))
+  ) {
+    throw new NotFoundError("Không tìm thấy bài học hỗ trợ thảo luận.");
+  }
+
+  return { course, lesson };
+}
+
+async function resolveDiscussionTarget(
+  input: { examId?: string; courseLessonId?: string; courseSlug?: string },
   actor: DiscussionActor
-): Promise<{ unlocked: true } | { unlocked: false; totalCount: number }> {
+): Promise<DiscussionTarget> {
+  if (input.courseLessonId) {
+    const { course, lesson } = await assertCourseLessonSupportsDiscussion({
+      courseLessonId: input.courseLessonId,
+      courseSlug: input.courseSlug,
+      actor,
+    });
+    return {
+      kind: "course_lesson",
+      courseLessonId: lesson._id,
+      course,
+      lesson,
+    };
+  }
+  if (input.examId) {
+    const exam = await assertExamSupportsDiscussion(input.examId);
+    return { kind: "exam", examId: exam._id };
+  }
+  throw new BadRequestError(
+    "VALIDATION_ERROR",
+    "Thiếu examId hoặc courseLessonId cho thảo luận."
+  );
+}
+
+function targetFilter(target: DiscussionTarget): Record<string, Types.ObjectId> {
+  return target.kind === "exam"
+    ? { examId: target.examId }
+    : { courseLessonId: target.courseLessonId };
+}
+
+async function canModerateTargetComment(
+  comment: Pick<IDiscussionComment, "courseLessonId">,
+  actor: DiscussionActor
+): Promise<boolean> {
+  if (actor.role === "admin") return true;
+  if (actor.role !== "teacher" || actor.teacherMode === "grader") return false;
+  if (!comment.courseLessonId) return true;
+
+  const lesson = (await CourseLessonModel.findById(comment.courseLessonId).lean()) as
+    | ICourseLesson
+    | null;
+  if (!lesson?.courseId) return false;
+
+  const course = (await CourseModel.findById(lesson.courseId).lean()) as ICourse | null;
+  if (!course?.createdBy) return false;
+
+  return course.createdBy.toString() === actor.id;
+}
+
+function canModerateResolvedTarget(
+  target: DiscussionTarget,
+  actor: DiscussionActor
+): boolean {
+  if (actor.role === "admin") return true;
+  if (actor.role !== "teacher" || actor.teacherMode === "grader") return false;
+  if (target.kind === "exam") return true;
+  return Boolean(
+    target.course.createdBy && target.course.createdBy.toString() === actor.id
+  );
+}
+
+async function checkStudentDiscussionUnlocked(
+  target: DiscussionTarget,
+  actor: DiscussionActor
+): Promise<
+  | { unlocked: true }
+  | {
+      unlocked: false;
+      totalCount: number;
+      reason?: "not_enrolled" | "sequential_locked";
+    }
+> {
   if (actor.role !== "student") return { unlocked: true };
 
+  if (target.kind === "course_lesson") {
+    if (target.lesson.isFreePreview) {
+      return { unlocked: true };
+    }
+    const enrollment = (await CourseEnrollmentModel.findOne({
+      userId: new mongoose.Types.ObjectId(actor.id),
+      courseId: target.course._id,
+    }).lean()) as ICourseEnrollment | null;
+
+    const hasCourseAccess = hasStudentCourseAccess(target.course, enrollment, actor);
+    if (!hasCourseAccess) {
+      const totalCount = await DiscussionCommentModel.countDocuments({
+        courseLessonId: target.courseLessonId,
+        rootId: null,
+        $or: [
+          { status: "visible" },
+          { status: "deleted", replyCount: { $gt: 0 } },
+        ],
+      });
+      return { unlocked: false, totalCount, reason: "not_enrolled" };
+    }
+
+    const lessonUnlocked = await isStudentCourseLessonUnlocked(
+      target.course._id,
+      target.courseLessonId,
+      actor.id,
+      actor,
+      {
+        course: target.course,
+        lesson: target.lesson,
+        enrollment,
+      }
+    );
+    if (!lessonUnlocked) {
+      const totalCount = await DiscussionCommentModel.countDocuments({
+        courseLessonId: target.courseLessonId,
+        rootId: null,
+        $or: [
+          { status: "visible" },
+          { status: "deleted", replyCount: { $gt: 0 } },
+        ],
+      });
+      return { unlocked: false, totalCount, reason: "sequential_locked" };
+    }
+
+    return { unlocked: true };
+  }
+
   const attempts = (await AttemptModel.find({
-    examId: examObjId,
+    examId: target.examId,
     studentId: new mongoose.Types.ObjectId(actor.id),
     status: { $in: ["submitted", "expired"] },
   })
@@ -165,7 +353,7 @@ async function checkStudentDiscussionUnlocked(
   }
 
   const totalCount = await DiscussionCommentModel.countDocuments({
-    examId: examObjId,
+    examId: target.examId,
     rootId: null,
     $or: [
       { status: "visible" },
@@ -176,16 +364,29 @@ async function checkStudentDiscussionUnlocked(
 }
 
 async function assertStudentDiscussionUnlocked(
-  examObjId: Types.ObjectId,
+  target: DiscussionTarget,
   actor: DiscussionActor
 ): Promise<void> {
-  const lockStatus = await checkStudentDiscussionUnlocked(examObjId, actor);
+  const lockStatus = await checkStudentDiscussionUnlocked(target, actor);
   if (!lockStatus.unlocked) {
-    throw new ForbiddenError(
-      "DISCUSSION_LOCKED",
-      `Nộp bài (và được công bố kết quả) để xem ${lockStatus.totalCount} thảo luận.`,
-      { locked: true, totalCount: lockStatus.totalCount }
-    );
+    if (lockStatus.reason === "sequential_locked") {
+      throw new ForbiddenError(
+        "COURSE_LESSON_LOCKED",
+        "Vui lòng hoàn thành bài học trước đó để mở khóa bài học này.",
+        {
+          locked: true,
+          totalCount: lockStatus.totalCount,
+        }
+      );
+    }
+    const message =
+      target.kind === "course_lesson"
+        ? `Ghi danh khóa học để xem và tham gia ${lockStatus.totalCount} thảo luận.`
+        : `Nộp bài (và được công bố kết quả) để xem ${lockStatus.totalCount} thảo luận.`;
+    throw new ForbiddenError("DISCUSSION_LOCKED", message, {
+      locked: true,
+      totalCount: lockStatus.totalCount,
+    });
   }
 }
 
@@ -256,6 +457,7 @@ function serializeComment(
     IDiscussionComment,
     | "_id"
     | "examId"
+    | "courseLessonId"
     | "rootId"
     | "replyToUserId"
     | "authorId"
@@ -276,9 +478,10 @@ function serializeComment(
   actor: DiscussionActor,
   authorMap: Map<string, { fullName: string; role: UserRole; avatarUrl: string | null }>,
   upvotedSet: Set<string>,
-  replies?: CommentDto[]
+  replies?: CommentDto[],
+  canModerateOverride?: boolean
 ): CommentDto {
-  const staff = isStaffFull(actor);
+  const canModerate = canModerateOverride ?? isStaffFull(actor);
   const authorIdStr = doc.authorId.toString();
   const authorInfo = authorMap.get(authorIdStr);
   const replyToIdStr = doc.replyToUserId ? doc.replyToUserId.toString() : null;
@@ -292,15 +495,18 @@ function serializeComment(
 
   const body = isDeleted
     ? "Bình luận đã bị xóa"
-    : isHidden && !staff
+    : isHidden && !canModerate
       ? "Bình luận đã bị ẩn bởi giáo viên."
       : doc.body;
 
-  const includeBodyDoc = Boolean(doc.bodyDoc && !isDeleted && (!isHidden || staff));
+  const includeBodyDoc = Boolean(doc.bodyDoc && !isDeleted && (!isHidden || canModerate));
 
   return {
     id: doc._id.toString(),
-    examId: doc.examId.toString(),
+    ...(doc.examId ? { examId: doc.examId.toString() } : {}),
+    ...(doc.courseLessonId
+      ? { courseLessonId: doc.courseLessonId.toString() }
+      : {}),
     rootId: doc.rootId ? doc.rootId.toString() : null,
     ...(replyToIdStr
       ? {
@@ -326,25 +532,42 @@ function serializeComment(
     reportCount: doc.reportCount ?? 0,
     isPinned: Boolean(doc.isPinned),
     status: doc.status,
-    ...(isHidden && staff && doc.moderation?.reason
+    ...(isHidden && canModerate && doc.moderation?.reason
       ? { moderationReason: doc.moderation.reason }
       : {}),
     createdAt: doc.createdAt,
     ...(doc.editedAt ? { editedAt: doc.editedAt } : {}),
     ...(replies !== undefined ? { replies } : {}),
-    canEdit: !isDeleted && (staff || (isAuthor && withinEditWindow)),
-    canDelete: !isDeleted && (staff || isAuthor),
-    canModerate: staff,
+    canEdit: !isDeleted && (canModerate || (isAuthor && withinEditWindow)),
+    canDelete: !isDeleted && (canModerate || isAuthor),
+    canModerate,
   };
 }
 
 export async function listDiscussions(
-  query: ListDiscussionsQuery,
+  query: ListDiscussionsQuery & { courseSlug?: string },
   actor: DiscussionActor
 ) {
-  const exam = await assertExamSupportsDiscussion(query.examId);
-  const lockStatus = await checkStudentDiscussionUnlocked(exam._id, actor);
+  const target = await resolveDiscussionTarget(
+    {
+      examId: query.examId,
+      courseLessonId: query.courseLessonId,
+      courseSlug: query.courseSlug,
+    },
+    actor
+  );
+  const lockStatus = await checkStudentDiscussionUnlocked(target, actor);
   if (!lockStatus.unlocked) {
+    if (lockStatus.reason === "sequential_locked") {
+      throw new ForbiddenError(
+        "COURSE_LESSON_LOCKED",
+        "Vui lòng hoàn thành bài học trước đó để mở khóa bài học này.",
+        {
+          locked: true,
+          totalCount: lockStatus.totalCount,
+        }
+      );
+    }
     if (query.lockedPreview) {
       return {
         locked: true,
@@ -354,14 +577,18 @@ export async function listDiscussions(
         nextCursor: null,
       };
     }
-    throw new ForbiddenError(
-      "DISCUSSION_LOCKED",
-      `Nộp bài (và được công bố kết quả) để xem ${lockStatus.totalCount} thảo luận.`,
-      { locked: true, totalCount: lockStatus.totalCount }
-    );
+    const lockMsg =
+      target.kind === "course_lesson"
+        ? `Ghi danh khóa học để xem ${lockStatus.totalCount} thảo luận.`
+        : `Nộp bài (và được công bố kết quả) để xem ${lockStatus.totalCount} thảo luận.`;
+    throw new ForbiddenError("DISCUSSION_LOCKED", lockMsg, {
+      locked: true,
+      totalCount: lockStatus.totalCount,
+    });
   }
 
-  const staff = isStaffFull(actor);
+  const scope = targetFilter(target);
+  const staff = canModerateResolvedTarget(target, actor);
   const activeStatuses: DiscussionCommentStatus[] = staff
     ? ["visible", "hidden"]
     : ["visible"];
@@ -382,7 +609,7 @@ export async function listDiscussions(
 
   const [pinnedDocs, rootDocs, totalCount] = await Promise.all([
     DiscussionCommentModel.find({
-      examId: exam._id,
+      ...scope,
       rootId: null,
       isPinned: true,
       status: "visible",
@@ -391,7 +618,7 @@ export async function listDiscussions(
       .limit(MAX_PINNED_PER_EXAM)
       .lean(),
     DiscussionCommentModel.find({
-      examId: exam._id,
+      ...scope,
       rootId: null,
       isPinned: false,
       ...rootVisibilityFilter,
@@ -401,7 +628,7 @@ export async function listDiscussions(
       .limit(limit + 1)
       .lean(),
     DiscussionCommentModel.countDocuments({
-      examId: exam._id,
+      ...scope,
       rootId: null,
       ...rootVisibilityFilter,
     }),
@@ -453,9 +680,9 @@ export async function listDiscussions(
   const mapWithReplies = (root: (typeof allRoots)[number]): CommentDto => {
     const rawReplies = repliesByRoot.get(root._id.toString()) ?? [];
     const serializedReplies = rawReplies.map((rep) =>
-      serializeComment(rep, actor, authorMap, upvotedSet)
+      serializeComment(rep, actor, authorMap, upvotedSet, undefined, staff)
     );
-    return serializeComment(root, actor, authorMap, upvotedSet, serializedReplies);
+    return serializeComment(root, actor, authorMap, upvotedSet, serializedReplies, staff);
   };
 
   return {
@@ -477,10 +704,16 @@ export async function getReplies(
     throw new NotFoundError("Không tìm thấy bình luận gốc.");
   }
 
-  const exam = await assertExamSupportsDiscussion(root.examId.toString());
-  await assertStudentDiscussionUnlocked(exam._id, actor);
+  const target = await resolveDiscussionTarget(
+    {
+      examId: root.examId?.toString(),
+      courseLessonId: root.courseLessonId?.toString(),
+    },
+    actor
+  );
+  await assertStudentDiscussionUnlocked(target, actor);
 
-  const staff = isStaffFull(actor);
+  const staff = canModerateResolvedTarget(target, actor);
   const limit = query.limit ?? 20;
   const offset = decodeCursorOffset(query.cursor);
 
@@ -507,18 +740,25 @@ export async function getReplies(
 
   return {
     items: pageReplies.map((r) =>
-      serializeComment(r, actor, authorMap, upvotedSet)
+      serializeComment(r, actor, authorMap, upvotedSet, undefined, staff)
     ),
     nextCursor,
   };
 }
 
 export async function createComment(
-  input: CreateDiscussionBody,
+  input: CreateDiscussionBody & { courseSlug?: string },
   actor: DiscussionActor
 ): Promise<CommentDto> {
-  const exam = await assertExamSupportsDiscussion(input.examId);
-  await assertStudentDiscussionUnlocked(exam._id, actor);
+  const target = await resolveDiscussionTarget(
+    {
+      examId: input.examId,
+      courseLessonId: input.courseLessonId,
+      courseSlug: input.courseSlug,
+    },
+    actor
+  );
+  await assertStudentDiscussionUnlocked(target, actor);
 
   const staff = isStaffFull(actor);
   const grader = isGrader(actor);
@@ -559,11 +799,13 @@ export async function createComment(
 
   if (input.rootId) {
     const parent = await DiscussionCommentModel.findById(input.rootId).lean();
-    if (
-      !parent ||
-      parent.examId.toString() !== exam._id.toString() ||
-      parent.status !== "visible"
-    ) {
+    const sameTarget =
+      parent &&
+      (target.kind === "exam"
+        ? parent.examId?.toString() === target.examId.toString()
+        : parent.courseLessonId?.toString() === target.courseLessonId.toString());
+
+    if (!parent || !sameTarget || parent.status !== "visible") {
       throw new NotFoundError("Không tìm thấy bình luận gốc để trả lời.");
     }
     actualRootId = parent.rootId ?? parent._id;
@@ -573,7 +815,9 @@ export async function createComment(
   }
 
   const created = await DiscussionCommentModel.create({
-    examId: exam._id,
+    ...(target.kind === "exam"
+      ? { examId: target.examId }
+      : { courseLessonId: target.courseLessonId }),
     rootId: actualRootId,
     ...(actualReplyToUserId ? { replyToUserId: actualReplyToUserId } : {}),
     authorId: new mongoose.Types.ObjectId(actor.id),
@@ -598,7 +842,14 @@ export async function createComment(
     created.authorId,
     created.replyToUserId,
   ]);
-  return serializeComment(created, actor, authorMap, new Set());
+  return serializeComment(
+    created,
+    actor,
+    authorMap,
+    new Set(),
+    undefined,
+    canModerateResolvedTarget(target, actor)
+  );
 }
 
 export async function updateComment(
@@ -612,10 +863,11 @@ export async function updateComment(
   }
 
   const staff = isStaffFull(actor);
+  const canModerate = await canModerateTargetComment(comment, actor);
   const grader = isGrader(actor);
   const isAuthor = comment.authorId.toString() === actor.id;
 
-  if (!staff && !isAuthor) {
+  if (!canModerate && !isAuthor) {
     if (grader) {
       throw new ForbiddenError(
         "TEACHER_MODE_FORBIDDEN",
@@ -628,7 +880,7 @@ export async function updateComment(
     );
   }
 
-  if (!staff) {
+  if (!canModerate) {
     const ageMs = Date.now() - new Date(comment.createdAt).getTime();
     if (ageMs > EDIT_WINDOW_MS) {
       throw new ForbiddenError(
@@ -675,7 +927,7 @@ export async function updateComment(
     buildAuthorMap([comment.authorId, comment.replyToUserId]),
     buildUpvotedSet([comment._id], actor.id),
   ]);
-  return serializeComment(comment, actor, authorMap, upvotedSet);
+  return serializeComment(comment, actor, authorMap, upvotedSet, undefined, canModerate);
 }
 
 export async function deleteComment(
@@ -687,11 +939,11 @@ export async function deleteComment(
     throw new NotFoundError("Không tìm thấy bình luận.");
   }
 
-  const staff = isStaffFull(actor);
+  const canModerate = await canModerateTargetComment(comment, actor);
   const grader = isGrader(actor);
   const isAuthor = comment.authorId.toString() === actor.id;
 
-  if (!staff && !isAuthor) {
+  if (!canModerate && !isAuthor) {
     if (grader) {
       throw new ForbiddenError(
         "TEACHER_MODE_FORBIDDEN",
@@ -746,8 +998,14 @@ export async function toggleVote(
     throw new NotFoundError("Không tìm thấy bình luận.");
   }
 
-  const exam = await assertExamSupportsDiscussion(comment.examId.toString());
-  await assertStudentDiscussionUnlocked(exam._id, actor);
+  const target = await resolveDiscussionTarget(
+    {
+      examId: comment.examId?.toString(),
+      courseLessonId: comment.courseLessonId?.toString(),
+    },
+    actor
+  );
+  await assertStudentDiscussionUnlocked(target, actor);
 
   if (comment.authorId.toString() === actor.id) {
     throw new ForbiddenError(
@@ -808,6 +1066,12 @@ export async function pinComment(
   if (!comment || comment.status !== "visible") {
     throw new NotFoundError("Không tìm thấy bình luận.");
   }
+  if (!(await canModerateTargetComment(comment, actor))) {
+    throw new ForbiddenError(
+      "FORBIDDEN",
+      "Bạn không có quyền ghim bình luận trong khóa học này."
+    );
+  }
   if (comment.rootId !== null) {
     throw new BadRequestError(
       "VALIDATION_ERROR",
@@ -816,8 +1080,11 @@ export async function pinComment(
   }
 
   if (!comment.isPinned) {
+    const pinScope = comment.courseLessonId
+      ? { courseLessonId: comment.courseLessonId }
+      : { examId: comment.examId };
     const pinnedCount = await DiscussionCommentModel.countDocuments({
-      examId: comment.examId,
+      ...pinScope,
       rootId: null,
       isPinned: true,
       status: "visible",
@@ -825,7 +1092,7 @@ export async function pinComment(
     if (pinnedCount >= MAX_PINNED_PER_EXAM) {
       throw new ConflictError(
         "CONFLICT",
-        "Mỗi đề chỉ được ghim tối đa 3 lời giải chuẩn."
+        "Mỗi mục chỉ được ghim tối đa 3 lời giải chuẩn."
       );
     }
 
@@ -839,7 +1106,7 @@ export async function pinComment(
     buildAuthorMap([comment.authorId]),
     buildUpvotedSet([comment._id], actor.id),
   ]);
-  return serializeComment(comment, actor, authorMap, upvotedSet);
+  return serializeComment(comment, actor, authorMap, upvotedSet, undefined, true);
 }
 
 export async function unpinComment(
@@ -849,6 +1116,12 @@ export async function unpinComment(
   const comment = await DiscussionCommentModel.findById(commentId);
   if (!comment || comment.status === "deleted") {
     throw new NotFoundError("Không tìm thấy bình luận.");
+  }
+  if (!(await canModerateTargetComment(comment, actor))) {
+    throw new ForbiddenError(
+      "FORBIDDEN",
+      "Bạn không có quyền bỏ ghim bình luận trong khóa học này."
+    );
   }
 
   if (comment.isPinned) {
@@ -862,7 +1135,7 @@ export async function unpinComment(
     buildAuthorMap([comment.authorId]),
     buildUpvotedSet([comment._id], actor.id),
   ]);
-  return serializeComment(comment, actor, authorMap, upvotedSet);
+  return serializeComment(comment, actor, authorMap, upvotedSet, undefined, true);
 }
 
 export async function hideComment(
@@ -873,6 +1146,12 @@ export async function hideComment(
   const comment = await DiscussionCommentModel.findById(commentId);
   if (!comment || comment.status === "deleted") {
     throw new NotFoundError("Không tìm thấy bình luận.");
+  }
+  if (!(await canModerateTargetComment(comment, actor))) {
+    throw new ForbiddenError(
+      "FORBIDDEN",
+      "Bạn không có quyền ẩn bình luận trong khóa học này."
+    );
   }
 
   comment.status = "hidden";
@@ -890,7 +1169,7 @@ export async function hideComment(
     buildAuthorMap([comment.authorId, comment.replyToUserId]),
     buildUpvotedSet([comment._id], actor.id),
   ]);
-  return serializeComment(comment, actor, authorMap, upvotedSet);
+  return serializeComment(comment, actor, authorMap, upvotedSet, undefined, true);
 }
 
 export async function restoreComment(
@@ -900,6 +1179,12 @@ export async function restoreComment(
   const comment = await DiscussionCommentModel.findById(commentId);
   if (!comment || comment.status === "deleted") {
     throw new NotFoundError("Không tìm thấy bình luận.");
+  }
+  if (!(await canModerateTargetComment(comment, actor))) {
+    throw new ForbiddenError(
+      "FORBIDDEN",
+      "Bạn không có quyền khôi phục bình luận trong khóa học này."
+    );
   }
 
   if (comment.status === "hidden") {
@@ -912,7 +1197,7 @@ export async function restoreComment(
     buildAuthorMap([comment.authorId, comment.replyToUserId]),
     buildUpvotedSet([comment._id], actor.id),
   ]);
-  return serializeComment(comment, actor, authorMap, upvotedSet);
+  return serializeComment(comment, actor, authorMap, upvotedSet, undefined, true);
 }
 
 export async function reportComment(
@@ -924,8 +1209,14 @@ export async function reportComment(
     throw new NotFoundError("Không tìm thấy bình luận.");
   }
 
-  const exam = await assertExamSupportsDiscussion(comment.examId.toString());
-  await assertStudentDiscussionUnlocked(exam._id, actor);
+  const target = await resolveDiscussionTarget(
+    {
+      examId: comment.examId?.toString(),
+      courseLessonId: comment.courseLessonId?.toString(),
+    },
+    actor
+  );
+  await assertStudentDiscussionUnlocked(target, actor);
 
   const actorObjId = new mongoose.Types.ObjectId(actor.id);
   const alreadyReported = (comment.reportedBy ?? []).some(
@@ -965,21 +1256,54 @@ export async function listUnansweredDiscussions(
   const skip = (page - 1) * limit;
   const cutoff = new Date(Date.now() - UNANSWERED_AGE_MS);
 
-  let examScopeMatch: Record<string, unknown> = {};
+  let scopeMatch: Record<string, unknown> = {};
   if (actor.role !== "admin") {
-    const ownedExams = (await ExamModel.find({
-      createdBy: new mongoose.Types.ObjectId(actor.id),
-    })
-      .select("_id")
-      .lean()) as unknown as Array<{ _id: Types.ObjectId }>;
-    const ownedExamIds = ownedExams.map((e) => e._id);
-    if (ownedExamIds.length === 0) {
+    const [ownedExams, ownedCourses] = await Promise.all([
+      ExamModel.find({
+        createdBy: new mongoose.Types.ObjectId(actor.id),
+      })
+        .select("_id")
+        .lean(),
+      isModelMethodAvailable(CourseModel.find)
+        ? CourseModel.find({
+            createdBy: new mongoose.Types.ObjectId(actor.id),
+          })
+            .select("_id")
+            .lean()
+        : Promise.resolve([]),
+    ]);
+    const ownedExamIds = (ownedExams as unknown as Array<{ _id: Types.ObjectId }>).map(
+      (e) => e._id
+    );
+    const ownedCourseIds = (ownedCourses as unknown as Array<{ _id: Types.ObjectId }>).map(
+      (c) => c._id
+    );
+    const ownedLessons =
+      ownedCourseIds.length > 0 && isModelMethodAvailable(CourseLessonModel.find)
+        ? ((await CourseLessonModel.find({
+            courseId: { $in: ownedCourseIds },
+          })
+            .select("_id")
+            .lean()) as unknown as Array<{ _id: Types.ObjectId }>)
+        : [];
+    const ownedLessonIds = ownedLessons.map((l) => l._id);
+
+    if (ownedExamIds.length === 0 && ownedLessonIds.length === 0) {
       return {
         items: [],
         pagination: { page, limit },
       };
     }
-    examScopeMatch = { examId: { $in: ownedExamIds } };
+
+    const scopeBranches: Array<Record<string, unknown>> = [];
+    if (ownedExamIds.length > 0) {
+      scopeBranches.push({ examId: { $in: ownedExamIds } });
+    }
+    if (ownedLessonIds.length > 0) {
+      scopeBranches.push({ courseLessonId: { $in: ownedLessonIds } });
+    }
+    scopeMatch =
+      scopeBranches.length === 1 ? scopeBranches[0]! : { $or: scopeBranches };
   }
 
   const rows = await DiscussionCommentModel.aggregate<
@@ -990,7 +1314,7 @@ export async function listUnansweredDiscussions(
   >([
     {
       $match: {
-        ...examScopeMatch,
+        ...scopeMatch,
         rootId: null,
         authorRole: "student",
         status: "visible",
@@ -1030,6 +1354,15 @@ export async function listUnansweredDiscussions(
     },
     {
       $lookup: {
+        from: CourseLessonModel.collection.name,
+        localField: "courseLessonId",
+        foreignField: "_id",
+        pipeline: [{ $project: { title: 1 } }],
+        as: "lessonMeta",
+      },
+    },
+    {
+      $lookup: {
         from: UserModel.collection.name,
         localField: "authorId",
         foreignField: "_id",
@@ -1039,11 +1372,16 @@ export async function listUnansweredDiscussions(
     },
     {
       $set: {
-        examTitle: { $ifNull: [{ $first: "$examMeta.title" }, "Đề thi"] },
+        examTitle: {
+          $ifNull: [
+            { $first: "$examMeta.title" },
+            { $ifNull: [{ $first: "$lessonMeta.title" }, "Thảo luận"] },
+          ],
+        },
         authorDoc: { $first: "$authorMeta" },
       },
     },
-    { $project: { staffReplies: 0, examMeta: 0, authorMeta: 0 } },
+    { $project: { staffReplies: 0, examMeta: 0, lessonMeta: 0, authorMeta: 0 } },
   ]);
 
   const authorMap = new Map<

@@ -30,8 +30,66 @@ import {
   type SpeakingEvaluation,
   type SpeakingPerQuestionFeedback,
 } from "./speaking-evaluation.model.js";
+import {
+  ACTIVE_TEACHER_GRADING_STATUSES,
+  TeacherGradingRequestModel,
+} from "../billing/teacher-grading-request.model.js";
+import { GradingClaimModel } from "../grading/grading-claim.model.js";
+import { PlacementInvitationModel } from "../placement/placement-invitation.model.js";
+import {
+  PlacementResultModel,
+  resolveHiddenPlacementAttemptIdsForStudent,
+} from "../placement/placement-result.model.js";
+import { notifyUser } from "../notifications/notification.service.js";
 
 const router = Router();
+
+function isModelMethodAvailable(fn: unknown): boolean {
+  return (
+    Boolean((fn as { mock?: unknown })?.mock) ||
+    (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db))
+  );
+}
+
+async function resolveOptionalLeanDoc<T>(
+  model: {
+    findOne: (filter: Record<string, unknown>) => unknown;
+  },
+  filter: Record<string, unknown>,
+  fields: string
+): Promise<T | null> {
+  if (!isModelMethodAvailable(model.findOne)) {
+    return null;
+  }
+  const queryOrPromise = model.findOne(filter);
+  if (!queryOrPromise) {
+    return null;
+  }
+  if (
+    (mongoose.connection.readyState !== 1 || !mongoose.connection.db) &&
+    typeof (queryOrPromise as { getQuery?: unknown }).getQuery === "function"
+  ) {
+    return null;
+  }
+  if (typeof (queryOrPromise as { select?: unknown }).select === "function") {
+    const selected = (
+      queryOrPromise as { select: (f: string) => unknown }
+    ).select(fields);
+    if (
+      selected &&
+      typeof (selected as { lean?: unknown }).lean === "function"
+    ) {
+      return (await (selected as { lean: () => Promise<T | null> }).lean()) ?? null;
+    }
+    return (await (selected as Promise<T | null>)) ?? null;
+  }
+  if (typeof (queryOrPromise as { lean?: unknown }).lean === "function") {
+    return (
+      (await (queryOrPromise as { lean: () => Promise<T | null> }).lean()) ?? null
+    );
+  }
+  return (await (queryOrPromise as Promise<T | null>)) ?? null;
+}
 const id = z.string().regex(/^[0-9a-fA-F]{24}$/, "Mã không hợp lệ");
 const band = z.number().min(0).max(9).multipleOf(0.5);
 const markerSchema = z.object({
@@ -244,6 +302,7 @@ async function list(actor: Actor, query: z.infer<typeof listQuery>) {
 
   let hiddenAttemptIds: Types.ObjectId[] = [];
   if (actor.role === "student") {
+    const hiddenIdSet = new Set<string>();
     const studentAttempts = (await AttemptModel.find({
       studentId: actor.id,
       assignmentId: { $ne: null },
@@ -257,33 +316,44 @@ async function list(actor: Actor, query: z.infer<typeof listQuery>) {
       const hiddenAssignmentIds = await resolveHiddenAssignmentIdSetFromAttempts(
         studentAttempts
       );
-      hiddenAttemptIds = studentAttempts
-        .filter(
-          (a) =>
-            a.assignmentId &&
-            hiddenAssignmentIds.has(a.assignmentId.toString())
-        )
-        .map((a) => a._id);
+      for (const a of studentAttempts) {
+        if (a.assignmentId && hiddenAssignmentIds.has(a.assignmentId.toString())) {
+          hiddenIdSet.add(a._id.toString());
+        }
+      }
     }
+    if (
+      isModelMethodAvailable(PlacementResultModel.find) &&
+      isModelMethodAvailable(PlacementInvitationModel.find)
+    ) {
+      const hiddenPlacementIds = await resolveHiddenPlacementAttemptIdsForStudent(
+        actor.id
+      );
+      for (const pid of hiddenPlacementIds) {
+        hiddenIdSet.add(pid);
+      }
+    }
+    hiddenAttemptIds = [...hiddenIdSet]
+      .filter((hid) => mongoose.isValidObjectId(hid))
+      .map((hid) => new mongoose.Types.ObjectId(hid));
   }
+
+  const studentAttemptFilter: Record<string, unknown> =
+    attemptId && hiddenAttemptIds.length > 0
+      ? {
+          $and: [{ attemptId }, { attemptId: { $nin: hiddenAttemptIds } }],
+        }
+      : attemptId
+        ? { attemptId }
+        : hiddenAttemptIds.length > 0
+          ? { attemptId: { $nin: hiddenAttemptIds } }
+          : {};
 
   const filter: Record<string, unknown> =
     actor.role === "student"
       ? {
           studentId: actor.id,
-          ...(attemptId && hiddenAttemptIds.some((h) => h.toString() === attemptId)
-            ? {
-                $and: [
-                  { attemptId },
-                  { attemptId: { $nin: hiddenAttemptIds } },
-                ],
-              }
-            : {
-                ...(attemptId ? { attemptId } : {}),
-                ...(hiddenAttemptIds.length > 0
-                  ? { attemptId: { $nin: hiddenAttemptIds } }
-                  : {}),
-              }),
+          ...studentAttemptFilter,
         }
       : {
           ...(classId ? { classId } : {}),
@@ -352,8 +422,8 @@ router.post("/", authenticate, requireRoles("teacher", "admin"), validate(z.obje
 
   if (data.attemptId) {
     const attempt = await AttemptModel.findById(data.attemptId).populate([
-      { path: "examId", select: "createdBy kind scoringMode" },
-      { path: "assignmentId", select: "teacherId classId" },
+      { path: "examId", select: "createdBy kind purpose scoringMode" },
+      { path: "assignmentId", select: "teacherId classId showScoreAfterSubmit" },
     ]);
     if (!attempt) {
       throw new NotFoundError("Bài làm không tồn tại.");
@@ -369,6 +439,34 @@ router.post("/", authenticate, requireRoles("teacher", "admin"), validate(z.obje
       { id: actor.id, role: actor.role, teacherMode: actor.teacherMode ?? "full" },
       "speaking"
     );
+    const activeClaim = await resolveOptionalLeanDoc<{
+      teacherId: Types.ObjectId;
+      teacherName?: string;
+    }>(
+      GradingClaimModel,
+      {
+        attemptId: attempt._id,
+        kind: "speaking",
+        expiresAt: { $gt: new Date() },
+      },
+      "teacherId teacherName"
+    );
+    if (activeClaim && activeClaim.teacherId.toString() !== actor.id) {
+      throw new ConflictError(
+        "GRADING_CLAIMED_BY_OTHER",
+        `Bài làm này đang được giáo viên ${activeClaim.teacherName || "khác"} chấm.`
+      );
+    }
+    const assignmentRef = attempt.assignmentId as unknown as {
+      classId?: Types.ObjectId;
+    } | null;
+    let resolvedClassId: Types.ObjectId | string | undefined;
+    if (data.classId) {
+      await loadClass(actor, data.classId);
+      resolvedClassId = data.classId;
+    } else if (assignmentRef?.classId) {
+      resolvedClassId = assignmentRef.classId;
+    }
     if (await SpeakingEvaluationModel.exists({ attemptId: attempt._id })) {
       throw new ConflictError("CONFLICT", "Bài làm này đã được chấm Speaking.");
     }
@@ -377,6 +475,7 @@ router.post("/", authenticate, requireRoles("teacher", "admin"), validate(z.obje
     const exam = attempt.examId as unknown as {
       _id?: Types.ObjectId;
       kind?: string;
+      purpose?: string;
       scoringMode?: string;
     } | null;
     const isPractice =
@@ -394,7 +493,7 @@ router.post("/", authenticate, requireRoles("teacher", "admin"), validate(z.obje
         studentId: attempt.studentId,
         attemptId: attempt._id,
         examId: exam?._id ?? attempt.examId,
-        ...(data.classId ? { classId: data.classId } : {}),
+        ...(resolvedClassId ? { classId: resolvedClassId } : {}),
         teacherId: actor.id,
         source: "attempt",
         countsTowardBand: !isPractice,
@@ -410,7 +509,65 @@ router.post("/", authenticate, requireRoles("teacher", "admin"), validate(z.obje
       attempt as InstanceType<typeof AttemptModel>,
       row.overallBand
     );
+    if (
+      Boolean((TeacherGradingRequestModel.updateMany as { mock?: unknown })?.mock) ||
+      (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db))
+    ) {
+      await TeacherGradingRequestModel.updateMany(
+        {
+          attemptId: attempt._id,
+          skill: "speaking",
+          status: { $in: [...ACTIVE_TEACHER_GRADING_STATUSES] },
+        },
+        {
+          $set: {
+            status: "completed",
+            assignedTeacherId: new mongoose.Types.ObjectId(actor.id),
+            completedBy: new mongoose.Types.ObjectId(actor.id),
+            completedAt: new Date(),
+          },
+        }
+      );
+    }
     void touchUserLastActive(actor.id);
+    const assignmentMeta = attempt.assignmentId as unknown as {
+      showScoreAfterSubmit?: boolean;
+    } | null;
+    const isPlacement =
+      (attempt.examPurpose ?? exam?.purpose ?? "standard") === "placement";
+    let hideScore = assignmentMeta?.showScoreAfterSubmit === false;
+    if (!hideScore && isPlacement && !attempt.assignmentId) {
+      const [placementResult, placementInvitation] = await Promise.all([
+        resolveOptionalLeanDoc<{ visibleToStudent?: boolean }>(
+          PlacementResultModel,
+          { attemptId: attempt._id },
+          "visibleToStudent"
+        ),
+        resolveOptionalLeanDoc<{ showScoreAfterSubmit?: boolean }>(
+          PlacementInvitationModel,
+          { attemptId: attempt._id },
+          "showScoreAfterSubmit"
+        ),
+      ]);
+      if (
+        placementResult?.visibleToStudent === false ||
+        placementInvitation?.showScoreAfterSubmit === false
+      ) {
+        hideScore = true;
+      }
+    }
+    void notifyUser({
+      userId: attempt.studentId,
+      type: "grading_done",
+      title: "Giáo viên đã chấm xong bài Speaking",
+      body: hideScore
+        ? "Bài thi của bạn đã được giáo viên chấm xong. Vào xem nhận xét chi tiết."
+        : `Bài Speaking của bạn đã được giáo viên chấm xong (Band ${row.overallBand.toFixed(1)}).`,
+      linkUrl: `/student/results/${attempt._id.toString()}`,
+      metadata: hideScore
+        ? { attemptId: attempt._id.toString(), skill: "speaking" }
+        : { attemptId: attempt._id.toString(), skill: "speaking", overallBand: row.overallBand },
+    });
     sendSuccess(res, serializeSpeakingEvaluation(row), 201);
     return;
   }
@@ -483,8 +640,8 @@ router.patch("/:id", authenticate, requireRoles("teacher", "admin"), validate(z.
 
   if (existing.attemptId) {
     const attempt = await AttemptModel.findById(existing.attemptId).populate([
-      { path: "examId", select: "createdBy kind scoringMode" },
-      { path: "assignmentId", select: "teacherId classId" },
+      { path: "examId", select: "createdBy kind purpose scoringMode" },
+      { path: "assignmentId", select: "teacherId classId showScoreAfterSubmit" },
     ]);
     if (!attempt) throw new NotFoundError("Bài làm không tồn tại.");
     await assertCanGradeAttempt(
@@ -492,6 +649,24 @@ router.patch("/:id", authenticate, requireRoles("teacher", "admin"), validate(z.
       { id: actor.id, role: actor.role, teacherMode: actor.teacherMode ?? "full" },
       "speaking"
     );
+    const activeClaim = await resolveOptionalLeanDoc<{
+      teacherId: Types.ObjectId;
+      teacherName?: string;
+    }>(
+      GradingClaimModel,
+      {
+        attemptId: attempt._id,
+        kind: "speaking",
+        expiresAt: { $gt: new Date() },
+      },
+      "teacherId teacherName"
+    );
+    if (activeClaim && activeClaim.teacherId.toString() !== actor.id) {
+      throw new ConflictError(
+        "GRADING_CLAIMED_BY_OTHER",
+        `Bài làm này đang được giáo viên ${activeClaim.teacherName || "khác"} chấm.`
+      );
+    }
     await assertAudio(actor, data.audioMediaId ? [data.audioMediaId] : [], true);
     const updated = await SpeakingEvaluationModel.findByIdAndUpdate(
       existing._id,
@@ -504,6 +679,45 @@ router.patch("/:id", authenticate, requireRoles("teacher", "admin"), validate(z.
       updated.overallBand
     );
     void touchUserLastActive(actor.id);
+    const patchAssignmentMeta = attempt.assignmentId as unknown as {
+      showScoreAfterSubmit?: boolean;
+    } | null;
+    const patchExamMeta = attempt.examId as unknown as { purpose?: string } | null;
+    const isPatchPlacement =
+      (attempt.examPurpose ?? patchExamMeta?.purpose ?? "standard") === "placement";
+    let hidePatchScore = patchAssignmentMeta?.showScoreAfterSubmit === false;
+    if (!hidePatchScore && isPatchPlacement && !attempt.assignmentId) {
+      const [placementResult, placementInvitation] = await Promise.all([
+        resolveOptionalLeanDoc<{ visibleToStudent?: boolean }>(
+          PlacementResultModel,
+          { attemptId: attempt._id },
+          "visibleToStudent"
+        ),
+        resolveOptionalLeanDoc<{ showScoreAfterSubmit?: boolean }>(
+          PlacementInvitationModel,
+          { attemptId: attempt._id },
+          "showScoreAfterSubmit"
+        ),
+      ]);
+      if (
+        placementResult?.visibleToStudent === false ||
+        placementInvitation?.showScoreAfterSubmit === false
+      ) {
+        hidePatchScore = true;
+      }
+    }
+    void notifyUser({
+      userId: attempt.studentId,
+      type: "grading_done",
+      title: "Giáo viên đã cập nhật bài chấm Speaking",
+      body: hidePatchScore
+        ? "Bài thi của bạn đã được giáo viên cập nhật nhận xét."
+        : `Bài Speaking của bạn đã được giáo viên cập nhật điểm (Band ${updated.overallBand.toFixed(1)}).`,
+      linkUrl: `/student/results/${attempt._id.toString()}`,
+      metadata: hidePatchScore
+        ? { attemptId: attempt._id.toString(), skill: "speaking" }
+        : { attemptId: attempt._id.toString(), skill: "speaking", overallBand: updated.overallBand },
+    });
     sendSuccess(res, serializeSpeakingEvaluation(updated));
     return;
   }

@@ -1405,4 +1405,121 @@ describe("Concurrency claim/rollback, BE-HIGH-03/10 & E11000 recovery", () => {
       },
     });
   });
+
+  it("uses hasProAccess in startAttempt and strips speakingSupport/sampleAnswer for FREE practice", async () => {
+    const origFlag = env.ENABLE_PREMIUM_TIERS;
+    env.ENABLE_PREMIUM_TIERS = true;
+    try {
+      const sId = new mongoose.Types.ObjectId().toString();
+      const exId = new mongoose.Types.ObjectId().toString();
+      const qId = new mongoose.Types.ObjectId();
+
+      const buildExamDoc = (isPremium: boolean) => ({
+        _id: exId,
+        title: "Speaking Practice",
+        status: "published",
+        kind: "practice",
+        isPremium,
+        durationMinutes: 15,
+        sections: [
+          {
+            _id: new mongoose.Types.ObjectId(),
+            skill: "speaking",
+            part: 2,
+            title: "Part 2",
+            questionGroups: [
+              {
+                _id: new mongoose.Types.ObjectId(),
+                groupType: "speaking_part2",
+                instructions: "Speak",
+                config: {
+                  cueCard: "Describe a trip",
+                  sampleVisibility: "always",
+                  sampleAnswer: "Pro only sample",
+                },
+                questions: [
+                  {
+                    _id: qId,
+                    questionNumber: 1,
+                    prompt: "Tell me about a trip",
+                    speakingSupport: {
+                      sampleAnswer: "Pro speaking sample",
+                      suggestedVocabulary: ["itinerary"],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        toObject: () => buildExamDoc(isPremium),
+      });
+
+      // 1) Expired premium user -> PREMIUM_REQUIRED on isPremium=true
+      vi.spyOn(ExamModel, "findById").mockResolvedValueOnce(buildExamDoc(true) as never);
+      await expect(
+        startAttempt(sId, exId, undefined, undefined, {
+          role: "student",
+          accountTier: "premium",
+          proExpiresAt: new Date(Date.now() - 60_000),
+        } as never)
+      ).rejects.toThrow(ForbiddenError);
+
+      // 2) Free user with active proTrialEndsAt -> allowed on isPremium=true with premium practiceMode
+      vi.spyOn(ExamModel, "findById")
+        .mockResolvedValueOnce(buildExamDoc(true) as never)
+        .mockReturnValueOnce({
+          populate: vi.fn().mockResolvedValue(buildExamDoc(true)),
+        } as never);
+      vi.spyOn(AttemptModel, "findOne").mockResolvedValueOnce(null as never);
+      const createSpy = vi.spyOn(AttemptModel, "create").mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(),
+        studentId: new mongoose.Types.ObjectId(sId),
+        examId: new mongoose.Types.ObjectId(exId),
+        startedAt: new Date(),
+        expiresAt: new Date(Date.now() + 900_000),
+        status: "in_progress",
+        answers: [],
+        practiceMode: "premium",
+      } as never);
+
+      const trialStart = await startAttempt(sId, exId, undefined, undefined, {
+        role: "student",
+        accountTier: "free",
+        proTrialEndsAt: new Date(Date.now() + 3_600_000),
+      } as never);
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ practiceMode: "premium" })
+      );
+      expect(trialStart.exam.sections[0].questionGroups[0].questions[0].speakingSupport).toBeDefined();
+
+      // 3) Free user without trial starting non-premium practice -> speakingSupport & sampleAnswer stripped
+      vi.spyOn(ExamModel, "findById")
+        .mockResolvedValueOnce(buildExamDoc(false) as never)
+        .mockReturnValueOnce({
+          populate: vi.fn().mockResolvedValue(buildExamDoc(false)),
+        } as never);
+      vi.spyOn(AttemptModel, "findOne").mockResolvedValueOnce(null as never);
+      vi.spyOn(AttemptModel, "create").mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(),
+        studentId: new mongoose.Types.ObjectId(sId),
+        examId: new mongoose.Types.ObjectId(exId),
+        startedAt: new Date(),
+        expiresAt: new Date(Date.now() + 900_000),
+        status: "in_progress",
+        answers: [],
+        practiceMode: "free",
+      } as never);
+
+      const freeStart = await startAttempt(sId, exId, undefined, "free", {
+        role: "student",
+        accountTier: "free",
+      } as never);
+      const freeGroup = freeStart.exam.sections[0].questionGroups[0];
+      expect(freeGroup.config.sampleAnswer).toBeUndefined();
+      expect(freeGroup.questions[0].speakingSupport).toBeUndefined();
+    } finally {
+      env.ENABLE_PREMIUM_TIERS = origFlag;
+    }
+  });
 });

@@ -5,6 +5,12 @@ import {
   NotFoundError,
 } from "../../common/errors/AppError.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { extractMediaId } from "../../common/utils/media.util.js";
+import {
+  mapSpeakingSupportInput,
+  serializeSpeakingSupport,
+  type SerializedSpeakingSupport,
+} from "../exams/exam.mapper.js";
 import { collectRichDocMediaIds } from "../rich-text/rich-doc.validation.js";
 import { QuestionModel, type IBankQuestionItem, type IQuestion, type RichDocValue } from "./question.model.js";
 import type { CreateQuestionBody, ListQuestionsQuery, UpdateQuestionBody } from "./question.validation.js";
@@ -18,6 +24,7 @@ export interface SerializedBankQuestionItem {
   explanation: string | null;
   explanationDoc?: RichDocValue | null;
   mediaIds: string[];
+  speakingSupport?: SerializedSpeakingSupport;
 }
 
 export interface SerializedBankQuestionGroup {
@@ -63,19 +70,34 @@ export function collectQuestionRichMediaIds(input: {
   questions?: Array<{
     promptDoc?: unknown;
     explanationDoc?: unknown;
+    speakingSupport?: {
+      sampleAnswerDoc?: unknown;
+      sampleAnswerAudioMediaId?: unknown;
+    } | null;
   }>;
 }): mongoose.Types.ObjectId[] {
   const ids = new Set<string>();
+  const addValidId = (raw: unknown) => {
+    const id = extractMediaId(raw);
+    if (id && /^[0-9a-fA-F]{24}$/.test(id)) ids.add(id);
+  };
   for (const id of collectRichDocMediaIds(input.instructionsDoc)) ids.add(id);
   for (const id of collectRichDocMediaIds(input.config?.templateDoc)) ids.add(id);
+  for (const id of collectRichDocMediaIds(input.config?.sampleAnswerDoc)) ids.add(id);
+  addValidId(input.config?.sampleAnswerImageMediaId);
   for (const q of input.questions ?? []) {
     for (const id of collectRichDocMediaIds(q.promptDoc)) ids.add(id);
     for (const id of collectRichDocMediaIds(q.explanationDoc)) ids.add(id);
+    if (q.speakingSupport) {
+      for (const id of collectRichDocMediaIds(q.speakingSupport.sampleAnswerDoc)) ids.add(id);
+      addValidId(q.speakingSupport.sampleAnswerAudioMediaId);
+    }
   }
   return [...ids].map((id) => new mongoose.Types.ObjectId(id));
 }
 
 function serializeItem(item: IBankQuestionItem): SerializedBankQuestionItem {
+  const speakingSupport = serializeSpeakingSupport(item.speakingSupport);
   return {
     id: item._id.toString(),
     prompt: item.prompt ?? "",
@@ -85,6 +107,7 @@ function serializeItem(item: IBankQuestionItem): SerializedBankQuestionItem {
     explanation: item.explanation ?? null,
     ...(item.explanationDoc ? { explanationDoc: item.explanationDoc } : {}),
     mediaIds: (item.mediaIds ?? []).map((id) => id.toString()),
+    ...(speakingSupport ? { speakingSupport } : {}),
   };
 }
 
@@ -135,15 +158,19 @@ export async function create(
     instructions: data.instructions ?? "",
     instructionsDoc: data.instructionsDoc ?? undefined,
     config: data.config ?? {},
-    questions: data.questions.map((item) => ({
-      prompt: item.prompt ?? "",
-      promptDoc: item.promptDoc ?? undefined,
-      acceptedAnswers: item.acceptedAnswers ?? [],
-      points: item.points ?? 1,
-      explanation: item.explanation,
-      explanationDoc: item.explanationDoc ?? undefined,
-      mediaIds: toObjectIds(item.mediaIds),
-    })),
+    questions: data.questions.map((item) => {
+      const speakingSupport = mapSpeakingSupportInput(item.speakingSupport);
+      return {
+        prompt: item.prompt ?? "",
+        promptDoc: item.promptDoc ?? undefined,
+        acceptedAnswers: item.acceptedAnswers ?? [],
+        points: item.points ?? 1,
+        explanation: item.explanation,
+        explanationDoc: item.explanationDoc ?? undefined,
+        mediaIds: toObjectIds(item.mediaIds),
+        ...(speakingSupport ? { speakingSupport } : {}),
+      };
+    }),
     richMediaIds,
     createdBy: new mongoose.Types.ObjectId(userId),
   });
@@ -253,15 +280,19 @@ export async function update(
   }
   if (data.config !== undefined) set.config = data.config;
   if (data.questions !== undefined) {
-    set.questions = data.questions.map((item) => ({
-      prompt: item.prompt ?? "",
-      promptDoc: item.promptDoc ?? undefined,
-      acceptedAnswers: item.acceptedAnswers ?? [],
-      points: item.points ?? 1,
-      explanation: item.explanation,
-      explanationDoc: item.explanationDoc ?? undefined,
-      mediaIds: toObjectIds(item.mediaIds),
-    }));
+    set.questions = data.questions.map((item) => {
+      const speakingSupport = mapSpeakingSupportInput(item.speakingSupport);
+      return {
+        prompt: item.prompt ?? "",
+        promptDoc: item.promptDoc ?? undefined,
+        acceptedAnswers: item.acceptedAnswers ?? [],
+        points: item.points ?? 1,
+        explanation: item.explanation,
+        explanationDoc: item.explanationDoc ?? undefined,
+        mediaIds: toObjectIds(item.mediaIds),
+        ...(speakingSupport ? { speakingSupport } : {}),
+      };
+    });
   }
 
   const nextInstructionsDoc =
@@ -290,7 +321,7 @@ export async function update(
   if (Object.keys(updateDoc).length === 0) return;
 
   await QuestionModel.findByIdAndUpdate(id, updateDoc, {
-    new: true,
+    returnDocument: "after",
     runValidators: true,
   });
 }

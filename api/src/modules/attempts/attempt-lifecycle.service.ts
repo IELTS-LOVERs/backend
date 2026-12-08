@@ -11,6 +11,7 @@ import { resolveBandScore } from "../../common/utils/band-conversion.js";
 import { countExamPoints, isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
 import { calculateOverallBand } from "../../common/utils/ielts-calculator.js";
 import { logger } from "../../common/utils/logger.js";
+import { hasProAccess } from "../../common/utils/pro-access.util.js";
 import {
   maskHiddenAttemptFields,
   resolveHiddenAssignmentIdSetFromAttempts,
@@ -169,12 +170,19 @@ function serializeStartResult(
   };
 }
 
+export type AttemptActorContext = {
+  role: string;
+  accountTier?: "free" | "premium";
+  proExpiresAt?: Date | null;
+  proTrialEndsAt?: Date | null;
+};
+
 export async function startAttempt(
   studentId: string,
   examId: string,
   assignmentId?: string,
   practiceMode?: "free" | "premium",
-  actor?: { role: string; accountTier?: "free" | "premium" },
+  actor?: AttemptActorContext,
   timerOptions?: {
     timerMode?: "default" | "unlimited" | "custom";
     customDurationMinutes?: number;
@@ -253,18 +261,39 @@ export async function startAttempt(
       examIsPremium = isExamPremiumForPractice(exam, colMap);
     }
 
-    if (examIsPremium || (isPractice && practiceMode === "premium")) {
+    let resolvedActor: AttemptActorContext | undefined = actor;
+    if (
+      examIsPremium ||
+      (isPractice && practiceMode === "premium") ||
+      (isPractice && !effectivePracticeMode && actor?.role === "student")
+    ) {
       let resolvedRole = actor?.role;
       let resolvedTier = actor?.accountTier;
+      let resolvedProExpiresAt = actor?.proExpiresAt;
+      let resolvedProTrialEndsAt = actor?.proTrialEndsAt;
       if (!resolvedRole || !resolvedTier) {
         const userDoc = await UserModel.findById(studentId)
-          .select("role accountTier")
+          .select("role accountTier proExpiresAt proTrialEndsAt")
           .lean();
         resolvedRole = resolvedRole ?? userDoc?.role;
         resolvedTier = resolvedTier ?? userDoc?.accountTier ?? "free";
+        resolvedProExpiresAt = resolvedProExpiresAt ?? userDoc?.proExpiresAt ?? null;
+        resolvedProTrialEndsAt = resolvedProTrialEndsAt ?? userDoc?.proTrialEndsAt ?? null;
       }
+      resolvedActor = resolvedRole
+        ? {
+            role: resolvedRole,
+            accountTier: resolvedTier,
+            proExpiresAt: resolvedProExpiresAt,
+            proTrialEndsAt: resolvedProTrialEndsAt,
+          }
+        : undefined;
+    }
 
-      if (resolvedRole === "student" && resolvedTier !== "premium") {
+    const userHasPro = resolvedActor ? hasProAccess(resolvedActor) : true;
+
+    if (examIsPremium || (isPractice && practiceMode === "premium")) {
+      if (!userHasPro) {
         throw new ForbiddenError(
           "PREMIUM_REQUIRED",
           "Chế độ hoặc bộ đề này chỉ dành cho tài khoản Premium. Vui lòng liên hệ giáo viên để nâng cấp."
@@ -272,8 +301,8 @@ export async function startAttempt(
       }
     }
 
-    if (isPractice && !effectivePracticeMode && actor?.role === "student") {
-      effectivePracticeMode = actor.accountTier === "premium" ? "premium" : "free";
+    if (isPractice && !effectivePracticeMode && resolvedActor?.role === "student") {
+      effectivePracticeMode = userHasPro ? "premium" : "free";
     }
   }
 
@@ -345,12 +374,22 @@ export async function startAttempt(
     ? Math.max(exam.durationMinutes, 24 * 60)
     : customDurationMinutes ?? exam.durationMinutes;
 
+  const lockPremiumSupport = Boolean(
+    env.ENABLE_PREMIUM_TIERS &&
+      isPractice &&
+      !assignmentId &&
+      actor?.role === "student" &&
+      (effectivePracticeMode === "free" || !hasProAccess(actor))
+  );
   const populatedExam = await loadPopulatedExam(examId);
   const mediaUrlMap = await presignMediaMap(
     populatedExam,
-    examMediaPresignTtl(effectiveDurationForPresign)
+    examMediaPresignTtl(effectiveDurationForPresign),
+    { lockPremiumSupport }
   );
-  const candidateExam = buildCandidateExam(populatedExam, mediaUrlMap);
+  const candidateExam = buildCandidateExam(populatedExam, mediaUrlMap, {
+    lockPremiumSupport,
+  });
 
   // FIX-12: when starting from an assignment, prefer the attempt already bound
   // to that assignment so multi-attempt accounting stays correct.
@@ -581,7 +620,7 @@ export async function finalizeAttempt(
       isSubmitting: { $ne: true },
     },
     { $set: { isSubmitting: true } },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (!claimedAttempt) {
@@ -902,7 +941,8 @@ export async function finalizeAttempt(
 
 export async function getAttemptForRecovery(
   attemptId: string,
-  studentId: string
+  studentId: string,
+  actor?: AttemptActorContext
 ): Promise<AttemptRecoveryResult> {
   const attempt = await findOwnedAttempt(attemptId, studentId);
   const populatedExam = await loadPopulatedExam(attempt.examId);
@@ -923,6 +963,13 @@ export async function getAttemptForRecovery(
 
   const isPracticeAttempt =
     (attempt.examKind ?? populatedExam.kind ?? "mock") === "practice";
+  const lockPremiumSupport = Boolean(
+    env.ENABLE_PREMIUM_TIERS &&
+      isPracticeAttempt &&
+      !attempt.assignmentId &&
+      attempt.practiceMode === "free" &&
+      (actor ? !hasProAccess(actor) : true)
+  );
 
   return {
     attemptId: attempt._id.toString(),
@@ -952,8 +999,10 @@ export async function getAttemptForRecovery(
             isUnlimitedTime
               ? Math.max(populatedExam.durationMinutes, 24 * 60)
               : attempt.customDurationMinutes ?? populatedExam.durationMinutes
-          )
-        )
+          ),
+          { lockPremiumSupport }
+        ),
+        { lockPremiumSupport }
       ),
       attempt.questionOrder ?? []
     ),
@@ -997,7 +1046,8 @@ export async function getAttemptRevision(
  */
 export async function getAttemptExam(
   attemptId: string,
-  studentId: string
+  studentId: string,
+  actor?: AttemptActorContext
 ): Promise<AttemptExamResult> {
   const attempt = await findOwnedAttempt(attemptId, studentId);
 
@@ -1010,21 +1060,28 @@ export async function getAttemptExam(
 
   const populatedExam = await loadPopulatedExam(attempt.examId);
   const isUnlimitedTime = Boolean(attempt.isUnlimitedTime);
+  const isPracticeAttempt =
+    (attempt.examKind ?? populatedExam.kind ?? "mock") === "practice";
+  const lockPremiumSupport = Boolean(
+    env.ENABLE_PREMIUM_TIERS &&
+      isPracticeAttempt &&
+      !attempt.assignmentId &&
+      attempt.practiceMode === "free" &&
+      (actor ? !hasProAccess(actor) : true)
+  );
   const mediaUrlMap = await presignMediaMap(
     populatedExam,
     examMediaPresignTtl(
       isUnlimitedTime
         ? Math.max(populatedExam.durationMinutes, 24 * 60)
         : attempt.customDurationMinutes ?? populatedExam.durationMinutes
-    )
+    ),
+    { lockPremiumSupport }
   );
-
-  const isPracticeAttempt =
-    (attempt.examKind ?? populatedExam.kind ?? "mock") === "practice";
 
   return {
     exam: applyQuestionOrder(
-      buildCandidateExam(populatedExam, mediaUrlMap),
+      buildCandidateExam(populatedExam, mediaUrlMap, { lockPremiumSupport }),
       attempt.questionOrder ?? []
     ),
     ...(isPracticeAttempt
@@ -1182,7 +1239,7 @@ export async function upsertWritingOutline(
         },
       },
     ],
-    { new: true, updatePipeline: true, select: "_id" }
+    { returnDocument: "after", updatePipeline: true, select: "_id" }
   );
 
   if (!updated) {
@@ -1456,7 +1513,7 @@ export async function autosaveAnswers(
         },
       },
     ],
-    { new: true, updatePipeline: true, select: "expiresAt isUnlimitedTime" }
+    { returnDocument: "after", updatePipeline: true, select: "expiresAt isUnlimitedTime" }
   );
 
   if (!updated) {

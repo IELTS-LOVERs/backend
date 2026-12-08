@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "../config/env.js";
 import { minioClient } from "../config/minio.js";
 import { CollectionModel } from "../modules/collections/collection.model.js";
+import { CourseLessonModel } from "../modules/courses/course-lesson.model.js";
+import { CourseModel } from "../modules/courses/course.model.js";
 import { ExamImportJobModel } from "../modules/exam-import/exam-import-job.model.js";
 import { ExamModel } from "../modules/exams/exam.model.js";
 import { MediaModel } from "../modules/media/media.model.js";
@@ -88,6 +90,8 @@ describe("cleanup-media script (BE-HIGH-08)", () => {
     const importImgMediaId = new mongoose.Types.ObjectId();
     const introAudioId = new mongoose.Types.ObjectId();
     const sampleAudioId = new mongoose.Types.ObjectId();
+    const courseCoverId = new mongoose.Types.ObjectId();
+    const coursePdfId = new mongoose.Types.ObjectId();
     const orphanId = new mongoose.Types.ObjectId();
 
     const examBannerKey = "uploads/image/2026/10/exam-banner.png";
@@ -135,6 +139,12 @@ describe("cleanup-media script (BE-HIGH-08)", () => {
         { source: { mediaIds: [importImgMediaId] } },
       ]) as never
     );
+    vi.spyOn(CourseModel, "find").mockReturnValueOnce(
+      mockCursorQuery([{ coverMediaId: courseCoverId }]) as never
+    );
+    vi.spyOn(CourseLessonModel, "find").mockReturnValueOnce(
+      mockCursorQuery([{ documents: [{ mediaId: coursePdfId }] }]) as never
+    );
 
     vi.spyOn(MediaModel, "find").mockReturnValueOnce(
       mockCursorQuery([
@@ -147,6 +157,8 @@ describe("cleanup-media script (BE-HIGH-08)", () => {
         { _id: importImgMediaId, key: "uploads/image/import-page.png" },
         { _id: introAudioId, key: "uploads/audio/intro.mp3" },
         { _id: sampleAudioId, key: "uploads/audio/sample.mp3" },
+        { _id: courseCoverId, key: "uploads/image/course-cover.png" },
+        { _id: coursePdfId, key: "uploads/document/course-pdf.pdf" },
         { _id: new mongoose.Types.ObjectId(), key: examBannerKey },
         { _id: new mongoose.Types.ObjectId(), key: colBannerKey },
         { _id: orphanId, key: orphanKey },

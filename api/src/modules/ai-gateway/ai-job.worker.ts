@@ -1,10 +1,13 @@
-import type { Types } from "mongoose";
+import mongoose, { type Types } from "mongoose";
 import { AppError } from "../../common/errors/AppError.js";
 import { logger } from "../../common/utils/logger.js";
+import { isAttemptScoreHiddenForStudent } from "../../common/utils/score-visibility.util.js";
 import { env } from "../../config/env.js";
+import { AttemptModel } from "../attempts/attempt.model.js";
 import { AiJobModel, type AiJobType, type IAiJob } from "./ai-job.model.js";
 import { aiQuotaService, type AiQuotaService } from "./ai-quota.service.js";
 import { AiProviderError } from "./openrouter.client.js";
+import { notifyUser } from "../notifications/notification.service.js";
 
 export type AiJobHandlerResult = {
   collection: string;
@@ -174,15 +177,80 @@ export class AiJobWorker {
         if (job.quotaReservationId) {
           await this.quotaService.commit(job.quotaReservationId);
         }
+        if (job.type === "writing_feedback" || job.type === "speaking_feedback") {
+          let suppressNotification = false;
+          const canQueryAttempt =
+            Boolean((AttemptModel.findById as { mock?: unknown })?.mock) ||
+            (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db));
+          if (canQueryAttempt) {
+            try {
+              const findQuery = AttemptModel.findById(job.targetRef.id);
+              const populated =
+                findQuery && typeof (findQuery as { populate?: unknown }).populate === "function"
+                  ? (findQuery as { populate: (p: unknown) => unknown }).populate([
+                      { path: "assignmentId", select: "showScoreAfterSubmit" },
+                      { path: "examId", select: "purpose" },
+                    ])
+                  : findQuery;
+              const attemptDoc = (
+                populated && typeof (populated as { lean?: unknown }).lean === "function"
+                  ? await (populated as { lean: () => Promise<Record<string, unknown> | null> }).lean()
+                  : await (populated as Promise<Record<string, unknown> | null>)
+              );
+              const attemptStudentId =
+                attemptDoc && attemptDoc.studentId
+                  ? String(
+                      (attemptDoc.studentId as { _id?: unknown })._id ?? attemptDoc.studentId
+                    )
+                  : null;
+              if (attemptDoc && attemptStudentId === job.requestedBy.toString()) {
+                suppressNotification = await isAttemptScoreHiddenForStudent(
+                  attemptDoc as Parameters<typeof isAttemptScoreHiddenForStudent>[0]
+                );
+              }
+            } catch {
+              suppressNotification = false;
+            }
+          }
+          if (!suppressNotification) {
+            void notifyUser({
+              userId: job.requestedBy,
+              type: "ai_done",
+              title:
+                job.type === "writing_feedback"
+                  ? "AI đã chấm xong bài Writing"
+                  : "AI đã chấm xong bài Speaking",
+              body: "Nhận xét và gợi ý cải thiện từ AI đã sẵn sàng.",
+              linkUrl: `/student/results/${job.targetRef.id.toString()}`,
+              metadata: {
+                jobId: job._id.toString(),
+                attemptId: job.targetRef.id.toString(),
+                jobType: job.type,
+              },
+            });
+          }
+        } else if (job.type === "exam_import_parse") {
+          void notifyUser({
+            userId: job.requestedBy,
+            type: "ai_done",
+            title: "Nhập đề bằng AI đã hoàn tất",
+            body: "Tài liệu đề thi đã được trích xuất và sẵn sàng kiểm duyệt.",
+            linkUrl: `/teacher/materials/import/${job.targetRef.id.toString()}`,
+            metadata: {
+              jobId: job._id.toString(),
+              importJobId: job.targetRef.id.toString(),
+              jobType: job.type,
+            },
+          });
+        }
         logger.info("ai.job.succeeded", {
           jobId: job._id.toString(),
           type: job.type,
           attempts: job.attempts,
         });
-      } else if (job.quotaReservationId) {
-        // Job was cancelled while handler was running
-        await this.quotaService.release(job.quotaReservationId);
       }
+      // Note: if `updated` is null, cancelAiJob already transitioned running -> cancelled
+      // and released the quota reservation atomically — do NOT double-release here.
     } catch (error: unknown) {
       const classified = classifyJobError(error);
       if (!classified.retryable || job.attempts >= this.maxAttempts) {

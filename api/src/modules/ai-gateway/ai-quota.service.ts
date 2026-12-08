@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ForbiddenError, NotFoundError, TooManyRequestsError } from "../../common/errors/AppError.js";
 import { env } from "../../config/env.js";
+import { hasProAccess } from "../../common/utils/pro-access.util.js";
 import { addDays, toVnDateKey, vnDayStartUtc } from "../practice/vn-date.util.js";
 import { UserModel } from "../users/user.model.js";
 import { AiQuotaCounterModel } from "./ai-quota-counter.model.js";
@@ -88,7 +89,9 @@ async function ensureCounterExists(
 export class DefaultTierResolver implements QuotaTierResolver {
   async resolve(userId: string): Promise<QuotaTier> {
     const [user, settings] = await Promise.all([
-      UserModel.findById(userId).select("role accountTier proTrialEndsAt").lean(),
+      UserModel.findById(userId)
+        .select("role accountTier proExpiresAt proTrialEndsAt")
+        .lean(),
       getAiSettings(),
     ]);
 
@@ -104,16 +107,22 @@ export class DefaultTierResolver implements QuotaTierResolver {
       return "PRO";
     }
 
-    if (user.accountTier === "premium") {
-      return "PRO";
-    }
+    const tierCandidate =
+      user.role === "teacher" || user.role === "admin"
+        ? {
+            role: "student",
+            accountTier: user.accountTier,
+            proExpiresAt: (user as { proExpiresAt?: Date | string | null }).proExpiresAt,
+            proTrialEndsAt: (user as { proTrialEndsAt?: Date | string | null }).proTrialEndsAt,
+          }
+        : (user as {
+            role?: string;
+            accountTier?: string;
+            proExpiresAt?: Date | string | null;
+            proTrialEndsAt?: Date | string | null;
+          });
 
-    const trialEnd = (user as { proTrialEndsAt?: Date | string | null }).proTrialEndsAt;
-    if (trialEnd && new Date(trialEnd).getTime() > Date.now()) {
-      return "PRO";
-    }
-
-    return "FREE";
+    return hasProAccess(tierCandidate) ? "PRO" : "FREE";
   }
 }
 

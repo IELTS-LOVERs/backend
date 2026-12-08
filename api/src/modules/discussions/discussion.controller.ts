@@ -16,13 +16,23 @@ export async function listDiscussions(
   next: NextFunction
 ): Promise<void> {
   try {
-    const query = req.query as unknown as Omit<ListDiscussionsQuery, "examId"> & {
+    const query = req.query as unknown as Omit<
+      ListDiscussionsQuery,
+      "examId" | "courseLessonId"
+    > & {
       examId?: string;
+      courseLessonId?: string;
     };
-    const examId = String(req.params.examId ?? query.examId);
+    const examId = req.params.examId ? String(req.params.examId) : query.examId;
+    const courseLessonId = req.params.lessonId
+      ? String(req.params.lessonId)
+      : query.courseLessonId;
+    const courseSlug = req.params.slug ? String(req.params.slug) : undefined;
     const result = await discussionService.listDiscussions(
       {
         examId,
+        courseLessonId,
+        courseSlug,
         sort: query.sort ?? "top",
         cursor: query.cursor,
         limit: query.limit ?? 20,
@@ -75,12 +85,20 @@ export async function createComment(
   next: NextFunction
 ): Promise<void> {
   try {
-    const body = req.body as Omit<CreateDiscussionBody, "examId"> & {
+    const body = req.body as Omit<
+      CreateDiscussionBody,
+      "examId" | "courseLessonId"
+    > & {
       examId?: string;
+      courseLessonId?: string;
     };
-    const examId = String(req.params.examId ?? body.examId);
+    const examId = req.params.examId ? String(req.params.examId) : body.examId;
+    const courseLessonId = req.params.lessonId
+      ? String(req.params.lessonId)
+      : body.courseLessonId;
+    const courseSlug = req.params.slug ? String(req.params.slug) : undefined;
     const result = await discussionService.createComment(
-      { ...body, examId },
+      { ...body, examId, courseLessonId, courseSlug },
       req.user!
     );
     sendSuccess(res, result, 201);

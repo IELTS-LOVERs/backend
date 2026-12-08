@@ -18,6 +18,8 @@ import {
 import { logger } from "../../common/utils/logger.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
 import { assertOwnership } from "../../common/utils/ownership.util.js";
+import { hasProAccess } from "../../common/utils/pro-access.util.js";
+import { env } from "../../config/env.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import {
   buildCandidateExam,
@@ -30,6 +32,11 @@ import {
 } from "../attempts/attempt-candidate.builder.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import type { CandidateMediaItem } from "../attempts/attempt.types.js";
+import {
+  buildCollectionPremiumMap,
+  isExamPremiumForPractice,
+} from "../practice/exam-tier.js";
+import { UserModel } from "../users/user.model.js";
 import { normalizeExamSectionNumbering } from "./exam-numbering.js";
 import {
   canStudentAccessExam,
@@ -507,17 +514,114 @@ export async function list(
   };
 }
 
+export interface ExamViewerContext {
+  accountTier?: "free" | "premium";
+  proExpiresAt?: Date | null;
+  proTrialEndsAt?: Date | null;
+}
+
 export async function getById(
   id: string,
   userId?: string,
-  role?: string
+  role?: string,
+  actor?: ExamViewerContext
 ): Promise<ExamDetail | StudentExamDetail> {
   const exam = await loadPopulatedExam(id);
+
+  if (role === "student") {
+    const allowed = await canStudentAccessExam(userId!, exam);
+    if (!allowed) {
+      throw new ForbiddenError(
+        "FORBIDDEN",
+        "Học sinh không có quyền truy cập đề thi này."
+      );
+    }
+
+    let lockPremiumSupport = false;
+    if (env.ENABLE_PREMIUM_TIERS) {
+      let resolvedTier = actor?.accountTier;
+      let resolvedProExpiresAt = actor?.proExpiresAt;
+      let resolvedProTrialEndsAt = actor?.proTrialEndsAt;
+      if (
+        !resolvedTier &&
+        userId &&
+        (Boolean((UserModel.findById as { mock?: unknown })?.mock) ||
+          (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db)))
+      ) {
+        const userDoc = await UserModel.findById(userId)
+          .select("accountTier proExpiresAt proTrialEndsAt")
+          .lean();
+        resolvedTier = userDoc?.accountTier ?? "free";
+        resolvedProExpiresAt = userDoc?.proExpiresAt ?? null;
+        resolvedProTrialEndsAt = userDoc?.proTrialEndsAt ?? null;
+      }
+
+      const userHasPro = hasProAccess({
+        role: "student",
+        accountTier: resolvedTier ?? "free",
+        proExpiresAt: resolvedProExpiresAt ?? null,
+        proTrialEndsAt: resolvedProTrialEndsAt ?? null,
+      });
+
+      if (!userHasPro) {
+        const assignedIds = await getAssignedExamIds(userId!);
+        const hasAssigned = assignedIds.some((assignedId) =>
+          assignedId.equals(exam._id)
+        );
+        let examIsPremium = Boolean(exam.isPremium);
+        if (!examIsPremium && exam.curriculum?.collectionName) {
+          const colMap = await buildCollectionPremiumMap([
+            exam.curriculum.collectionName,
+          ]);
+          examIsPremium = isExamPremiumForPractice(exam, colMap);
+        }
+
+        if (examIsPremium && !hasAssigned) {
+          const existingAttempt = await AttemptModel.exists({
+            studentId: userId,
+            examId: exam._id,
+            status: { $in: ["in_progress", "submitted", "expired"] },
+          });
+          if (!existingAttempt) {
+            throw new ForbiddenError(
+              "PREMIUM_REQUIRED",
+              "Bộ đề này chỉ dành cho tài khoản PRO. Vui lòng nâng cấp để xem nội dung."
+            );
+          }
+        }
+
+        lockPremiumSupport = (exam.kind ?? "mock") === "practice" && !hasAssigned;
+      }
+    }
+
+    const mediaUrlMap = await presignMediaMap(
+      exam,
+      examMediaPresignTtl(exam.durationMinutes),
+      { includePostSubmitContent: false, lockPremiumSupport }
+    );
+
+    return {
+      ...buildCandidateExam(exam, mediaUrlMap, { lockPremiumSupport }),
+      durationMinutes: exam.durationMinutes,
+      status: exam.status,
+      kind: exam.kind ?? "mock",
+      purpose: exam.purpose ?? "standard",
+      discussionEnabled: exam.discussionEnabled ?? true,
+      scoringMode:
+        (exam.kind ?? "mock") === "practice"
+          ? "raw"
+          : exam.scoringMode ?? "band",
+      bandConversion: exam.kind === "practice" ? undefined : exam.bandConversion,
+      curriculum: exam.curriculum,
+      contentRevision: exam.contentRevision ?? 0,
+      type: exam.kind ?? "mock",
+    };
+  }
 
   const mediaUrlMap = await presignMediaMap(
     exam,
     examMediaPresignTtl(exam.durationMinutes),
-    { includePostSubmitContent: role !== "student" }
+    { includePostSubmitContent: true }
   );
 
   if (role !== "student") {
@@ -580,33 +684,6 @@ export async function getById(
         mediaUrlMap.set(key, url);
       }
     }
-  }
-
-  if (role === "student") {
-    const allowed = await canStudentAccessExam(userId!, exam);
-    if (!allowed) {
-      throw new ForbiddenError(
-        "FORBIDDEN",
-        "Học sinh không có quyền truy cập đề thi này."
-      );
-    }
-
-    return {
-      ...buildCandidateExam(exam, mediaUrlMap),
-      durationMinutes: exam.durationMinutes,
-      status: exam.status,
-      kind: exam.kind ?? "mock",
-      purpose: exam.purpose ?? "standard",
-      discussionEnabled: exam.discussionEnabled ?? true,
-      scoringMode:
-        (exam.kind ?? "mock") === "practice"
-          ? "raw"
-          : exam.scoringMode ?? "band",
-      bandConversion: exam.kind === "practice" ? undefined : exam.bandConversion,
-      curriculum: exam.curriculum,
-      contentRevision: exam.contentRevision ?? 0,
-      type: exam.kind ?? "mock",
-    };
   }
 
   if (userId && role && role !== "admin" && exam.createdBy?.toString() !== userId) {

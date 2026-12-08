@@ -5,7 +5,7 @@ import { env } from "../../config/env.js";
 import jwt from "jsonwebtoken";
 import { UserModel, type IUser } from "../../modules/users/user.model.js";
 import { signAccessToken, signRefreshToken } from "../../modules/auth/auth.service.js";
-import { authenticate, AUTH_USER_CACHE_MAX_SIZE, getAuthUserCacheSize, invalidateAuthUserCache } from "./auth.middleware.js";
+import { authenticate, optionalAuthenticate, AUTH_USER_CACHE_MAX_SIZE, getAuthUserCacheSize, invalidateAuthUserCache } from "./auth.middleware.js";
 import type { AppError } from "../errors/AppError.js";
 
 const SID = "session-0001";
@@ -47,13 +47,41 @@ describe("authenticate (FIX-05 / FIX-20)", () => {
 
     expect(next).toHaveBeenCalledWith();
     expect(selectMock).toHaveBeenCalledWith(
-      "status accountTier tokenVersion role email activeSessionId teacherProfile"
+      "status accountTier proExpiresAt proTrialEndsAt gradingCredits tokenVersion role email activeSessionId teacherProfile"
     );
     expect(req.user).toEqual({
       id: user._id.toString(),
       role: "teacher",
       email: "student@example.com",
       accountTier: "free",
+    });
+  });
+
+  it("attaches proExpiresAt, proTrialEndsAt, and gradingCredits to req.user", async () => {
+    const proExpiresAt = new Date("2027-01-01T00:00:00.000Z");
+    const proTrialEndsAt = new Date("2026-12-20T00:00:00.000Z");
+    const user = makeUser({
+      role: "student",
+      accountTier: "premium",
+      proExpiresAt,
+      proTrialEndsAt,
+      gradingCredits: 4,
+      activeSessionId: SID,
+    } as Partial<IUser>);
+
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue(user),
+    } as never);
+
+    const { req, res, next } = run(signAccessToken(user, SID));
+    await authenticate(req, res, next);
+
+    expect(next).toHaveBeenCalledWith();
+    expect(req.user).toMatchObject({
+      accountTier: "premium",
+      proExpiresAt,
+      proTrialEndsAt,
+      gradingCredits: 4,
     });
   });
 
@@ -356,5 +384,68 @@ describe("authenticate authUserCache (BE-MED-06)", () => {
     const hit1 = run(users[1]._id.toString());
     await authenticate(hit1.req, hit1.res, hit1.next);
     expect(findSpy).toHaveBeenCalledTimes(AUTH_USER_CACHE_MAX_SIZE + 2);
+  });
+});
+
+describe("optionalAuthenticate", () => {
+  it("continues with req.user = undefined when Authorization header is absent", async () => {
+    const req = { headers: {} } as unknown as Request;
+    const res = {} as Response;
+    const next = vi.fn() as unknown as NextFunction;
+    const findSpy = vi.spyOn(UserModel, "findById");
+
+    await optionalAuthenticate(req, res, next);
+
+    expect(next).toHaveBeenCalledWith();
+    expect(req.user).toBeUndefined();
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it("populates req.user when a valid Bearer access token is provided", async () => {
+    const user = makeUser({
+      role: "student",
+      accountTier: "premium",
+      activeSessionId: SID,
+    });
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue(user),
+    } as never);
+
+    const { req, res, next } = run(signAccessToken(user, SID));
+    await optionalAuthenticate(req, res, next);
+
+    expect(next).toHaveBeenCalledWith();
+    expect(req.user).toMatchObject({
+      id: user._id.toString(),
+      role: "student",
+      email: "student@example.com",
+      accountTier: "premium",
+    });
+  });
+
+  it("clears req.user and continues cleanly when token is invalid, expired, or session-replaced", async () => {
+    const expiredToken = jwt.sign(
+      { sub: new mongoose.Types.ObjectId().toString(), role: "student", email: "s@test.com", type: "access" },
+      env.JWT_ACCESS_SECRET,
+      { expiresIn: -10 }
+    );
+    const expiredRun = run(expiredToken);
+    await optionalAuthenticate(expiredRun.req, expiredRun.res, expiredRun.next);
+    expect(expiredRun.next).toHaveBeenCalledWith();
+    expect(expiredRun.req.user).toBeUndefined();
+
+    const badRun = run("not-a-valid-jwt");
+    await optionalAuthenticate(badRun.req, badRun.res, badRun.next);
+    expect(badRun.next).toHaveBeenCalledWith();
+    expect(badRun.req.user).toBeUndefined();
+
+    const user = makeUser({ activeSessionId: "newer-session" });
+    vi.spyOn(UserModel, "findById").mockReturnValueOnce({
+      select: vi.fn().mockResolvedValue(user),
+    } as never);
+    const replacedRun = run(signAccessToken(user, "older-session"));
+    await optionalAuthenticate(replacedRun.req, replacedRun.res, replacedRun.next);
+    expect(replacedRun.next).toHaveBeenCalledWith();
+    expect(replacedRun.req.user).toBeUndefined();
   });
 });

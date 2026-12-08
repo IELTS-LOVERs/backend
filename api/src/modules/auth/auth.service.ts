@@ -19,7 +19,13 @@ import { invalidateAuthUserCache } from "../../common/middlewares/auth.middlewar
 import { invalidateGraderScopeCache } from "../../common/utils/grader-scope.util.js";
 import { ClassModel } from "../classes/class.model.js";
 import { isSingleDeviceRole } from "./auth.policy.js";
-import type { ChangePasswordBody, LoginBody, RegisterBody } from "./auth.validation.js";
+import { verifyGoogleIdToken } from "./google-oauth.service.js";
+import type {
+  ChangePasswordBody,
+  GoogleAuthBody,
+  LoginBody,
+  RegisterBody,
+} from "./auth.validation.js";
 
 const BCRYPT_SALT_ROUNDS = 12;
 const MAX_REFRESH_SESSIONS = 5;
@@ -417,6 +423,164 @@ export async function login(
   user.lastLoginAt = new Date(now);
   const tokens = await issueTokens(user, userAgent, reuseSessionId);
   return { user, sessionReplaced, ...tokens };
+}
+
+function assertAccountActiveForLogin(user: IUser): void {
+  if (user.status === "pending") {
+    logger.warn("auth.login_blocked_pending", { userId: user._id.toString() });
+    throw new ForbiddenError(
+      "ACCOUNT_PENDING",
+      "Tài khoản của bạn đang chờ giáo viên hoặc quản trị viên duyệt."
+    );
+  }
+
+  if (user.status === "rejected") {
+    logger.warn("auth.login_blocked_rejected", { userId: user._id.toString() });
+    throw new ForbiddenError(
+      "ACCOUNT_REJECTED",
+      user.rejectedReason
+        ? `Tài khoản đã bị từ chối: ${user.rejectedReason}`
+        : "Tài khoản của bạn đã bị từ chối đăng ký."
+    );
+  }
+
+  if (user.status !== "active") {
+    logger.warn("auth.login_blocked_status", {
+      userId: user._id.toString(),
+      status: user.status,
+    });
+    throw new ForbiddenError(
+      "ACCOUNT_SUSPENDED",
+      "Tài khoản đã bị khoá hoặc ngừng hoạt động. Vui lòng liên hệ quản trị viên."
+    );
+  }
+}
+
+export async function loginWithGoogle(
+  data: GoogleAuthBody,
+  userAgent?: string,
+  presentedRefreshToken?: string
+): Promise<{
+  user: IUser;
+  pendingApproval: boolean;
+  sessionReplaced: boolean;
+  accessToken?: string;
+  refreshToken?: string;
+}> {
+  const claims = await verifyGoogleIdToken(data.idToken);
+  const email = claims.email.toLowerCase().trim();
+
+  let user = await UserModel.findOne({ googleSub: claims.sub });
+  if (!user) {
+    user = await UserModel.findOne({ email });
+    if (user) {
+      assertAccountActiveForLogin(user);
+    }
+    if (user && !user.googleSub) {
+      try {
+        await UserModel.updateOne(
+          {
+            _id: user._id,
+            $or: [{ googleSub: null }, { googleSub: { $exists: false } }],
+          },
+          { $set: { googleSub: claims.sub } }
+        );
+        user.googleSub = claims.sub;
+        invalidateAuthUserCache(user._id.toString());
+      } catch (err: unknown) {
+        const code = (err as { code?: number })?.code;
+        if (code === 11000) {
+          const linked = await UserModel.findOne({ googleSub: claims.sub });
+          if (linked) {
+            assertAccountActiveForLogin(linked);
+            user = linked;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  if (!user) {
+    const randomSecret = crypto.randomBytes(32).toString("hex");
+    const passwordHash = await bcrypt.hash(randomSecret, BCRYPT_SALT_ROUNDS);
+    const requireApproval = env.REQUIRE_ACCOUNT_APPROVAL;
+    const pendingClassCode = data.pendingClassCode?.trim().toUpperCase() || undefined;
+    const fullName = claims.name?.trim() || email.split("@")[0] || "Học viên";
+
+    try {
+      user = await UserModel.create({
+        email,
+        passwordHash,
+        fullName,
+        googleSub: claims.sub,
+        role: "student",
+        status: requireApproval ? "pending" : "active",
+        accountTier: "free",
+        ...(pendingClassCode ? { pendingClassCode } : {}),
+      });
+    } catch (err: unknown) {
+      const code = (err as { code?: number })?.code;
+      if (code === 11000) {
+        user =
+          (await UserModel.findOne({ googleSub: claims.sub })) ??
+          (await UserModel.findOne({ email }));
+        if (!user) throw err;
+        assertAccountActiveForLogin(user);
+      } else {
+        throw err;
+      }
+    }
+
+    if (user.status === "pending") {
+      logger.info("auth.google_register_pending_approval", {
+        userId: user._id.toString(),
+        email,
+      });
+      return { user, pendingApproval: true, sessionReplaced: false };
+    }
+
+    if (pendingClassCode) {
+      const targetClass = await ClassModel.findOne({ code: pendingClassCode });
+      if (targetClass) {
+        await ClassModel.updateOne(
+          { _id: targetClass._id },
+          { $addToSet: { students: user._id } }
+        );
+        invalidateGraderScopeCache();
+        user.pendingClassCode = undefined;
+        await UserModel.updateOne(
+          { _id: user._id },
+          { $unset: { pendingClassCode: 1 } }
+        );
+      }
+    }
+  } else {
+    assertAccountActiveForLogin(user);
+  }
+
+  logger.info("auth.google_login_succeeded", {
+    userId: user._id.toString(),
+    role: user.role,
+  });
+
+  const now = Date.now();
+  const hadActiveSession = Boolean(
+    user.activeSessionId &&
+      (user.refreshSessions ?? []).some(
+        (session) =>
+          session.sessionId === user.activeSessionId &&
+          session.expiresAt.getTime() > now
+      )
+  );
+  const reuseSessionId = resolveReusableSessionId(user, presentedRefreshToken);
+  const sessionReplaced =
+    isSingleDeviceRole(user.role) && !reuseSessionId && hadActiveSession;
+
+  user.lastLoginAt = new Date(now);
+  const tokens = await issueTokens(user, userAgent, reuseSessionId);
+  return { user, pendingApproval: false, sessionReplaced, ...tokens };
 }
 
 /**

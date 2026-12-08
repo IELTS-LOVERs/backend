@@ -7,7 +7,9 @@ import { env } from "./config/env.js";
 import { sendSuccess } from "./common/utils/response.util.js";
 import { errorHandler } from "./common/middlewares/errorHandler.js";
 import { authRoutes } from "./modules/auth/auth.routes.js";
-import { userRoutes } from "./modules/users/user.routes.js";
+import { adminUserRoutes, userRoutes } from "./modules/users/user.routes.js";
+import { adminBillingRoutes, billingRoutes } from "./modules/billing/billing.routes.js";
+import { gradingRequestRoutes } from "./modules/billing/grading-request.routes.js";
 import { classRoutes } from "./modules/classes/class.routes.js";
 import { questionRoutes } from "./modules/questions/question.routes.js";
 import { examRoutes } from "./modules/exams/exam.routes.js";
@@ -49,7 +51,13 @@ import {
   studyPlanRoutes,
 } from "./modules/study-plan/study-plan.routes.js";
 import { discussionRoutes } from "./modules/discussions/discussion.routes.js";
+import { courseRoutes } from "./modules/courses/course.routes.js";
+import { registerCourseBillingHandlers } from "./modules/courses/course.service.js";
+import { teacherCourseRoutes } from "./modules/courses/teacher-course.routes.js";
+import { notificationRoutes } from "./modules/notifications/notification.routes.js";
 import { minioClient } from "./config/minio.js";
+
+registerCourseBillingHandlers();
 
 const app = express();
 
@@ -66,7 +74,14 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: "10mb" }));
+app.use(
+  express.json({
+    limit: "10mb",
+    verify: (req, _res, buf) => {
+      (req as express.Request).rawBody = buf;
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
@@ -110,6 +125,10 @@ app.get("/api/health", async (_req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/admin/users", adminUserRoutes);
+app.use("/api/billing", billingRoutes);
+app.use("/api/admin/billing", adminBillingRoutes);
+app.use("/api/grading-requests", gradingRequestRoutes);
 app.use("/api/classes", classRoutes);
 app.use("/api/questions", questionRoutes);
 app.use("/api/exams", examRoutes);
@@ -141,6 +160,9 @@ app.use("/api/teacher/placement", teacherPlacementRoutes);
 app.use("/api/study-plans", studyPlanRoutes);
 app.use("/api/students", studentStudyPlanRoutes);
 app.use("/api/discussions", discussionRoutes);
+app.use("/api/courses", courseRoutes);
+app.use("/api/teacher/courses", teacherCourseRoutes);
+app.use("/api/notifications", notificationRoutes);
 
 
 app.use((_req, res) => {

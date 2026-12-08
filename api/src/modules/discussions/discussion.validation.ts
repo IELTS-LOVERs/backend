@@ -20,8 +20,26 @@ const lockedPreviewSchema = z
   .optional();
 
 export const ListDiscussionsSchema = z.object({
+  query: z
+    .object({
+      examId: objectIdSchema.optional(),
+      courseLessonId: objectIdSchema.optional(),
+      sort: z.enum(["top", "new"]).default("top"),
+      cursor: z.string().trim().max(120).optional(),
+      limit: z.coerce.number().int().min(1).max(30).default(20),
+      lockedPreview: lockedPreviewSchema,
+    })
+    .refine((val) => Boolean(val.examId) !== Boolean(val.courseLessonId), {
+      message: "Phải truyền đúng một trong examId hoặc courseLessonId.",
+    }),
+});
+
+export const ListDiscussionsByCourseLessonParamSchema = z.object({
+  params: z.object({
+    slug: z.string().trim().toLowerCase().min(2).max(120),
+    lessonId: objectIdSchema,
+  }),
   query: z.object({
-    examId: objectIdSchema,
     sort: z.enum(["top", "new"]).default("top"),
     cursor: z.string().trim().max(120).optional(),
     limit: z.coerce.number().int().min(1).max(30).default(20),
@@ -59,8 +77,32 @@ export const GetRepliesSchema = z.object({
 });
 
 export const CreateDiscussionSchema = z.object({
+  body: z
+    .object({
+      examId: objectIdSchema.optional(),
+      courseLessonId: objectIdSchema.optional(),
+      body: z
+        .string()
+        .trim()
+        .min(1, "Nội dung bình luận không được để trống")
+        .max(2000, "Nội dung bình luận tối đa 2000 ký tự"),
+      bodyDoc: RichDocSchema.optional().nullable(),
+      rootId: objectIdSchema.optional().nullable(),
+      replyToUserId: objectIdSchema.optional().nullable(),
+      questionNumber: z.coerce.number().int().min(1).max(200).optional().nullable(),
+      isSpoiler: z.boolean().optional().default(false),
+    })
+    .refine((val) => Boolean(val.examId) !== Boolean(val.courseLessonId), {
+      message: "Phải truyền đúng một trong examId hoặc courseLessonId.",
+    }),
+});
+
+export const CreateDiscussionByCourseLessonParamSchema = z.object({
+  params: z.object({
+    slug: z.string().trim().toLowerCase().min(2).max(120),
+    lessonId: objectIdSchema,
+  }),
   body: z.object({
-    examId: objectIdSchema,
     body: z
       .string()
       .trim()

@@ -36,9 +36,16 @@ export function serializeMilestoneTests(entries?: IMilestoneTestEntry[] | null) 
   }));
 }
 
-export function toSafeUser(user: IUser) {
+export interface ToSafeUserOptions {
+  hideEntranceMilestone?: boolean;
+}
+
+export function toSafeUser(user: IUser, options?: ToSafeUserOptions) {
   const withDerived = user as IUser & { avatarUrl?: string | null };
   const examMeta = computeExamDeadlineMeta(user.examDate);
+  const milestoneEntries = options?.hideEntranceMilestone
+    ? (user.milestoneTests ?? []).filter((entry) => entry.milestoneKey !== "entrance")
+    : user.milestoneTests;
   return {
     id: user._id.toString(),
     email: user.email,
@@ -48,7 +55,7 @@ export function toSafeUser(user: IUser) {
     classLevelLabel: user.classLevelLabel ?? null,
     tuitionFee: user.tuitionFee ?? null,
     academicNotes: user.academicNotes ?? null,
-    milestoneTests: serializeMilestoneTests(user.milestoneTests),
+    milestoneTests: serializeMilestoneTests(milestoneEntries),
     daysToExam: examMeta.daysToExam,
     isExamWithinTwoMonths: examMeta.isExamWithinTwoMonths,
     role: user.role,
@@ -59,6 +66,10 @@ export function toSafeUser(user: IUser) {
     examDate: user.examDate ?? null,
     status: user.status,
     accountTier: user.accountTier ?? "free",
+    proExpiresAt: user.proExpiresAt ?? null,
+    proTrialEndsAt: user.proTrialEndsAt ?? null,
+    gradingCredits: typeof user.gradingCredits === "number" ? user.gradingCredits : 0,
+    hasGoogleLinked: Boolean(user.googleSub),
     approvedAt: user.approvedAt ?? null,
     rejectedReason: user.rejectedReason ?? null,
     pendingClassCode: user.pendingClassCode ?? null,

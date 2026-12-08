@@ -8,7 +8,7 @@ import {
 } from "../../common/errors/AppError.js";
 import { assertCanGradeAttempt } from "../../common/utils/attempt-access.util.js";
 import { countEssayWords, normalizeEssayText } from "../../common/utils/essay-text.util.js";
-import { assertScoreVisible } from "../../common/utils/score-visibility.util.js";
+import { assertAttemptScoreVisible } from "../../common/utils/score-visibility.util.js";
 import { env } from "../../config/env.js";
 import { enqueueAiJob } from "../ai-gateway/ai-gateway.service.js";
 import { AiJobModel } from "../ai-gateway/ai-job.model.js";
@@ -94,7 +94,7 @@ async function authorizeWritingFeedbackAccess(
   }
 
   const attempt = await AttemptModel.findById(attemptId).populate([
-    { path: "examId", select: "title createdBy" },
+    { path: "examId", select: "title createdBy purpose" },
     { path: "assignmentId", select: "teacherId classId showScoreAfterSubmit" },
   ]);
 
@@ -115,7 +115,7 @@ async function authorizeWritingFeedbackAccess(
         "Học sinh không có quyền truy cập bài làm này."
       );
     }
-    assertScoreVisible(attempt, actor);
+    await assertAttemptScoreVisible(attempt, actor);
   } else {
     await assertCanGradeAttempt(
       attempt,

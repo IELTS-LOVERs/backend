@@ -9,6 +9,8 @@ import {
   minioPresignClient,
 } from "../../config/minio.js";
 import { CollectionModel } from "../collections/collection.model.js";
+import { CourseLessonModel } from "../courses/course-lesson.model.js";
+import { CourseModel } from "../courses/course.model.js";
 import { ExamImportJobModel } from "../exam-import/exam-import-job.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { QuestionModel } from "../questions/question.model.js";
@@ -666,6 +668,8 @@ describe("deleteMedia", () => {
     vi.spyOn(UserVocabularyModel, "exists").mockResolvedValue(null);
     vi.spyOn(SpeakingRecordingModel, "exists").mockResolvedValue(null);
     vi.spyOn(ExamImportJobModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CourseModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CourseLessonModel, "exists").mockResolvedValue(null);
     vi.spyOn(minioClient, "removeObject").mockResolvedValueOnce(undefined as never);
     const deleteSpy = vi.spyOn(MediaModel, "findByIdAndDelete").mockResolvedValueOnce({} as never);
 
@@ -758,6 +762,8 @@ describe("deleteMedia", () => {
     vi.spyOn(UserVocabularyModel, "exists").mockResolvedValue(null);
     vi.spyOn(SpeakingRecordingModel, "exists").mockResolvedValue(null);
     vi.spyOn(ExamImportJobModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CourseModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CourseLessonModel, "exists").mockResolvedValue(null);
     vi.spyOn(minioClient, "removeObject").mockResolvedValueOnce(undefined as never);
     vi.spyOn(MediaModel, "findByIdAndDelete").mockResolvedValueOnce({} as never);
 
@@ -919,5 +925,186 @@ describe("deleteMedia", () => {
     expect(queryStr).toContain("source.mediaId");
     expect(queryStr).toContain("source.mediaIds");
     expect(queryStr).toContain("committed");
+  });
+
+  it("blocks deletion with 400 MEDIA_IN_USE when referenced by Course coverMediaId or CourseLesson documents.mediaId", async () => {
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/image/2026/12/course-cover.png",
+    } as never);
+    vi.spyOn(QuestionModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(ExamModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(UserModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(UserVocabularyModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(SpeakingRecordingModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(ExamImportJobModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(CourseModel, "exists").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    vi.spyOn(CourseLessonModel, "exists").mockResolvedValueOnce(null);
+    const removeSpy = vi.spyOn(minioClient, "removeObject");
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toMatchObject({
+      errorCode: "MEDIA_IN_USE",
+      statusCode: 400,
+    });
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/document/2026/12/course-handout.pdf",
+    } as never);
+    vi.spyOn(QuestionModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(ExamModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(UserModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(UserVocabularyModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(SpeakingRecordingModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(ExamImportJobModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(CourseModel, "exists").mockResolvedValueOnce(null);
+    vi.spyOn(CourseLessonModel, "exists").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    });
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toMatchObject({
+      errorCode: "MEDIA_IN_USE",
+      statusCode: 400,
+    });
+    expect(removeSpy).not.toHaveBeenCalled();
+  });
+
+  it("blocks deletion with 400 MEDIA_IN_USE when referenced in Course.descriptionDoc or CourseLesson.summaryDoc and allows when only unrelated rich docs exist", async () => {
+    const otherMediaId = new mongoose.Types.ObjectId().toString();
+
+    const setupNonCourseNulls = () => {
+      vi.spyOn(QuestionModel, "exists").mockResolvedValueOnce(null);
+      vi.spyOn(ExamModel, "exists").mockResolvedValueOnce(null);
+      vi.spyOn(UserModel, "exists").mockResolvedValueOnce(null);
+      vi.spyOn(CollectionModel, "exists").mockResolvedValueOnce(null);
+      vi.spyOn(UserVocabularyModel, "exists").mockResolvedValueOnce(null);
+      vi.spyOn(SpeakingRecordingModel, "exists").mockResolvedValueOnce(null);
+      vi.spyOn(ExamImportJobModel, "exists").mockResolvedValueOnce(null);
+    };
+
+    // 1. Referenced inside nested Course.descriptionDoc
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/image/2026/12/course-desc.png",
+    } as never);
+    setupNonCourseNulls();
+    vi.spyOn(CourseModel, "exists")
+      .mockResolvedValueOnce(null) // coverMediaId
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }); // descriptionDoc != null
+    vi.spyOn(CourseLessonModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CourseModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([
+          {
+            _id: new mongoose.Types.ObjectId(),
+            descriptionDoc: {
+              type: "doc",
+              content: [
+                {
+                  type: "bulletList",
+                  content: [
+                    {
+                      type: "listItem",
+                      content: [{ type: "image", attrs: { mediaId } }],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ]),
+      }),
+    } as never);
+    const removeSpy = vi.spyOn(minioClient, "removeObject");
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toMatchObject({
+      errorCode: "MEDIA_IN_USE",
+      statusCode: 400,
+    });
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    // 2. Referenced inside CourseLesson.summaryDoc
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/image/2026/12/lesson-summary.png",
+    } as never);
+    setupNonCourseNulls();
+    vi.spyOn(CourseModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CourseLessonModel, "exists")
+      .mockResolvedValueOnce(null) // documents.mediaId
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }); // summaryDoc != null
+    vi.spyOn(CourseLessonModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([
+          {
+            _id: new mongoose.Types.ObjectId(),
+            summaryDoc: {
+              type: "doc",
+              content: [{ type: "image", attrs: { mediaId } }],
+            },
+          },
+        ]),
+      }),
+    } as never);
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toMatchObject({
+      errorCode: "MEDIA_IN_USE",
+      statusCode: 400,
+    });
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    // 3. Unrelated descriptionDoc / summaryDoc (different mediaId) -> allows deletion
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/image/2026/12/unused.png",
+    } as never);
+    setupNonCourseNulls();
+    vi.spyOn(CourseModel, "exists")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() });
+    vi.spyOn(CourseLessonModel, "exists")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() });
+    vi.spyOn(CourseModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([
+          {
+            _id: new mongoose.Types.ObjectId(),
+            descriptionDoc: {
+              type: "doc",
+              content: [{ type: "image", attrs: { mediaId: otherMediaId } }],
+            },
+          },
+        ]),
+      }),
+    } as never);
+    vi.spyOn(CourseLessonModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([
+          {
+            _id: new mongoose.Types.ObjectId(),
+            summaryDoc: {
+              type: "doc",
+              content: [{ type: "image", attrs: { mediaId: otherMediaId } }],
+            },
+          },
+        ]),
+      }),
+    } as never);
+    vi.spyOn(minioClient, "removeObject").mockResolvedValueOnce(undefined as never);
+    const deleteSpy = vi.spyOn(MediaModel, "findByIdAndDelete").mockResolvedValueOnce({} as never);
+
+    await deleteMedia(mediaId, teacherId, "teacher");
+    expect(deleteSpy).toHaveBeenCalledWith(mediaId);
   });
 });

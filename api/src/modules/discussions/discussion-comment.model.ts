@@ -14,7 +14,8 @@ export interface IDiscussionModeration {
 
 export interface IDiscussionComment extends mongoose.Document {
   _id: Types.ObjectId;
-  examId: Types.ObjectId;
+  examId?: Types.ObjectId;
+  courseLessonId?: Types.ObjectId;
   rootId: Types.ObjectId | null;
   replyToUserId?: Types.ObjectId;
   authorId: Types.ObjectId;
@@ -48,7 +49,12 @@ const DiscussionModerationSchema = new Schema<IDiscussionModeration>(
 
 const DiscussionCommentSchema = new Schema<IDiscussionComment>(
   {
-    examId: { type: Schema.Types.ObjectId, ref: "Exam", required: true },
+    examId: { type: Schema.Types.ObjectId, ref: "Exam", required: false },
+    courseLessonId: {
+      type: Schema.Types.ObjectId,
+      ref: "CourseLesson",
+      required: false,
+    },
     rootId: {
       type: Schema.Types.ObjectId,
       ref: "DiscussionComment",
@@ -84,6 +90,17 @@ const DiscussionCommentSchema = new Schema<IDiscussionComment>(
   { timestamps: true, versionKey: false }
 );
 
+DiscussionCommentSchema.pre("validate", function () {
+  const hasExam = Boolean(this.examId);
+  const hasCourseLesson = Boolean(this.courseLessonId);
+  if (hasExam === hasCourseLesson) {
+    this.invalidate(
+      "examId",
+      "Bình luận phải gắn với đúng một examId hoặc một courseLessonId."
+    );
+  }
+});
+
 DiscussionCommentSchema.index({
   examId: 1,
   rootId: 1,
@@ -93,6 +110,15 @@ DiscussionCommentSchema.index({
 });
 DiscussionCommentSchema.index({ examId: 1, isPinned: -1, createdAt: -1 });
 DiscussionCommentSchema.index({ examId: 1, upvoteCount: -1 });
+DiscussionCommentSchema.index({
+  courseLessonId: 1,
+  rootId: 1,
+  isPinned: -1,
+  upvoteCount: -1,
+  createdAt: -1,
+});
+DiscussionCommentSchema.index({ courseLessonId: 1, isPinned: -1, createdAt: -1 });
+DiscussionCommentSchema.index({ courseLessonId: 1, status: 1, replyCount: 1 });
 DiscussionCommentSchema.index({ rootId: 1, createdAt: 1 });
 DiscussionCommentSchema.index({ authorId: 1, createdAt: -1 });
 DiscussionCommentSchema.index({ examId: 1, status: 1, replyCount: 1 });

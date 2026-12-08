@@ -281,7 +281,7 @@ describe("BE-MED-01 & BE-MED-09 question update and pagination", () => {
         $set: { instructions: "Plain only" },
         $unset: { instructionsDoc: 1 },
       },
-      { new: true, runValidators: true }
+      { returnDocument: "after", runValidators: true }
     );
   });
 

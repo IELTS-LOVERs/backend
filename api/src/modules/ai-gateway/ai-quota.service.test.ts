@@ -280,6 +280,48 @@ describe("DefaultTierResolver", () => {
       (env as { ENABLE_PREMIUM_TIERS: boolean }).ENABLE_PREMIUM_TIERS = originalFlag;
     }
   });
+
+  it("resolves expired proExpiresAt on premium student as FREE and active proExpiresAt as PRO", async () => {
+    const originalFlag = env.ENABLE_PREMIUM_TIERS;
+    (env as { ENABLE_PREMIUM_TIERS: boolean }).ENABLE_PREMIUM_TIERS = true;
+    try {
+      const futurePro = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const pastPro = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const settings = makeDefaultSettings();
+
+      vi.spyOn(AiSettingsModel, "findById")
+        .mockReturnValueOnce({ lean: vi.fn().mockResolvedValue(settings) } as never)
+        .mockReturnValueOnce({ lean: vi.fn().mockResolvedValue(settings) } as never);
+
+      const selectActive = vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(),
+          role: "student",
+          accountTier: "premium",
+          proExpiresAt: futurePro,
+        }),
+      });
+      const selectExpired = vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(),
+          role: "student",
+          accountTier: "premium",
+          proExpiresAt: pastPro,
+        }),
+      });
+
+      vi.spyOn(UserModel, "findById")
+        .mockReturnValueOnce({ select: selectActive } as never)
+        .mockReturnValueOnce({ select: selectExpired } as never);
+
+      const resolver = new DefaultTierResolver();
+      await expect(resolver.resolve("u-pro-active")).resolves.toBe("PRO");
+      await expect(resolver.resolve("u-pro-expired")).resolves.toBe("FREE");
+      expect(selectActive).toHaveBeenCalledWith("role accountTier proExpiresAt proTrialEndsAt");
+    } finally {
+      (env as { ENABLE_PREMIUM_TIERS: boolean }).ENABLE_PREMIUM_TIERS = originalFlag;
+    }
+  });
 });
 
 describe("AiQuotaService", () => {

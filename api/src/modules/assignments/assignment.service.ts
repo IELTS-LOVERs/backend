@@ -33,6 +33,7 @@ import type {
   CreateAssignmentBody,
   UpdateAssignmentBody,
 } from "./assignment.validation.js";
+import { notifyUsersBulk } from "../notifications/notification.service.js";
 
 export {
   SUBMISSION_STATUS_PRIORITY,
@@ -225,6 +226,8 @@ export async function create(
     );
   }
 
+  let targetStudentIds: Array<Types.ObjectId | string> = [];
+
   if (data.classId) {
     const cls = await ClassModel.findById(data.classId);
 
@@ -235,6 +238,7 @@ export async function create(
     if (role !== "admin" && cls.teacherId.toString() !== teacherId) {
       throw new ForbiddenError("FORBIDDEN", "Người dùng không đủ quyền thực hiện hành động.");
     }
+    targetStudentIds = cls.students ?? [];
   }
 
   if (data.studentId) {
@@ -243,6 +247,7 @@ export async function create(
     if (!student || student.role !== "student") {
       throw new NotFoundError("Học sinh không tồn tại.");
     }
+    targetStudentIds = [...targetStudentIds, data.studentId];
   }
 
   const assignment = await AssignmentModel.create({
@@ -256,6 +261,19 @@ export async function create(
     shuffleQuestions: data.shuffleQuestions,
     showScoreAfterSubmit: data.showScoreAfterSubmit,
   });
+
+  if (targetStudentIds.length > 0) {
+    void notifyUsersBulk(targetStudentIds, {
+      type: "assignment_new",
+      title: "Bạn có bài tập mới",
+      body: `Giáo viên vừa giao bài: ${exam.title ?? "Bài tập mới"}.`,
+      linkUrl: "/student/assignments",
+      metadata: {
+        assignmentId: assignment._id.toString(),
+        examId: assignment.examId.toString(),
+      },
+    });
+  }
 
   return {
     id: assignment._id.toString(),
@@ -303,8 +321,12 @@ export async function bulkCreate(
   const classes = (await ClassModel.find({
     _id: { $in: uniqueClassIds.map((id) => new mongoose.Types.ObjectId(id)) },
   })
-    .select("_id teacherId")
-    .lean()) as unknown as Array<{ _id: Types.ObjectId; teacherId: Types.ObjectId }>;
+    .select("_id teacherId students")
+    .lean()) as unknown as Array<{
+    _id: Types.ObjectId;
+    teacherId: Types.ObjectId;
+    students?: Types.ObjectId[];
+  }>;
 
   if (classes.length !== uniqueClassIds.length) {
     throw new NotFoundError("Một hoặc nhiều lớp học không tồn tại.");
@@ -333,6 +355,18 @@ export async function bulkCreate(
   }));
 
   const created = await AssignmentModel.insertMany(docsToInsert);
+  const allStudentIds = classes.flatMap((cls) => cls.students ?? []);
+  if (allStudentIds.length > 0) {
+    void notifyUsersBulk(allStudentIds, {
+      type: "assignment_new",
+      title: "Bạn có bài tập mới",
+      body: `Giáo viên vừa giao bài: ${exam.title ?? "Bài tập mới"}.`,
+      linkUrl: "/student/assignments",
+      metadata: {
+        examId: examObjectId.toString(),
+      },
+    });
+  }
   const assignments: AssignmentSummary[] = created.map((assignment) => ({
     id: assignment._id.toString(),
     examId: assignment.examId.toString(),

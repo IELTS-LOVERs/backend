@@ -4,6 +4,7 @@ import { ForbiddenError } from "../errors/AppError.js";
 import { AssignmentModel } from "../../modules/assignments/assignment.model.js";
 import { ClassModel } from "../../modules/classes/class.model.js";
 import { ExamModel } from "../../modules/exams/exam.model.js";
+import { TeacherGradingRequestModel } from "../../modules/billing/teacher-grading-request.model.js";
 import * as graderScopeUtil from "./grader-scope.util.js";
 import {
   assertCanGradeAttempt,
@@ -264,5 +265,168 @@ describe("grader attempt access (canGradeAttempt / assertCanGradeAttempt / canTe
         role: "student",
       })
     ).toBe(false);
+  });
+
+  it("allows grader with canGradePaidRequests=true to view and grade out-of-scope attempt with active TeacherGradingRequest matching skill", async () => {
+    const attemptId = new mongoose.Types.ObjectId();
+    const outAttempt = {
+      _id: attemptId,
+      studentId: outScopeStudentId,
+      examId: { _id: new mongoose.Types.ObjectId(), createdBy: adminId },
+      assignmentId: null,
+      skills: ["speaking"],
+    };
+
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: false,
+      canGradeSpeaking: true,
+      canGradePaidRequests: true,
+    });
+
+    vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(),
+          attemptId,
+          skill: "speaking",
+          status: "queued",
+        }),
+      }),
+    } as never);
+
+    expect(
+      await canGradeAttempt(
+        outAttempt,
+        { id: graderId, role: "teacher", teacherMode: "grader" },
+        "speaking"
+      )
+    ).toBe(true);
+
+    expect(
+      await canTeacherViewAttempt(
+        outAttempt,
+        graderId,
+        "teacher",
+        "grader",
+        "speaking"
+      )
+    ).toBe(true);
+
+    // Wrong skill (canGradeWriting=false) is denied even with active request
+    expect(
+      await canGradeAttempt(
+        outAttempt,
+        { id: graderId, role: "teacher", teacherMode: "grader" },
+        "writing"
+      )
+    ).toBe(false);
+
+    // canGradePaidRequests=false is denied
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: false,
+    });
+    expect(
+      await canGradeAttempt(
+        outAttempt,
+        { id: graderId, role: "teacher", teacherMode: "grader" },
+        "speaking"
+      )
+    ).toBe(false);
+  });
+
+  it("filters TeacherGradingRequest by allowedSkills when skill is omitted and returns false when allowedSkills is empty", async () => {
+    const attemptId = new mongoose.Types.ObjectId();
+    const outAttempt = {
+      _id: attemptId,
+      studentId: outScopeStudentId,
+      examId: { _id: new mongoose.Types.ObjectId(), createdBy: adminId },
+      assignmentId: null,
+    };
+
+    // Speaking-only grader omitting skill -> query must include skill: { $in: ["speaking"] }
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: false,
+      canGradeSpeaking: true,
+      canGradePaidRequests: true,
+    });
+    const findOneSpy = vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce({
+          _id: new mongoose.Types.ObjectId(),
+          attemptId,
+          skill: "speaking",
+        }),
+      }),
+    } as never);
+
+    expect(
+      await canTeacherViewAttempt(outAttempt, graderId, "teacher", "grader")
+    ).toBe(true);
+    expect(findOneSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attemptId,
+        skill: { $in: ["speaking"] },
+      })
+    );
+
+    // Neither writing nor speaking allowed -> returns false without querying
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: false,
+      canGradeSpeaking: false,
+      canGradePaidRequests: true,
+    });
+    findOneSpy.mockClear();
+    expect(
+      await canTeacherViewAttempt(outAttempt, graderId, "teacher", "grader")
+    ).toBe(false);
+    expect(findOneSpy).not.toHaveBeenCalled();
+  });
+
+  it("includes active paid request attemptIds in getTeacherAttemptScope for teacherMode='full' when canGradePaidRequests=true", async () => {
+    const teacherId = new mongoose.Types.ObjectId().toString();
+    const paidAttemptId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(ClassModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValueOnce([]) }),
+    } as never);
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValueOnce([]) }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValueOnce([]) }),
+    } as never);
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "full",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: false,
+      canGradePaidRequests: true,
+    });
+    const paidFindSpy = vi.spyOn(TeacherGradingRequestModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([{ attemptId: paidAttemptId }]),
+      }),
+    } as never);
+
+    const scope = await getTeacherAttemptScope(teacherId, "full");
+    expect(paidFindSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ skill: { $in: ["writing"] } })
+    );
+    expect(scope.scopeOr).toContainEqual({ _id: { $in: [paidAttemptId] } });
   });
 });

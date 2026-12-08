@@ -124,6 +124,24 @@ describe("EnvSchema defaults", () => {
     expect(parsed.PLACEMENT_RETAKE_DAYS).toBe(30);
   });
 
+  it("provides expected Phase 10 SePay billing & Phase 11 Google OAuth defaults", () => {
+    const parsed = EnvSchema.parse(baseEnv);
+    expect(parsed.SEPAY_BANK_CODE).toBe("");
+    expect(parsed.SEPAY_ACCOUNT_NUMBER).toBe("");
+    expect(parsed.SEPAY_ACCOUNT_NAME).toBe("");
+    expect(parsed.SEPAY_BANK_MEMO_PREFIX).toBe("");
+    expect(parsed.SEPAY_WEBHOOK_AUTH_MODE).toBe("hmac");
+    expect(parsed.SEPAY_WEBHOOK_SECRET).toBe("");
+    expect(parsed.SEPAY_API_KEY).toBe("");
+    expect(parsed.SEPAY_API_TOKEN).toBe("");
+    expect(parsed.SEPAY_API_BASE_URL).toBe("https://userapi.sepay.vn/v2");
+    expect(parsed.SEPAY_ORDER_CODE_PREFIX).toBe("IL");
+    expect(parsed.SEPAY_WEBHOOK_TOLERANCE_SECONDS).toBe(300);
+    expect(parsed.BILLING_ORDER_TTL_MINUTES).toBe(15);
+    expect(parsed.APP_BASE_URL).toBe("http://localhost:3000");
+    expect(parsed.GOOGLE_CLIENT_ID).toBe("");
+  });
+
   it("fails fast in production when AI_FEATURES_ENABLED=true and OPENROUTER_API_KEY is missing", () => {
     const prodBase = {
       ...baseEnv,

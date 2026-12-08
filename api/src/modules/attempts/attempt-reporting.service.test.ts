@@ -5,6 +5,7 @@ import {
   ForbiddenError,
   NotFoundError,
 } from "../../common/errors/AppError.js";
+import * as graderScopeUtil from "../../common/utils/grader-scope.util.js";
 import * as minioConfig from "../../config/minio.js";
 import { MediaModel } from "../media/media.model.js";
 import { ClassModel } from "../classes/class.model.js";
@@ -12,6 +13,7 @@ import { AssignmentModel } from "../assignments/assignment.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { WritingRevisionModel } from "../writing-revisions/writing-revision.model.js";
+import { TeacherGradingRequestModel } from "../billing/teacher-grading-request.model.js";
 import { UserModel } from "../users/user.model.js";
 import { AttemptModel } from "./attempt.model.js";
 import {
@@ -1573,5 +1575,248 @@ describe("getAttemptResult revisionAvailable (BE-6B)", () => {
     expect(hidden.showScore).toBe(false);
     expect(hidden.revisionAvailable).toBeUndefined();
     expect(existsSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Phase 10 Pro access, gradingRequests & support lock", () => {
+  const originalTierFlag = env.ENABLE_PREMIUM_TIERS;
+
+  afterEach(() => {
+    env.ENABLE_PREMIUM_TIERS = originalTierFlag;
+  });
+
+  it("gates postLessonSteps & resourcesLocked via hasProAccess and returns gradingRequests summary", async () => {
+    env.ENABLE_PREMIUM_TIERS = true;
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+    const reqId = new mongoose.Types.ObjectId();
+
+    const practiceExam = {
+      _id: examId,
+      title: "Practice Listening",
+      kind: "practice",
+      listeningAudioMediaId: new mongoose.Types.ObjectId(),
+      sections: [{ skill: "listening", part: 1, title: "P1", questionGroups: [] }],
+      lessonContent: {
+        dictation: {
+          segments: [
+            { _id: new mongoose.Types.ObjectId(), order: 1, startSec: 0, endSec: 5, transcript: "hello" },
+          ],
+        },
+        postVocabulary: {
+          enabled: true,
+          imageMatching: {
+            items: [{ _id: new mongoose.Types.ObjectId(), word: "apple" }],
+          },
+        },
+      },
+      postSubmissionResources: { solutionNotes: "Full explanation" },
+    };
+
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValue(null as never);
+    vi.spyOn(WritingRevisionModel, "exists").mockResolvedValue(null as never);
+    vi.spyOn(TeacherGradingRequestModel, "find").mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        sort: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue([
+            {
+              _id: reqId,
+              skill: "writing",
+              status: "pending_grading",
+              createdAt: new Date("2026-01-01T00:00:00Z"),
+              completedAt: null,
+            },
+          ]),
+        }),
+      }),
+    } as never);
+
+    vi.spyOn(AttemptModel, "findById").mockImplementation(() => ({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId,
+        examId,
+        assignmentId: null,
+        examKind: "practice",
+        practiceMode: "free",
+        status: "submitted",
+        answers: [],
+        scores: {},
+        resultDetails: [],
+      }),
+    }) as never);
+    vi.spyOn(ExamModel, "findById").mockImplementation(() =>
+      mockExamSelectLean(practiceExam)
+    );
+
+    const freeRes = await getAttemptResult(attemptId.toString(), {
+      id: studentId.toString(),
+      role: "student",
+      accountTier: "free",
+    });
+    expect(freeRes.resourcesLocked).toBe(true);
+    expect(freeRes.postLessonSteps).toEqual(["resources"]);
+    expect(freeRes.gradingRequests).toEqual([
+      expect.objectContaining({
+        id: reqId.toString(),
+        skill: "writing",
+        status: "pending_grading",
+      }),
+    ]);
+
+    const trialRes = await getAttemptResult(attemptId.toString(), {
+      id: studentId.toString(),
+      role: "student",
+      accountTier: "free",
+      proTrialEndsAt: new Date(Date.now() + 3_600_000),
+    });
+    expect(trialRes.resourcesLocked).toBe(false);
+    expect(trialRes.postLessonSteps).toEqual(["dictation", "resources", "post_vocabulary"]);
+
+    const expiredRes = await getAttemptResult(attemptId.toString(), {
+      id: studentId.toString(),
+      role: "student",
+      accountTier: "premium",
+      proExpiresAt: new Date(Date.now() - 3_600_000),
+    });
+    expect(expiredRes.resourcesLocked).toBe(true);
+    expect(expiredRes.postLessonSteps).toEqual(["resources"]);
+  });
+
+  it("strips speakingSupport and sampleAnswer on getAttemptReview when resourcesLocked is true", async () => {
+    env.ENABLE_PREMIUM_TIERS = true;
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+    const qId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId,
+        examId,
+        assignmentId: null,
+        examKind: "practice",
+        practiceMode: "free",
+        status: "submitted",
+        answers: [],
+        scores: {},
+        resultDetails: [],
+      }),
+    } as never);
+
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: examId,
+        title: "Speaking & Writing Practice",
+        kind: "practice",
+        sections: [
+          {
+            _id: new mongoose.Types.ObjectId(),
+            skill: "speaking",
+            part: 2,
+            title: "Part 2",
+            questionGroups: [
+              {
+                _id: new mongoose.Types.ObjectId(),
+                groupType: "speaking_part2",
+                instructions: "Speak",
+                config: {
+                  cueCard: "Describe a book",
+                  sampleVisibility: "always",
+                  sampleAnswer: "Secret sample essay",
+                },
+                questions: [
+                  {
+                    _id: qId,
+                    questionNumber: 1,
+                    prompt: "Speak for 2 minutes",
+                    speakingSupport: {
+                      sampleAnswer: "Secret speaking sample",
+                      suggestedVocabulary: ["eloquent"],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    } as never);
+
+    vi.spyOn(MediaModel, "find").mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    } as never);
+
+    const review = await getAttemptReview(attemptId.toString(), {
+      id: studentId.toString(),
+      role: "student",
+      accountTier: "free",
+    });
+    expect(review.resourcesLocked).toBe(true);
+    const group = review.exam.sections[0].questionGroups[0];
+    expect(group.config.sampleAnswer).toBeUndefined();
+    expect(group.questions[0].speakingSupport).toBeUndefined();
+  });
+
+  it("passes _id: attempt._id to assertTeacherCanViewAttempt so paid-request grader can view getAttemptResult", async () => {
+    const attemptId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+    const graderId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        studentId,
+        examId: { _id: examId, createdBy: new mongoose.Types.ObjectId() },
+        assignmentId: null,
+        status: "submitted",
+        examKind: "practice",
+        answers: [],
+        resultDetails: [],
+      }),
+    } as never);
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValueOnce({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: false,
+      canGradePaidRequests: true,
+    });
+    const reqFindSpy = vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce({
+          _id: new mongoose.Types.ObjectId(),
+          attemptId,
+          skill: "writing",
+        }),
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "findById").mockReturnValueOnce(
+      mockExamSelectLean({
+        _id: examId,
+        title: "Paid Attempt",
+        kind: "practice",
+        status: "published",
+        sections: [],
+      })
+    );
+    vi.spyOn(WritingReviewModel, "findOne").mockResolvedValueOnce(null);
+
+    const res = await getAttemptResult(attemptId.toString(), {
+      id: graderId.toString(),
+      role: "teacher",
+      teacherMode: "grader",
+    });
+
+    expect(res.attemptId).toBe(attemptId.toString());
+    expect(reqFindSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId })
+    );
   });
 });

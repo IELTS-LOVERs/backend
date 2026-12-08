@@ -31,8 +31,51 @@ describe("hasProAccess", () => {
     expect(hasProAccess({ role: "teacher", accountTier: "free" })).toBe(true);
   });
 
-  it("returns true for premium accountTier", () => {
-    expect(hasProAccess({ role: "student", accountTier: "premium" })).toBe(true);
+  it("returns true for premium accountTier when proExpiresAt is unset or in the future, and false when expired", () => {
+    const now = new Date("2026-12-07T00:00:00.000Z");
+
+    expect(hasProAccess({ role: "student", accountTier: "premium" }, now)).toBe(true);
+    expect(
+      hasProAccess(
+        {
+          role: "student",
+          accountTier: "premium",
+          proExpiresAt: null,
+        },
+        now
+      )
+    ).toBe(true);
+    expect(
+      hasProAccess(
+        {
+          role: "student",
+          accountTier: "premium",
+          proExpiresAt: new Date("2026-12-08T00:00:00.000Z"),
+        },
+        now
+      )
+    ).toBe(true);
+    expect(
+      hasProAccess(
+        {
+          role: "student",
+          accountTier: "premium",
+          proExpiresAt: new Date("2026-12-06T23:59:59.000Z"),
+        },
+        now
+      )
+    ).toBe(false);
+    expect(
+      hasProAccess(
+        {
+          role: "student",
+          accountTier: "premium",
+          proExpiresAt: new Date("2026-12-06T23:59:59.000Z"),
+          proTrialEndsAt: new Date("2026-12-08T00:00:00.000Z"),
+        },
+        now
+      )
+    ).toBe(true);
   });
 
   it("returns true when proExpiresAt or proTrialEndsAt is in the future", () => {

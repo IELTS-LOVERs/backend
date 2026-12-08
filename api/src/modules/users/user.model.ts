@@ -94,6 +94,10 @@ export interface IUser extends mongoose.Document {
   avatarMediaId?: Types.ObjectId;
   status: UserStatus;
   accountTier: AccountTier;
+  googleSub?: string;
+  proExpiresAt?: Date | null;
+  proTrialEndsAt?: Date | null;
+  gradingCredits: number;
   approvedBy?: Types.ObjectId;
   approvedAt?: Date;
   rejectedReason?: string;
@@ -213,6 +217,10 @@ const UserSchema = new Schema<IUser>(
       enum: ["free", "premium"],
       default: "free",
     },
+    googleSub: { type: String, trim: true },
+    proExpiresAt: { type: Date, default: null },
+    proTrialEndsAt: { type: Date, default: null },
+    gradingCredits: { type: Number, default: 0, min: 0 },
     approvedBy: { type: Schema.Types.ObjectId, ref: "User" },
     approvedAt: { type: Date },
     rejectedReason: { type: String, trim: true, maxlength: 300 },
@@ -225,6 +233,7 @@ const UserSchema = new Schema<IUser>(
 );
 
 UserSchema.index({ email: 1 }, { unique: true });
+UserSchema.index({ googleSub: 1 }, { unique: true, sparse: true });
 UserSchema.index({ role: 1, status: 1 });
 UserSchema.index({ role: 1, lastActiveAt: -1 });
 UserSchema.index({ "teacherProfile.mode": 1, role: 1 });

@@ -55,6 +55,7 @@ export interface ComputeLessonStepsExamInput {
 
 export interface ComputeLessonStepsContext {
   hasExplanations: boolean;
+  isProUser?: boolean;
 }
 
 export function hasRichContent(doc: unknown, text?: string | null): boolean {
@@ -155,6 +156,13 @@ export function computeLessonSteps(
           Boolean(post.summaryWriting))
     ),
   };
+
+  const isProUser = ctx.isProUser ?? true;
+  if (!isProUser) {
+    return has.resources || has.pre_vocabulary || has.dictation || has.post_vocabulary
+      ? ["attempt", "resources"]
+      : ["attempt"];
+  }
 
   const tail: LessonStepKey[] = isListening
     ? ["dictation", "resources", "post_vocabulary"]

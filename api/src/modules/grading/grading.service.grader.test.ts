@@ -3,11 +3,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ForbiddenError } from "../../common/errors/AppError.js";
 import * as graderScopeUtil from "../../common/utils/grader-scope.util.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
+import { TeacherGradingRequestModel } from "../billing/teacher-grading-request.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { GradingClaimModel } from "./grading-claim.model.js";
 import {
   getAttemptForGrading,
+  getPendingSpeakingSubmissions,
   getPendingWritingSubmissions,
   gradeWriting,
 } from "./grading.service.js";
@@ -276,5 +278,257 @@ describe("grading.service (grader mode)", () => {
         "grader"
       )
     ).rejects.toThrow(ForbiddenError);
+  });
+
+  it("includes paid TeacherGradingRequest attempts in writing & practice speaking queues when studentIds=[] and canGradePaidRequests=true, and marks completed on gradeWriting", async () => {
+    const paidWritingAttemptId = new mongoose.Types.ObjectId();
+    const paidSpeakingAttemptId = new mongoose.Types.ObjectId();
+    const practiceSpeakingExamId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: true,
+    });
+
+    // 1. Pending Writing queue with studentIds=[]
+    vi.spyOn(TeacherGradingRequestModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ attemptId: paidWritingAttemptId }]),
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ _id: examId, title: "Practice Writing", createdBy: adminId }]),
+      }),
+    } as never);
+    vi.spyOn(AttemptModel, "aggregate").mockResolvedValueOnce([
+      {
+        metadata: [{ totalPending: 1 }],
+        items: [
+          {
+            _id: paidWritingAttemptId,
+            examId,
+            submittedAt: new Date("2026-12-08"),
+            suspicious: false,
+            student: { fullName: "External Student", email: "ext@test.com" },
+          },
+        ],
+      },
+    ] as never);
+    vi.spyOn(GradingClaimModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+
+    const writingRes = await getPendingWritingSubmissions(graderId, "teacher", {}, "grader");
+    expect(writingRes.totalPending).toBe(1);
+    expect(writingRes.items[0]?.attemptId).toBe(paidWritingAttemptId.toString());
+
+    // 2. Pending Speaking queue includes Practice Speaking exam when paid request exists
+    vi.spyOn(TeacherGradingRequestModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ attemptId: paidSpeakingAttemptId }]),
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          {
+            _id: practiceSpeakingExamId,
+            title: "Practice Speaking 01",
+            kind: "practice",
+            createdBy: adminId,
+            sections: [{ skill: "speaking", questionGroups: [{ questions: [{ _id: new mongoose.Types.ObjectId() }] }] }],
+          },
+        ]),
+      }),
+    } as never);
+    let capturedSpeakingPipeline: Array<Record<string, unknown>> = [];
+    vi.spyOn(AttemptModel, "aggregate").mockImplementationOnce(((pipeline: unknown) => {
+      capturedSpeakingPipeline = pipeline as Array<Record<string, unknown>>;
+      return Promise.resolve([
+        {
+          metadata: [{ totalPending: 1 }],
+          items: [
+            {
+              _id: paidSpeakingAttemptId,
+              examId: practiceSpeakingExamId,
+              submittedAt: new Date("2026-12-08"),
+              suspicious: false,
+              student: { fullName: "External Student", email: "ext@test.com" },
+            },
+          ],
+        },
+      ]);
+    }) as never);
+    vi.spyOn(GradingClaimModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+
+    const speakingRes = await getPendingSpeakingSubmissions(graderId, "teacher", {}, "grader");
+    expect(speakingRes.totalPending).toBe(1);
+    expect(speakingRes.items[0]?.examTitle).toBe("Practice Speaking 01");
+    expect(JSON.stringify(capturedSpeakingPipeline[0])).toContain(paidSpeakingAttemptId.toString());
+
+    // 3. gradeWriting marks matching TeacherGradingRequest as completed
+    const mockPaidAttempt = {
+      _id: paidWritingAttemptId,
+      status: "submitted",
+      examKind: "practice",
+      scoringMode: "raw",
+      studentId: outScopeStudentId,
+      examId: { _id: examId, title: "Practice Writing", createdBy: adminId, kind: "practice", scoringMode: "raw" },
+      assignmentId: null,
+      skills: ["writing"],
+      answers: [],
+      scores: {},
+      save: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValue(mockPaidAttempt),
+    } as never);
+    vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({ _id: new mongoose.Types.ObjectId(), skill: "writing" }),
+      }),
+    } as never);
+    vi.spyOn(GradingClaimModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(null),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue(null),
+    } as never);
+    vi.spyOn(WritingReviewModel, "findOneAndUpdate").mockResolvedValueOnce({
+      _id: new mongoose.Types.ObjectId(),
+    } as never);
+    const completeReqSpy = vi
+      .spyOn(TeacherGradingRequestModel, "updateMany")
+      .mockResolvedValueOnce({} as never);
+    vi.spyOn(TeacherGradingRequestModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+
+    await gradeWriting(
+      { attemptId: paidWritingAttemptId.toString(), task1: { score: 7.0 } },
+      graderId,
+      "teacher",
+      "grader"
+    );
+
+    expect(completeReqSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attemptId: paidWritingAttemptId,
+        skill: "writing",
+      }),
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          status: "completed",
+          completedBy: new mongoose.Types.ObjectId(graderId),
+        }),
+      })
+    );
+  });
+
+  it("includes paid request attempts in writing & speaking queues for teacherMode='full' when canGradePaidRequests=true", async () => {
+    const fullTeacherId = new mongoose.Types.ObjectId().toString();
+    const paidWritingAttemptId = new mongoose.Types.ObjectId();
+    const paidSpeakingAttemptId = new mongoose.Types.ObjectId();
+    const practiceSpeakingExamId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+      mode: "full",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: true,
+      canGradeSpeaking: true,
+      canGradePaidRequests: true,
+    });
+
+    // 1. Writing queue for full teacher with 0 own exams/assignments still sees paidWritingAttemptId
+    vi.spyOn(TeacherGradingRequestModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ attemptId: paidWritingAttemptId }]),
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ _id: examId, title: "Other Practice Writing", createdBy: adminId }]),
+      }),
+    } as never);
+    const { AssignmentModel } = await import("../assignments/assignment.model.js");
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+    vi.spyOn(AttemptModel, "aggregate").mockResolvedValueOnce([
+      {
+        metadata: [{ totalPending: 1 }],
+        items: [
+          {
+            _id: paidWritingAttemptId,
+            examId,
+            submittedAt: new Date("2026-12-08"),
+            suspicious: false,
+            student: { fullName: "External", email: "ext@test.com" },
+          },
+        ],
+      },
+    ] as never);
+    vi.spyOn(GradingClaimModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+
+    const wRes = await getPendingWritingSubmissions(fullTeacherId, "teacher", {}, "full");
+    expect(wRes.totalPending).toBe(1);
+    expect(wRes.items[0]?.attemptId).toBe(paidWritingAttemptId.toString());
+
+    // 2. Speaking queue for full teacher with 0 own exams/assignments still sees paidSpeakingAttemptId
+    vi.spyOn(TeacherGradingRequestModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([{ attemptId: paidSpeakingAttemptId }]),
+      }),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue([
+          {
+            _id: practiceSpeakingExamId,
+            title: "Other Practice Speaking",
+            kind: "practice",
+            createdBy: adminId,
+            sections: [{ skill: "speaking", questionGroups: [{ questions: [{ _id: new mongoose.Types.ObjectId() }] }] }],
+          },
+        ]),
+      }),
+    } as never);
+    vi.spyOn(AssignmentModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+    vi.spyOn(AttemptModel, "aggregate").mockResolvedValueOnce([
+      {
+        metadata: [{ totalPending: 1 }],
+        items: [
+          {
+            _id: paidSpeakingAttemptId,
+            examId: practiceSpeakingExamId,
+            submittedAt: new Date("2026-12-08"),
+            suspicious: false,
+            student: { fullName: "External", email: "ext@test.com" },
+          },
+        ],
+      },
+    ] as never);
+    vi.spyOn(GradingClaimModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({ lean: vi.fn().mockResolvedValue([]) }),
+    } as never);
+
+    const sRes = await getPendingSpeakingSubmissions(fullTeacherId, "teacher", {}, "full");
+    expect(sRes.totalPending).toBe(1);
+    expect(sRes.items[0]?.attemptId).toBe(paidSpeakingAttemptId.toString());
   });
 });

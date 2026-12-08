@@ -11,6 +11,7 @@ import {
   mapSections,
 } from "./exam.mapper.js";
 import { ExamModel, type IExam, type IExamSection } from "./exam.model.js";
+import { clone as cloneExam } from "./exam-lifecycle.service.js";
 import { create, getById, update, updateLesson, updateMetadata, updateResources } from "./exam.service.js";
 import type { ExamDetail } from "./exam.types.js";
 import {
@@ -964,5 +965,222 @@ describe("Phase 5 Writing Round-Trip (writingDiscipline, lessonContent.writingSu
     expect(studentGroup?.config?.sampleAnswerImageMediaId).toBeUndefined();
     expect(studentGroup?.config?.sampleAnswerImageUrl).toBeUndefined();
     expect((studentDetail as { richMedia?: Record<string, string> }).richMedia?.[sampleDocImgId.toString()]).toBeUndefined();
+  });
+
+  it("#11.7 roundtrip create -> getById -> update (omitting optional metadata) -> clone -> getById preserves topicTags, purpose, discussionEnabled, writingDiscipline, practiceFlow, lessonContent with fresh sub-array _ids and richMediaIds", async () => {
+    const teacherId = oid();
+    const introImgId = oid();
+    const cardImgId = oid();
+    const matchImgId = oid();
+    const origCardId = oid();
+    const origSegId = oid();
+    const origColId = oid();
+    const origListeningSecId = oid();
+
+    const storedExams = new Map<string, Record<string, unknown>>();
+
+    vi.spyOn(ExamModel, "create").mockImplementation((async (doc: Record<string, unknown>) => {
+      const id = oid();
+      const withIds: Record<string, unknown> = {
+        ...doc,
+        _id: id,
+        status: doc.status ?? "draft",
+        contentRevision: 0,
+        sections: ((doc.sections as Array<Record<string, unknown>>) ?? []).map((sec) => ({
+          _id: sec._id ?? origListeningSecId,
+          ...sec,
+          questionGroups: ((sec.questionGroups as Array<Record<string, unknown>>) ?? []).map((g) => ({
+            _id: g._id ?? oid(),
+            ...g,
+            questions: ((g.questions as Array<Record<string, unknown>>) ?? []).map((q) => ({
+              _id: q._id ?? oid(),
+              ...q,
+            })),
+          })),
+        })),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        toObject() {
+          return { ...this };
+        },
+        save: vi.fn().mockResolvedValue(undefined),
+      };
+      storedExams.set(id.toString(), withIds);
+      return withIds as never;
+    }) as never);
+
+    vi.spyOn(ExamModel, "findById").mockImplementation(((id: string) => {
+      const doc = storedExams.get(String(id)) ?? null;
+      return {
+        populate: vi.fn().mockResolvedValue(doc),
+        then: (resolve: (v: unknown) => void) => resolve(doc),
+      } as never;
+    }) as never);
+
+    vi.spyOn(AttemptModel, "countDocuments").mockResolvedValue(0 as never);
+    vi.spyOn(AssignmentModel, "exists").mockResolvedValue(null as never);
+    vi.spyOn(MediaModel, "find").mockImplementation(() => ({
+      select: vi.fn().mockResolvedValue([
+        { _id: introImgId, key: "uploads/image/intro.png", type: "image", originalName: "intro.png" },
+        { _id: cardImgId, key: "uploads/image/card.png", type: "image", originalName: "card.png" },
+        { _id: matchImgId, key: "uploads/image/match.png", type: "image", originalName: "match.png" },
+      ]),
+    }) as never);
+    vi.spyOn(minioConfig, "presignGetObject").mockImplementation((key: string) =>
+      Promise.resolve(`https://cdn.example.com/${key}`)
+    );
+
+    const parsedCreate = CreateExamSchema.safeParse({
+      body: {
+        title: "Full Roundtrip Practice",
+        kind: "practice",
+        purpose: "standard",
+        discussionEnabled: false,
+        topicTags: ["environment", "education"],
+        writingDiscipline: { blockClipboard: true, timeLimitMinutes: 35 },
+        durationMinutes: 35,
+        sections: [
+          {
+            skill: "listening",
+            part: 1,
+            title: "Part 1",
+            audioIntroEndSeconds: 12,
+            questionGroups: [
+              {
+                groupType: "short_answer",
+                instructions: "Answer in one word",
+                config: { maxWords: 1 },
+                questions: [
+                  {
+                    questionNumber: 1,
+                    prompt: "What is the topic?",
+                    acceptedAnswers: ["climate"],
+                    points: 1,
+                    mediaIds: [],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(parsedCreate.success).toBe(true);
+    if (!parsedCreate.success) return;
+
+    const created = await create(parsedCreate.data.body, teacherId.toString());
+
+    // Attach practiceFlow + full lessonContent via updateLesson
+    await updateLesson(created.id, teacherId.toString(), "teacher", {
+      practiceFlow: { swapStep3And4: true, listeningIntroEndSeconds: 14 },
+      lessonContent: {
+        preVocabulary: {
+          introText: "Lead-in intro",
+          introImageMediaId: introImgId.toString(),
+          cards: [
+            {
+              _id: origCardId.toString(),
+              word: "sustainable",
+              meaning: "bền vững",
+              imageMediaId: cardImgId.toString(),
+            },
+          ],
+        },
+        dictation: {
+          segments: [
+            {
+              _id: origSegId.toString(),
+              sectionId: origListeningSecId.toString(),
+              order: 0,
+              startSec: 12,
+              endSec: 20,
+              clozeText: "We need {{1}} growth.",
+              blanks: [{ key: "1", acceptedAnswers: ["sustainable"] }],
+            },
+          ],
+        },
+        postVocabulary: {
+          imageMatching: {
+            showWordBank: true,
+            items: [
+              {
+                _id: oid().toString(),
+                cardId: origCardId.toString(),
+                imageMediaId: matchImgId.toString(),
+                acceptedAnswers: ["sustainable"],
+              },
+            ],
+          },
+          summaryWriting: {
+            promptText: "Summarize",
+            minWords: 80,
+            maxWords: 120,
+            outlineHints: ["Mention sustainability"],
+            targetCardIds: [origCardId.toString()],
+          },
+        },
+        writingSupport: {
+          collocations: [
+            {
+              _id: origColId.toString(),
+              phrase: "sustainable development",
+              meaningVi: "phát triển bền vững",
+            },
+          ],
+          outlineTips: { task2: ["State thesis clearly"] },
+        },
+      },
+    } as never);
+
+    // PUT update omitting optional metadata (topicTags, discussionEnabled, writingDiscipline, practiceFlow, lessonContent)
+    await update(
+      created.id,
+      { title: "Full Roundtrip Practice Updated" },
+      teacherId.toString(),
+      "teacher"
+    );
+
+    const afterUpdate = (await getById(created.id, teacherId.toString(), "teacher")) as ExamDetail;
+    expect(afterUpdate.topicTags).toEqual(["environment", "education"]);
+    expect(afterUpdate.purpose).toBe("standard");
+    expect(afterUpdate.discussionEnabled).toBe(false);
+    expect(afterUpdate.writingDiscipline).toEqual({ blockClipboard: true, timeLimitMinutes: 35 });
+    expect(afterUpdate.practiceFlow).toEqual({ swapStep3And4: true, listeningIntroEndSeconds: 14 });
+    expect(afterUpdate.lessonContent?.preVocabulary?.cards[0]?.word).toBe("sustainable");
+
+    // Clone exam -> fresh _ids for sub-arrays, remapped sectionId & cardId/targetCardIds, richMediaIds populated
+    const clonedMeta = await cloneExam(created.id, teacherId.toString(), "teacher");
+    const clonedRaw = storedExams.get(clonedMeta.id) as {
+      richMediaIds?: mongoose.Types.ObjectId[];
+      sections?: Array<{ _id: mongoose.Types.ObjectId }>;
+    };
+    const clonedRichIds = (clonedRaw.richMediaIds ?? []).map((m) => m.toString());
+    expect(clonedRichIds).toContain(introImgId.toString());
+    expect(clonedRichIds).toContain(cardImgId.toString());
+    expect(clonedRichIds).toContain(matchImgId.toString());
+
+    const clonedDetail = (await getById(clonedMeta.id, teacherId.toString(), "teacher")) as ExamDetail;
+    expect(clonedDetail.topicTags).toEqual(["environment", "education"]);
+    expect(clonedDetail.purpose).toBe("standard");
+    expect(clonedDetail.discussionEnabled).toBe(false);
+    expect(clonedDetail.writingDiscipline).toEqual({ blockClipboard: true, timeLimitMinutes: 35 });
+    expect(clonedDetail.practiceFlow).toEqual({ swapStep3And4: true, listeningIntroEndSeconds: 14 });
+
+    const clonedCardId = String(clonedDetail.lessonContent?.preVocabulary?.cards[0]?._id ?? "");
+    const clonedSecId = clonedDetail.sections[0]?.id ?? "";
+    const clonedSeg = clonedDetail.lessonContent?.dictation?.segments[0];
+    const clonedMatchItem = clonedDetail.lessonContent?.postVocabulary?.imageMatching?.items[0];
+    const clonedTargetIds = (
+      clonedDetail.lessonContent?.postVocabulary?.summaryWriting?.targetCardIds ?? []
+    ).map(String);
+    const clonedColId = String(clonedDetail.lessonContent?.writingSupport?.collocations[0]?._id ?? "");
+
+    expect(clonedCardId).toMatch(/^[0-9a-fA-F]{24}$/);
+    expect(clonedCardId).not.toBe(origCardId.toString());
+    expect(clonedSeg?._id?.toString()).not.toBe(origSegId.toString());
+    expect(clonedSeg?.sectionId?.toString()).toBe(clonedSecId);
+    expect(clonedMatchItem?.cardId?.toString()).toBe(clonedCardId);
+    expect(clonedTargetIds).toEqual([clonedCardId]);
+    expect(clonedColId).not.toBe(origColId.toString());
   });
 });

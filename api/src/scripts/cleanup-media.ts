@@ -5,10 +5,13 @@ import { env } from "../config/env.js";
 import { connectDB, disconnectDB } from "../config/database.js";
 import { mediaKeyFromUrl, minioClient } from "../config/minio.js";
 import { CollectionModel } from "../modules/collections/collection.model.js";
+import { CourseLessonModel } from "../modules/courses/course-lesson.model.js";
+import { CourseModel } from "../modules/courses/course.model.js";
 import { ExamImportJobModel } from "../modules/exam-import/exam-import-job.model.js";
 import { ExamModel } from "../modules/exams/exam.model.js";
 import { MediaModel } from "../modules/media/media.model.js";
 import { QuestionModel } from "../modules/questions/question.model.js";
+import { collectRichDocMediaIds } from "../modules/rich-text/rich-doc.validation.js";
 import { SpeakingRecordingModel } from "../modules/speaking/speaking-recording.model.js";
 import { UserModel } from "../modules/users/user.model.js";
 import { UserVocabularyModel } from "../modules/vocabulary/user-vocabulary.model.js";
@@ -216,6 +219,37 @@ export async function collectReferencedMedia(): Promise<ReferencedMedia> {
     };
     addId(referencedIds, typed.source?.mediaId);
     for (const id of typed.source?.mediaIds ?? []) {
+      addId(referencedIds, id);
+    }
+  }
+
+  const courseCursor = CourseModel.find({
+    $or: [{ coverMediaId: { $ne: null } }, { descriptionDoc: { $ne: null } }],
+  })
+    .select("coverMediaId descriptionDoc")
+    .lean()
+    .cursor();
+  for await (const course of courseCursor) {
+    const typed = course as { coverMediaId?: unknown; descriptionDoc?: unknown };
+    addId(referencedIds, typed.coverMediaId);
+    for (const id of collectRichDocMediaIds(typed.descriptionDoc)) {
+      addId(referencedIds, id);
+    }
+  }
+
+  const courseLessonCursor = CourseLessonModel.find({})
+    .select("documents.mediaId summaryDoc")
+    .lean()
+    .cursor();
+  for await (const lesson of courseLessonCursor) {
+    const typed = lesson as {
+      documents?: Array<{ mediaId?: unknown }>;
+      summaryDoc?: unknown;
+    };
+    for (const doc of typed.documents ?? []) {
+      addId(referencedIds, doc.mediaId);
+    }
+    for (const id of collectRichDocMediaIds(typed.summaryDoc)) {
       addId(referencedIds, id);
     }
   }

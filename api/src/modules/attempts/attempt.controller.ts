@@ -21,7 +21,12 @@ export async function start(req: Request, res: Response): Promise<void> {
     examId,
     assignmentId,
     practiceMode,
-    { role: user.role, accountTier: user.accountTier },
+    {
+      role: user.role,
+      accountTier: user.accountTier,
+      ...(user.proExpiresAt ? { proExpiresAt: user.proExpiresAt } : {}),
+      ...(user.proTrialEndsAt ? { proTrialEndsAt: user.proTrialEndsAt } : {}),
+    },
     { timerMode, customDurationMinutes }
   );
   sendSuccess(res, result, 201);
@@ -30,7 +35,12 @@ export async function start(req: Request, res: Response): Promise<void> {
 export async function getAttempt(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const id = req.params.id as string;
-  const result = await attemptService.getAttemptForRecovery(id, user.id);
+  const result = await attemptService.getAttemptForRecovery(id, user.id, {
+    role: user.role,
+    accountTier: user.accountTier,
+    ...(user.proExpiresAt ? { proExpiresAt: user.proExpiresAt } : {}),
+    ...(user.proTrialEndsAt ? { proTrialEndsAt: user.proTrialEndsAt } : {}),
+  });
   sendSuccess(res, result);
 }
 
@@ -44,7 +54,12 @@ export async function getRevision(req: Request, res: Response): Promise<void> {
 export async function getExamContent(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const id = req.params.id as string;
-  const result = await attemptService.getAttemptExam(id, user.id);
+  const result = await attemptService.getAttemptExam(id, user.id, {
+    role: user.role,
+    accountTier: user.accountTier,
+    ...(user.proExpiresAt ? { proExpiresAt: user.proExpiresAt } : {}),
+    ...(user.proTrialEndsAt ? { proTrialEndsAt: user.proTrialEndsAt } : {}),
+  });
   sendSuccess(res, result);
 }
 
@@ -83,6 +98,8 @@ export async function getResult(req: Request, res: Response): Promise<void> {
     id: user.id,
     role: user.role,
     accountTier: user.accountTier,
+    ...(user.proExpiresAt ? { proExpiresAt: user.proExpiresAt } : {}),
+    ...(user.proTrialEndsAt ? { proTrialEndsAt: user.proTrialEndsAt } : {}),
     teacherMode: user.teacherMode,
   });
   sendSuccess(res, result);
@@ -95,6 +112,8 @@ export async function getReview(req: Request, res: Response): Promise<void> {
     id: user.id,
     role: user.role,
     accountTier: user.accountTier,
+    ...(user.proExpiresAt ? { proExpiresAt: user.proExpiresAt } : {}),
+    ...(user.proTrialEndsAt ? { proTrialEndsAt: user.proTrialEndsAt } : {}),
     teacherMode: user.teacherMode,
   });
   sendSuccess(res, result);

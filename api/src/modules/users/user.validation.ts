@@ -187,6 +187,19 @@ export const UpdateTeacherProfileSchema = z.object({
   }),
 });
 
+export const GrantProSchema = z.object({
+  params: z.object({
+    id: z.string().trim().min(1, "Thiếu ID người dùng"),
+  }),
+  body: z.object({
+    mode: z.enum(["trial", "duration", "lifetime"]),
+    trialDays: z.coerce.number().int().min(1).max(365).optional(),
+    durationDays: z.coerce.number().int().min(1).max(3650).optional(),
+    classId: objectIdString.optional(),
+    note: z.string().trim().max(500).optional(),
+  }),
+});
+
 export { IssueWarningSchema, type IssueWarningBody } from "../warnings/warning.validation.js";
 
 export type AdminResetPasswordBody = z.infer<typeof AdminResetPasswordSchema>["body"];
@@ -200,3 +213,4 @@ export type ApproveUserBody = z.infer<typeof ApproveUserSchema>["body"];
 export type RejectUserBody = z.infer<typeof RejectUserSchema>["body"];
 export type UpdateUserTierBody = z.infer<typeof UpdateUserTierSchema>["body"];
 export type UpdateTeacherProfileBody = z.infer<typeof UpdateTeacherProfileSchema>["body"];
+export type GrantProBody = z.infer<typeof GrantProSchema>["body"];

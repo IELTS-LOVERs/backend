@@ -327,6 +327,13 @@ export interface AttemptResult {
   maxAttempts?: number | null;
   attemptsUsed?: number;
   canRetake?: boolean;
+  gradingRequests?: Array<{
+    id: string;
+    skill: "writing" | "speaking";
+    status: string;
+    createdAt: Date;
+    completedAt?: Date | null;
+  }>;
 }
 
 export interface RawPopulatedSection {

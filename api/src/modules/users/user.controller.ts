@@ -2,11 +2,14 @@ import type { Request, Response } from "express";
 import { UnauthorizedError } from "../../common/errors/AppError.js";
 import { requireUser } from "../../common/middlewares/auth.middleware.js";
 import { sendSuccess } from "../../common/utils/response.util.js";
+import { shouldHideEntranceMilestoneForStudent } from "../../common/utils/score-visibility.util.js";
 import { toSafeUser } from "./user.serializer.js";
 import * as userService from "./user.service.js";
+import { grantProToUserOrClass } from "../billing/billing.service.js";
 import type {
   ApproveUserBody,
   CreateUserBody,
+  GrantProBody,
   ListStudentsQuery,
   ListUsersQuery,
   RejectUserBody,
@@ -26,7 +29,11 @@ export async function getMe(req: Request, res: Response): Promise<void> {
   }
 
   const user = await userService.getProfile(userId);
-  sendSuccess(res, toSafeUser(user));
+  const hideEntranceMilestone =
+    user.role === "student"
+      ? await shouldHideEntranceMilestoneForStudent(user._id)
+      : false;
+  sendSuccess(res, toSafeUser(user, { hideEntranceMilestone }));
 }
 
 export async function updateMe(req: Request, res: Response): Promise<void> {
@@ -39,7 +46,11 @@ export async function updateMe(req: Request, res: Response): Promise<void> {
   }
 
   const user = await userService.updateProfile(userId, req.body);
-  sendSuccess(res, toSafeUser(user));
+  const hideEntranceMilestone =
+    user.role === "student"
+      ? await shouldHideEntranceMilestoneForStudent(user._id)
+      : false;
+  sendSuccess(res, toSafeUser(user, { hideEntranceMilestone }));
 }
 
 export async function adminResetPassword(req: Request, res: Response): Promise<void> {
@@ -204,4 +215,12 @@ export async function updateTeacherProfile(req: Request, res: Response): Promise
   const body = req.body as UpdateTeacherProfileBody;
   const user = await userService.updateTeacherProfile(userId, body, actor.id);
   sendSuccess(res, toSafeUser(user));
+}
+
+export async function grantPro(req: Request, res: Response): Promise<void> {
+  const actor = requireUser(req);
+  const userId = req.params.id as string;
+  const body = req.body as GrantProBody;
+  const result = await grantProToUserOrClass(userId, body, actor.id);
+  sendSuccess(res, result);
 }

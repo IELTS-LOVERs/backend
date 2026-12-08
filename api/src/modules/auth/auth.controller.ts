@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import { env } from "../../config/env.js";
 import { UnauthorizedError } from "../../common/errors/AppError.js";
 import { sendSuccess } from "../../common/utils/response.util.js";
+import { shouldHideEntranceMilestoneForStudent } from "../../common/utils/score-visibility.util.js";
 import { toSafeUser } from "../users/user.serializer.js";
 import { attachAvatarUrl } from "../users/user.service.js";
 import * as authService from "./auth.service.js";
@@ -68,7 +69,52 @@ export async function login(req: Request, res: Response): Promise<void> {
 
   await attachAvatarUrl(user);
   setRefreshCookie(res, refreshToken);
-  sendSuccess(res, { user: toSafeUser(user), accessToken, sessionReplaced });
+  const hideEntranceMilestone =
+    user.role === "student"
+      ? await shouldHideEntranceMilestoneForStudent(user._id)
+      : false;
+  sendSuccess(res, {
+    user: toSafeUser(user, { hideEntranceMilestone }),
+    accessToken,
+    sessionReplaced,
+  });
+}
+
+export async function googleLogin(req: Request, res: Response): Promise<void> {
+  const existingRefreshToken = req.cookies?.[REFRESH_COOKIE_NAME] as string | undefined;
+  const { user, pendingApproval, accessToken, refreshToken, sessionReplaced } =
+    await authService.loginWithGoogle(
+      req.body,
+      req.get("user-agent") ?? undefined,
+      existingRefreshToken
+    );
+
+  if (pendingApproval || !accessToken || !refreshToken) {
+    sendSuccess(
+      res,
+      {
+        user: toSafeUser(user),
+        pendingApproval: true,
+        message:
+          "Đăng ký thành công. Tài khoản của bạn đang chờ giáo viên hoặc quản trị viên duyệt.",
+      },
+      201
+    );
+    return;
+  }
+
+  await attachAvatarUrl(user);
+  setRefreshCookie(res, refreshToken);
+  const hideEntranceMilestone =
+    user.role === "student"
+      ? await shouldHideEntranceMilestoneForStudent(user._id)
+      : false;
+  sendSuccess(res, {
+    user: toSafeUser(user, { hideEntranceMilestone }),
+    pendingApproval: false,
+    accessToken,
+    sessionReplaced,
+  });
 }
 
 export async function refresh(req: Request, res: Response): Promise<void> {

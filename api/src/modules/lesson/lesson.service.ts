@@ -12,6 +12,7 @@ import {
   type LessonStepKey,
 } from "../../common/utils/lesson-steps.util.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
+import { hasProAccess } from "../../common/utils/pro-access.util.js";
 import { assertScoreVisible } from "../../common/utils/score-visibility.util.js";
 import { matchAnswer } from "../../common/utils/string-normalizer.js";
 import {
@@ -57,6 +58,8 @@ export interface LessonActor {
   id: string;
   role: string;
   accountTier?: "free" | "premium";
+  proExpiresAt?: Date | null;
+  proTrialEndsAt?: Date | null;
   teacherMode?: TeacherMode;
 }
 
@@ -267,16 +270,27 @@ async function loadPublishedPracticeExamForStudent(
 
     if (examIsPremium) {
       let resolvedRole: string | undefined = user.role;
-      let resolvedTier: string | undefined = user.accountTier;
+      let resolvedTier: "free" | "premium" | undefined = user.accountTier;
+      let resolvedProExpiresAt: Date | null | undefined = user.proExpiresAt;
+      let resolvedProTrialEndsAt: Date | null | undefined = user.proTrialEndsAt;
       if (!resolvedRole || !resolvedTier) {
         const userDoc = await UserModel.findById(user.id)
-          .select("role accountTier")
+          .select("role accountTier proExpiresAt proTrialEndsAt")
           .lean();
         resolvedRole = resolvedRole ?? userDoc?.role;
         resolvedTier = resolvedTier ?? userDoc?.accountTier ?? "free";
+        resolvedProExpiresAt = resolvedProExpiresAt ?? userDoc?.proExpiresAt ?? null;
+        resolvedProTrialEndsAt = resolvedProTrialEndsAt ?? userDoc?.proTrialEndsAt ?? null;
       }
 
-      if (resolvedRole === "student" && resolvedTier !== "premium") {
+      if (
+        !hasProAccess({
+          role: resolvedRole,
+          accountTier: resolvedTier,
+          proExpiresAt: resolvedProExpiresAt,
+          proTrialEndsAt: resolvedProTrialEndsAt,
+        })
+      ) {
         throw new ForbiddenError(
           "PREMIUM_REQUIRED",
           "Chế độ hoặc bộ đề này chỉ dành cho tài khoản Premium. Vui lòng liên hệ giáo viên để nâng cấp."
@@ -290,9 +304,20 @@ async function loadPublishedPracticeExamForStudent(
 
 export async function getPreLesson(examId: string, user: LessonActor) {
   const exam = await loadPublishedPracticeExamForStudent(examId, user);
+  const isPro = hasProAccess(user);
   const steps = computeLessonSteps(exam, {
     hasExplanations: examHasExplanations(exam),
+    isProUser: isPro,
   });
+
+  if (!steps.includes("pre_vocabulary")) {
+    return {
+      steps,
+      practiceFlow: exam.practiceFlow ?? { swapStep3And4: false },
+      preVocabulary: null,
+      preVocabularyLocked: !isPro,
+    };
+  }
 
   const pre = exam.lessonContent?.preVocabulary;
   const allMediaIds = new Set<string>();
@@ -345,6 +370,23 @@ export async function checkWarmupLesson(
   body: CheckWarmupLessonBody
 ) {
   const exam = await loadPublishedPracticeExamForStudent(examId, user);
+  const isPro = hasProAccess(user);
+  const steps = computeLessonSteps(exam, {
+    hasExplanations: examHasExplanations(exam),
+    isProUser: isPro,
+  });
+  if (!steps.includes("pre_vocabulary")) {
+    if (!isPro) {
+      throw new ForbiddenError(
+        "PREMIUM_REQUIRED",
+        "Bước học từ vựng trước khi làm bài chỉ dành cho tài khoản Premium."
+      );
+    }
+    throw new BadRequestError(
+      "LESSON_STEP_UNAVAILABLE",
+      "Đề luyện tập này không có bài tập khởi động từ vựng."
+    );
+  }
   const warmupGroups = exam.lessonContent?.preVocabulary?.warmupGroups ?? [];
   const answerMap: Record<string, string> = {};
   for (const item of body.answers) {
@@ -406,6 +448,7 @@ async function loadAttemptForLessonAccess(
 
     await assertTeacherCanViewAttempt(
       {
+        _id: loadedAttempt._id,
         studentId: loadedAttempt.studentId,
         examId: examOwnership,
         assignmentId: loadedAttempt.assignmentId,
@@ -432,8 +475,10 @@ async function loadAttemptForLessonAccess(
 
 export async function getAttemptLesson(attemptId: string, user: LessonActor) {
   const { attempt, exam } = await loadAttemptForLessonAccess(attemptId, user);
+  const isPro = Boolean(attempt.assignmentId) || hasProAccess(user);
   const steps = computeLessonSteps(exam, {
     hasExplanations: attemptHasExplanations(attempt, exam),
+    isProUser: isPro,
   });
 
   const examKind = (attempt.examKind ?? exam.kind ?? "mock") as ExamKind;
@@ -442,7 +487,8 @@ export async function getAttemptLesson(attemptId: string, user: LessonActor) {
       user.role === "student" &&
       examKind === "practice" &&
       !attempt.assignmentId &&
-      attempt.practiceMode === "free"
+      attempt.practiceMode === "free" &&
+      !hasProAccess(user)
   );
 
   const allMediaIds = new Set<string>();
@@ -458,7 +504,7 @@ export async function getAttemptLesson(attemptId: string, user: LessonActor) {
   }
 
   const pre = exam.lessonContent?.preVocabulary;
-  if (pre) {
+  if (pre && steps.includes("pre_vocabulary")) {
     addValidMediaId(allMediaIds, pre.introImageMediaId);
     for (const id of collectRichDocMediaIds(pre.introDoc)) {
       allMediaIds.add(id);
@@ -471,7 +517,7 @@ export async function getAttemptLesson(attemptId: string, user: LessonActor) {
   }
 
   const post = exam.lessonContent?.postVocabulary;
-  if (post) {
+  if (post && steps.includes("post_vocabulary")) {
     for (const item of post.imageMatching?.items ?? []) {
       addValidMediaId(allMediaIds, item.imageMediaId);
     }
@@ -697,19 +743,48 @@ export async function getAttemptLesson(attemptId: string, user: LessonActor) {
   };
 }
 
+async function normalizeStudentLessonActor(
+  student: string | LessonActor
+): Promise<LessonActor> {
+  if (typeof student !== "string") {
+    return student;
+  }
+  if (
+    env.ENABLE_PREMIUM_TIERS &&
+    (mongoose.connection.readyState === 1 ||
+      Boolean((UserModel.findById as { mock?: unknown })?.mock))
+  ) {
+    const userDoc = await UserModel.findById(student)
+      .select("role accountTier proExpiresAt proTrialEndsAt")
+      .lean();
+    if (userDoc) {
+      return {
+        id: student,
+        role: userDoc.role ?? "student",
+        accountTier: userDoc.accountTier ?? "free",
+        proExpiresAt: userDoc.proExpiresAt ?? null,
+        proTrialEndsAt: userDoc.proTrialEndsAt ?? null,
+      };
+    }
+  }
+  return { id: student, role: "student" };
+}
+
 export async function updateAttemptLessonProgress(
   attemptId: string,
-  studentId: string,
+  student: string | LessonActor,
   body: UpdateLessonProgressBody
 ) {
+  const actor = await normalizeStudentLessonActor(student);
   const { attempt, exam } = await loadAttemptForLessonAccess(
     attemptId,
-    { id: studentId, role: "student" },
+    actor,
     { requireOwnerStudent: true }
   );
 
   const steps = computeLessonSteps(exam, {
     hasExplanations: attemptHasExplanations(attempt, exam),
+    isProUser: Boolean(attempt.assignmentId) || hasProAccess(actor),
   });
 
   if (body.currentStep && !steps.includes(body.currentStep)) {
@@ -824,17 +899,19 @@ export async function updateAttemptLessonProgress(
 
 export async function checkAttemptLesson(
   attemptId: string,
-  studentId: string,
+  student: string | LessonActor,
   body: CheckAttemptLessonBody
 ) {
+  const actor = await normalizeStudentLessonActor(student);
   const { attempt, exam } = await loadAttemptForLessonAccess(
     attemptId,
-    { id: studentId, role: "student" },
+    actor,
     { requireOwnerStudent: true }
   );
 
   const steps = computeLessonSteps(exam, {
     hasExplanations: attemptHasExplanations(attempt, exam),
+    isProUser: Boolean(attempt.assignmentId) || hasProAccess(actor),
   });
 
   if (!steps.includes(body.step)) {

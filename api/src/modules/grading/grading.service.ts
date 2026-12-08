@@ -39,13 +39,14 @@ import { MediaModel } from "../media/media.model.js";
 import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
 import { SpeakingRecordingModel } from "../speaking/speaking-recording.model.js";
 import { serializeSpeakingEvaluation } from "../speaking/speaking.routes.js";
-import { UserModel, type TeacherMode } from "../users/user.model.js";
+import { UserModel, type ITeacherProfile, type TeacherMode } from "../users/user.model.js";
 import { touchUserLastActive } from "../users/user-activity.js";
 import {
   AiWritingFeedbackModel,
   type IAiWritingTaskFeedback,
 } from "../ai-feedback/ai-writing-feedback.model.js";
 import { WritingRevisionModel } from "../writing-revisions/writing-revision.model.js";
+import { PlacementInvitationModel } from "../placement/placement-invitation.model.js";
 import {
   PlacementResultModel,
   upsertEntranceMilestone,
@@ -60,6 +61,10 @@ import {
   type GradingClaimKind,
 } from "./grading-claim.model.js";
 import {
+  ACTIVE_TEACHER_GRADING_STATUSES,
+  TeacherGradingRequestModel,
+} from "../billing/teacher-grading-request.model.js";
+import {
   WritingReviewModel,
   type ITaskGrade,
   type Task1Criteria,
@@ -68,8 +73,141 @@ import {
   type Task2CriteriaComments,
 } from "./writing-review.model.js";
 import type { GradeWritingBody } from "./grading.validation.js";
+import { notifyUser } from "../notifications/notification.service.js";
 
 export { assertTeacherOwnsAttempt, canTeacherGradeAttempt };
+
+function isModelMethodAvailable(fn: unknown): boolean {
+  return (
+    Boolean((fn as { mock?: unknown })?.mock) ||
+    (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db))
+  );
+}
+
+async function resolveOptionalLeanQuery<T>(
+  methodFn: unknown,
+  invoke: () => unknown,
+  fields?: string
+): Promise<T | null> {
+  if (!isModelMethodAvailable(methodFn)) {
+    return null;
+  }
+  const queryOrPromise = invoke();
+  if (!queryOrPromise) {
+    return null;
+  }
+  if (
+    (mongoose.connection.readyState !== 1 || !mongoose.connection.db) &&
+    typeof (queryOrPromise as { getQuery?: unknown }).getQuery === "function"
+  ) {
+    return null;
+  }
+  if (
+    fields !== undefined &&
+    typeof (queryOrPromise as { select?: unknown }).select === "function"
+  ) {
+    const selected = (
+      queryOrPromise as { select: (f: string) => unknown }
+    ).select(fields);
+    if (
+      selected &&
+      typeof (selected as { lean?: unknown }).lean === "function"
+    ) {
+      return (await (selected as { lean: () => Promise<T | null> }).lean()) ?? null;
+    }
+    return (await (selected as Promise<T | null>)) ?? null;
+  }
+  if (typeof (queryOrPromise as { lean?: unknown }).lean === "function") {
+    return (
+      (await (queryOrPromise as { lean: () => Promise<T | null> }).lean()) ?? null
+    );
+  }
+  return (await (queryOrPromise as Promise<T | null>)) ?? null;
+}
+
+async function resolveOptionalLeanDoc<T>(
+  model: {
+    findOne: (filter: Record<string, unknown>) => unknown;
+  },
+  filter: Record<string, unknown>,
+  fields: string
+): Promise<T | null> {
+  return resolveOptionalLeanQuery<T>(
+    model.findOne,
+    () => model.findOne(filter),
+    fields
+  );
+}
+
+async function resolveTeacherScopeSafe(
+  teacherId: string,
+  role: string,
+  teacherMode?: TeacherMode
+) {
+  if (role !== "teacher") return null;
+  if (teacherMode === "grader" || isModelMethodAvailable(resolveGraderScope)) {
+    return resolveGraderScope(teacherId);
+  }
+  const user = await resolveOptionalLeanQuery<{
+    role?: string;
+    teacherProfile?: ITeacherProfile;
+  }>(
+    UserModel.findById,
+    () => UserModel.findById(teacherId),
+    "role teacherProfile"
+  );
+  if (!user) return null;
+  const profile = user.teacherProfile;
+  return {
+    mode: (profile?.mode === "grader" ? "grader" : "full") as TeacherMode,
+    studentIds: [] as Types.ObjectId[],
+    classIds: [] as Types.ObjectId[],
+    canGradeWriting: profile?.canGradeWriting ?? true,
+    canGradeSpeaking: profile?.canGradeSpeaking ?? true,
+    canGradePaidRequests: profile?.canGradePaidRequests ?? false,
+  };
+}
+
+async function findActivePaidRequestAttemptIds(
+  skill: "writing" | "speaking",
+  teacherId?: string,
+  role?: string
+): Promise<Types.ObjectId[]> {
+  if (!isModelMethodAvailable(TeacherGradingRequestModel.find)) {
+    return [];
+  }
+
+  const filter: Record<string, unknown> = {
+    skill,
+    status: { $in: [...ACTIVE_TEACHER_GRADING_STATUSES] },
+  };
+  if (role !== "admin" && teacherId) {
+    const teacherObjId = mongoose.isValidObjectId(teacherId)
+      ? new mongoose.Types.ObjectId(teacherId)
+      : teacherId;
+    filter.$or = [
+      { assignedTeacherId: null },
+      { assignedTeacherId: { $exists: false } },
+      { assignedTeacherId: teacherObjId },
+    ];
+  }
+
+  const rows = (await TeacherGradingRequestModel.find(filter)
+    .select("attemptId")
+    .lean()) as unknown as Array<{ attemptId?: Types.ObjectId | string }>;
+
+  const seen = new Set<string>();
+  const result: Types.ObjectId[] = [];
+  for (const row of rows) {
+    if (!row.attemptId) continue;
+    const key = String(row.attemptId);
+    if (!seen.has(key) && mongoose.isValidObjectId(key)) {
+      seen.add(key);
+      result.push(new mongoose.Types.ObjectId(key));
+    }
+  }
+  return result;
+}
 
 export interface ActiveGradingClaimSummary {
   teacherId: string;
@@ -261,10 +399,7 @@ async function resolvePendingMatchContext(
 ): Promise<PendingMatchContext> {
   let classStudentIds: Types.ObjectId[] | undefined;
 
-  const graderScope =
-    role === "teacher" && teacherMode === "grader"
-      ? await resolveGraderScope(teacherId)
-      : null;
+  const graderScope = await resolveTeacherScopeSafe(teacherId, role, teacherMode);
   const isGrader = graderScope?.mode === "grader";
 
   if (options.classId) {
@@ -304,7 +439,26 @@ async function resolvePendingMatchContext(
     }
   }
 
-  if (isGrader && (!graderScope.canGradeWriting || graderScope.studentIds.length === 0)) {
+  if (
+    isGrader &&
+    (!graderScope.canGradeWriting ||
+      (graderScope.studentIds.length === 0 && !graderScope.canGradePaidRequests))
+  ) {
+    return { matchFilter: null, writingExamMap: new Map() };
+  }
+
+  const canIncludePaidWriting =
+    role === "teacher" &&
+    Boolean(graderScope?.canGradePaidRequests && graderScope?.canGradeWriting);
+  const paidWritingAttemptIds = canIncludePaidWriting
+    ? await findActivePaidRequestAttemptIds("writing", teacherId, role)
+    : [];
+
+  if (
+    isGrader &&
+    graderScope.studentIds.length === 0 &&
+    paidWritingAttemptIds.length === 0
+  ) {
     return { matchFilter: null, writingExamMap: new Map() };
   }
 
@@ -343,7 +497,14 @@ async function resolvePendingMatchContext(
   }
 
   if (isGrader) {
-    andClauses.push({ studentId: { $in: graderScope.studentIds } });
+    const graderOr: Array<Record<string, unknown>> = [];
+    if (graderScope.studentIds.length > 0) {
+      graderOr.push({ studentId: { $in: graderScope.studentIds } });
+    }
+    if (paidWritingAttemptIds.length > 0) {
+      graderOr.push({ _id: { $in: paidWritingAttemptIds } });
+    }
+    andClauses.push(graderOr.length === 1 ? graderOr[0] : { $or: graderOr });
   } else if (role !== "admin") {
     const teacherExamIds = writingExams
       .filter((exam) => String(exam.createdBy) === String(teacherId))
@@ -363,6 +524,9 @@ async function resolvePendingMatchContext(
     }
     if (teacherAssignmentIds.length > 0) {
       scopeOr.push({ assignmentId: { $in: teacherAssignmentIds } });
+    }
+    if (paidWritingAttemptIds.length > 0) {
+      scopeOr.push({ _id: { $in: paidWritingAttemptIds } });
     }
 
     if (scopeOr.length === 0) {
@@ -984,10 +1148,7 @@ async function getStudentWritingContext(
   role: string,
   teacherMode?: TeacherMode
 ): Promise<NonNullable<AttemptGradingView["studentContext"]>> {
-  const graderScope =
-    role === "teacher" && teacherMode === "grader"
-      ? await resolveGraderScope(teacherId)
-      : null;
+  const graderScope = await resolveTeacherScopeSafe(teacherId, role, teacherMode);
   const isGrader = graderScope?.mode === "grader";
 
   let classPromise: Promise<{ name?: string } | null>;
@@ -1059,7 +1220,7 @@ export async function gradeWriting(
   const attempt = await AttemptModel.findById(data.attemptId)
     .populate([
       { path: "examId", select: "createdBy kind purpose scoringMode durationMinutes" },
-      { path: "assignmentId", select: "teacherId classId" },
+      { path: "assignmentId", select: "teacherId classId showScoreAfterSubmit" },
     ]);
 
   if (!attempt) {
@@ -1154,7 +1315,7 @@ export async function gradeWriting(
     throw new NotFoundError("Không thể lưu đánh giá Writing.");
   }
 
-  if (mongoose.connection.readyState === 1) {
+  if (isModelMethodAvailable(WritingRevisionModel.updateMany)) {
     await WritingRevisionModel.updateMany(
       { attemptId: attempt._id },
       { $set: { publishedToStudent: true } }
@@ -1215,9 +1376,64 @@ export async function gradeWriting(
   }
   void touchUserLastActive(teacherId);
 
+  if (isModelMethodAvailable(TeacherGradingRequestModel.updateMany)) {
+    await TeacherGradingRequestModel.updateMany(
+      {
+        attemptId: attempt._id,
+        skill: "writing",
+        status: { $in: [...ACTIVE_TEACHER_GRADING_STATUSES] },
+      },
+      {
+        $set: {
+          status: "completed",
+          assignedTeacherId: new mongoose.Types.ObjectId(teacherId),
+          completedBy: new mongoose.Types.ObjectId(teacherId),
+          completedAt: new Date(),
+        },
+      }
+    );
+  }
+
   const pendingIds = await getPendingWritingQueueIds(teacherId, role, teacherMode);
   const nextPendingAttemptId =
     pendingIds.find((id) => id !== attempt._id.toString()) ?? null;
+
+  const assignmentMeta = attempt.assignmentId as unknown as {
+    showScoreAfterSubmit?: boolean;
+  } | null;
+  let hideScore = assignmentMeta?.showScoreAfterSubmit === false;
+  if (!hideScore && isPlacement && !attempt.assignmentId) {
+    const [placementResult, placementInvitation] = await Promise.all([
+      resolveOptionalLeanDoc<{ visibleToStudent?: boolean }>(
+        PlacementResultModel,
+        { attemptId: attempt._id },
+        "visibleToStudent"
+      ),
+      resolveOptionalLeanDoc<{ showScoreAfterSubmit?: boolean }>(
+        PlacementInvitationModel,
+        { attemptId: attempt._id },
+        "showScoreAfterSubmit"
+      ),
+    ]);
+    if (
+      placementResult?.visibleToStudent === false ||
+      placementInvitation?.showScoreAfterSubmit === false
+    ) {
+      hideScore = true;
+    }
+  }
+  void notifyUser({
+    userId: attempt.studentId,
+    type: "grading_done",
+    title: "Giáo viên đã chấm xong bài Writing",
+    body: hideScore
+      ? "Bài thi của bạn đã được giáo viên chấm xong. Vào xem nhận xét chi tiết."
+      : `Bài Writing của bạn đã được giáo viên chấm xong (Band ${overallWritingScore.toFixed(1)}).`,
+    linkUrl: `/student/results/${attempt._id.toString()}`,
+    metadata: hideScore
+      ? { attemptId: attempt._id.toString(), skill: "writing" }
+      : { attemptId: attempt._id.toString(), skill: "writing", overallWritingScore },
+  });
 
   logger.info("writing.graded", {
     attemptId: attempt._id.toString(),
@@ -1483,10 +1699,7 @@ async function resolvePendingSpeakingMatchContext(
 }> {
   let classStudentIds: Types.ObjectId[] | undefined;
 
-  const graderScope =
-    role === "teacher" && teacherMode === "grader"
-      ? await resolveGraderScope(teacherId)
-      : null;
+  const graderScope = await resolveTeacherScopeSafe(teacherId, role, teacherMode);
   const isGrader = graderScope?.mode === "grader";
 
   if (options.classId) {
@@ -1526,7 +1739,27 @@ async function resolvePendingSpeakingMatchContext(
     }
   }
 
-  if (isGrader && (!graderScope.canGradeSpeaking || graderScope.studentIds.length === 0)) {
+  if (
+    isGrader &&
+    (!graderScope.canGradeSpeaking ||
+      (graderScope.studentIds.length === 0 && !graderScope.canGradePaidRequests))
+  ) {
+    return { matchFilter: null, speakingExamMap: new Map() };
+  }
+
+  const canIncludePaidSpeaking =
+    role === "admin" ||
+    (role === "teacher" &&
+      Boolean(graderScope?.canGradePaidRequests && graderScope?.canGradeSpeaking));
+  const paidSpeakingAttemptIds = canIncludePaidSpeaking
+    ? await findActivePaidRequestAttemptIds("speaking", teacherId, role)
+    : [];
+
+  if (
+    isGrader &&
+    graderScope.studentIds.length === 0 &&
+    paidSpeakingAttemptIds.length === 0
+  ) {
     return { matchFilter: null, speakingExamMap: new Map() };
   }
 
@@ -1534,10 +1767,14 @@ async function resolvePendingSpeakingMatchContext(
     throw new BadRequestError("VALIDATION_ERROR", "ID đề thi không hợp lệ.");
   }
 
-  const speakingExams = (await ExamModel.find({
-    "sections.skill": "speaking",
-    $or: [{ kind: "mock" }, { kind: { $exists: false } }],
-  })
+  const speakingExams = (await ExamModel.find(
+    paidSpeakingAttemptIds.length > 0
+      ? { "sections.skill": "speaking" }
+      : {
+          "sections.skill": "speaking",
+          $or: [{ kind: "mock" }, { kind: { $exists: false } }],
+        }
+  )
     .select("_id title kind createdBy sections.skill sections.questionGroups.questions._id")
     .lean()) as unknown as SpeakingExamRef[];
 
@@ -1552,7 +1789,15 @@ async function resolvePendingSpeakingMatchContext(
 
   const andClauses: Record<string, unknown>[] = [
     { status: { $in: ["submitted", "expired"] } },
-    { $or: [{ examKind: "mock" }, { examKind: { $exists: false } }] },
+    paidSpeakingAttemptIds.length > 0
+      ? {
+          $or: [
+            { examKind: "mock" },
+            { examKind: { $exists: false } },
+            { _id: { $in: paidSpeakingAttemptIds } },
+          ],
+        }
+      : { $or: [{ examKind: "mock" }, { examKind: { $exists: false } }] },
   ];
 
   if (options.examId) {
@@ -1569,7 +1814,14 @@ async function resolvePendingSpeakingMatchContext(
   }
 
   if (isGrader) {
-    andClauses.push({ studentId: { $in: graderScope.studentIds } });
+    const graderOr: Array<Record<string, unknown>> = [];
+    if (graderScope.studentIds.length > 0) {
+      graderOr.push({ studentId: { $in: graderScope.studentIds } });
+    }
+    if (paidSpeakingAttemptIds.length > 0) {
+      graderOr.push({ _id: { $in: paidSpeakingAttemptIds } });
+    }
+    andClauses.push(graderOr.length === 1 ? graderOr[0] : { $or: graderOr });
   } else if (role !== "admin") {
     const teacherExamIds = speakingExams
       .filter((exam) => String(exam.createdBy) === String(teacherId))
@@ -1589,6 +1841,9 @@ async function resolvePendingSpeakingMatchContext(
     }
     if (teacherAssignmentIds.length > 0) {
       scopeOr.push({ assignmentId: { $in: teacherAssignmentIds } });
+    }
+    if (paidSpeakingAttemptIds.length > 0) {
+      scopeOr.push({ _id: { $in: paidSpeakingAttemptIds } });
     }
 
     if (scopeOr.length === 0) {

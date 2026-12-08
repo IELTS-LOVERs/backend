@@ -8,7 +8,7 @@ import {
 } from "../../common/errors/AppError.js";
 import { assertCanGradeAttempt } from "../../common/utils/attempt-access.util.js";
 import { normalizeEssayText } from "../../common/utils/essay-text.util.js";
-import { assertScoreVisible } from "../../common/utils/score-visibility.util.js";
+import { assertAttemptScoreVisible } from "../../common/utils/score-visibility.util.js";
 import { AiWritingFeedbackModel } from "../ai-feedback/ai-writing-feedback.model.js";
 import { AttemptModel, type IAttempt } from "../attempts/attempt.model.js";
 import { ExamModel } from "../exams/exam.model.js";
@@ -294,7 +294,7 @@ async function loadSubmittedAttempt(attemptId: string): Promise<IAttempt> {
   }
 
   const attempt = await AttemptModel.findById(attemptId).populate([
-    { path: "examId", select: "title createdBy" },
+    { path: "examId", select: "title createdBy purpose" },
     { path: "assignmentId", select: "teacherId classId showScoreAfterSubmit" },
   ]);
 
@@ -370,7 +370,7 @@ export async function getWritingRevisions(
         "Học sinh không có quyền truy cập bài làm này."
       );
     }
-    assertScoreVisible(attempt, actor);
+    await assertAttemptScoreVisible(attempt, actor);
 
     const docs = await WritingRevisionModel.find({
       attemptId: attempt._id,
@@ -546,7 +546,7 @@ export async function resolveWritingSuggestion(
         "Học sinh không có quyền truy cập bài làm này."
       );
     }
-    assertScoreVisible(attempt, actor);
+    await assertAttemptScoreVisible(attempt, actor);
     if (body.action === "reopen") {
       throw new ForbiddenError(
         "FORBIDDEN",
