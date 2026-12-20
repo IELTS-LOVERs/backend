@@ -1,6 +1,6 @@
 import { Readable } from "node:stream";
 import mongoose from "mongoose";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BadRequestError, ForbiddenError } from "../../common/errors/AppError.js";
 import { env } from "../../config/env.js";
 import {
@@ -9,6 +9,7 @@ import {
   minioPresignClient,
 } from "../../config/minio.js";
 import { CollectionModel } from "../collections/collection.model.js";
+import { ExamImportJobModel } from "../exam-import/exam-import-job.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { QuestionModel } from "../questions/question.model.js";
 import { UserModel } from "../users/user.model.js";
@@ -417,6 +418,10 @@ describe("deleteMedia", () => {
   const strangerId = new mongoose.Types.ObjectId().toString();
   const mediaId = new mongoose.Types.ObjectId().toString();
 
+  beforeEach(() => {
+    vi.spyOn(ExamImportJobModel, "exists").mockResolvedValue(null);
+  });
+
   it("throws ForbiddenError when non-owner teacher attempts to delete", async () => {
     vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
       _id: mediaId,
@@ -552,5 +557,24 @@ describe("deleteMedia", () => {
     const queryStr = JSON.stringify(examExists.mock.calls.at(-1)?.[0]);
     expect(queryStr).toContain("postSubmissionResources.solutionVideoUrl");
     expect(queryStr).toContain("postSubmissionResources.solutionDocumentUrl");
+  });
+
+  it("blocks deletion when media is referenced by an uncommitted ExamImportJob", async () => {
+    vi.spyOn(MediaModel, "findById").mockResolvedValueOnce({
+      _id: mediaId,
+      uploadedBy: new mongoose.Types.ObjectId(teacherId),
+      key: "uploads/document/2026/12/exam.pdf",
+    } as never);
+    vi.spyOn(QuestionModel, "exists").mockResolvedValue(null);
+    vi.spyOn(ExamModel, "exists").mockResolvedValue(null);
+    vi.spyOn(UserModel, "exists").mockResolvedValue(null);
+    vi.spyOn(CollectionModel, "exists").mockResolvedValue(null);
+    vi.spyOn(ExamImportJobModel, "exists").mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    const removeSpy = vi.spyOn(minioClient, "removeObject");
+
+    await expect(deleteMedia(mediaId, teacherId, "teacher")).rejects.toThrow(/nhập đề AI/);
+    expect(removeSpy).not.toHaveBeenCalled();
   });
 });

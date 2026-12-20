@@ -26,7 +26,7 @@ export const DEFAULT_MEDIA_PRESIGN_TTL_SECONDS = 15 * 60;
 
 export interface PresignedMediaMeta {
   url: string;
-  type: "audio" | "image";
+  type: "audio" | "image" | "document";
   originalName: string;
 }
 

@@ -15,7 +15,7 @@ import type {
 export interface CandidateMediaItem {
   id: string;
   url: string;
-  type: "audio" | "image";
+  type: "audio" | "image" | "document";
   originalName: string;
 }
 

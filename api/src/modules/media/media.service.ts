@@ -15,20 +15,48 @@ import {
 import { logger } from "../../common/utils/logger.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { CollectionModel } from "../collections/collection.model.js";
+import { ExamImportJobModel } from "../exam-import/exam-import-job.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { QuestionModel } from "../questions/question.model.js";
 import { UserModel } from "../users/user.model.js";
 import { MediaModel, type MediaType } from "./media.model.js";
-import type {
-  ListMediaQuery,
-  PresignAvatarUploadBody,
-  PresignUploadBody,
+import {
+  AUDIO_MIME_TYPES,
+  DOCUMENT_MIME_TYPES,
+  IMAGE_MIME_TYPES,
+  MAX_AUDIO_BYTES,
+  MAX_DOCUMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  type ListMediaQuery,
+  type PresignAvatarUploadBody,
+  type PresignUploadBody,
 } from "./media.validation.js";
 
 export const PRESIGN_EXPIRES_IN_SECONDS = 15 * 60;
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
-export const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = MAX_AUDIO_BYTES;
+export { MAX_AUDIO_BYTES, MAX_DOCUMENT_BYTES, MAX_IMAGE_BYTES };
 const MAGIC_HEADER_BYTES = 64;
+
+const AUDIO_MIME_SET = new Set<string>(AUDIO_MIME_TYPES);
+const IMAGE_MIME_SET = new Set<string>(IMAGE_MIME_TYPES);
+const DOCUMENT_MIME_SET = new Set<string>(DOCUMENT_MIME_TYPES);
+
+function getMaxBytesForMedia(type?: MediaType, mimeType?: string): number {
+  const resolvedType: MediaType | undefined =
+    type ??
+    (mimeType && IMAGE_MIME_SET.has(mimeType)
+      ? "image"
+      : mimeType && DOCUMENT_MIME_SET.has(mimeType)
+        ? "document"
+        : mimeType && AUDIO_MIME_SET.has(mimeType)
+          ? "audio"
+          : undefined);
+
+  if (resolvedType === "image") return MAX_IMAGE_BYTES;
+  if (resolvedType === "document") return MAX_DOCUMENT_BYTES;
+  return MAX_AUDIO_BYTES;
+}
 
 /** TTL for media-library preview URLs, used only when the bucket is private. */
 const MEDIA_GET_URL_EXPIRES_IN_SECONDS = 15 * 60;
@@ -222,6 +250,8 @@ export function normalizeUploadedContentType(raw: unknown): string | null {
     case "image/jpg":
     case "image/pjpeg":
       return "image/jpeg";
+    case "application/x-pdf":
+      return "application/pdf";
     default:
       return base;
   }
@@ -254,6 +284,16 @@ export function matchesMagicBytes(mimeType: string, buf: Buffer): boolean {
         buf.length >= 12 &&
         buf.subarray(0, 4).toString("ascii") === "RIFF" &&
         buf.subarray(8, 12).toString("ascii") === "WAVE"
+      );
+    case "application/pdf":
+      return buf.length >= 5 && buf.subarray(0, 5).toString("ascii") === "%PDF-";
+    case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+      return (
+        buf.length >= 4 &&
+        buf[0] === 0x50 &&
+        buf[1] === 0x4b &&
+        buf[2] === 0x03 &&
+        buf[3] === 0x04
       );
     case "audio/mpeg": {
       if (buf.length < 2) return false;
@@ -381,7 +421,7 @@ export async function confirmUpload(
 
   const maxBytes = media.key.startsWith("avatars/")
     ? MAX_AVATAR_BYTES
-    : MAX_MEDIA_BYTES;
+    : getMaxBytesForMedia(media.type, media.mimeType);
 
   if (
     typeof stat.size !== "number" ||
@@ -541,6 +581,18 @@ export async function deleteMedia(
     throw new BadRequestError(
       "MEDIA_IN_USE",
       "Không thể xóa media đang được sử dụng bởi câu hỏi, đề thi, bộ đề hoặc ảnh đại diện."
+    );
+  }
+
+  const usedByExamImport = await ExamImportJobModel.exists({
+    status: { $ne: "committed" },
+    $or: [{ "source.mediaId": media._id }, { "source.mediaIds": media._id }],
+  });
+
+  if (usedByExamImport) {
+    throw new BadRequestError(
+      "MEDIA_IN_USE",
+      "Không thể xóa media đang được sử dụng bởi lượt nhập đề AI chưa hoàn tất."
     );
   }
 

@@ -25,6 +25,12 @@ import { analyticsRoutes } from "./modules/analytics/analytics.routes.js";
 import { practiceRoutes } from "./modules/practice/practice.routes.js";
 import { collectionRoutes } from "./modules/collections/collection.routes.js";
 import { speakingRoutes } from "./modules/speaking/speaking.routes.js";
+import {
+  adminAiRoutes,
+  aiJobRoutes,
+  aiQuotaRoutes,
+} from "./modules/ai-gateway/index.js";
+import { examImportRoutes } from "./modules/exam-import/exam-import.routes.js";
 import { minioClient } from "./config/minio.js";
 
 const app = express();
@@ -101,6 +107,10 @@ app.use("/api/analytics", analyticsRoutes);
 app.use("/api/practice", practiceRoutes);
 app.use("/api/collections", collectionRoutes);
 app.use("/api/speaking-evaluations", speakingRoutes);
+app.use("/api/ai-jobs", aiJobRoutes);
+app.use("/api/ai", aiQuotaRoutes);
+app.use("/api/admin/ai", adminAiRoutes);
+app.use("/api/exam-imports", examImportRoutes);
 
 
 app.use((_req, res) => {
