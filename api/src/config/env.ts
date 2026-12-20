@@ -151,7 +151,6 @@ export const EnvSchema = z.object({
   AI_WORKER_ENABLED: booleanFromString("false"),
   AI_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(2),
   AI_JOB_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
-  PLACEMENT_RETAKE_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 
   // Billing & SePay VietQR (Phase 10)
   SEPAY_BANK_CODE: z.string().trim().default(""),

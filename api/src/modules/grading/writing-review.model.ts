@@ -128,7 +128,6 @@ WritingReviewSchema.pre("validate", function () {
 
 WritingReviewSchema.index({ attemptId: 1 }, { unique: true });
 WritingReviewSchema.index({ teacherId: 1 });
-WritingReviewSchema.index({ studentId: 1 });
 WritingReviewSchema.index({ studentId: 1, gradedAt: -1 });
 
 export const WritingReviewModel = model<IWritingReview>(

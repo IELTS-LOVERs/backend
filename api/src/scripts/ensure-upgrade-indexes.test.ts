@@ -26,8 +26,8 @@ describe("ensure-upgrade-indexes script", () => {
     const result = await runEnsureUpgradeIndexes(false);
 
     expect(result.checked).toBe(UPGRADE_INDEX_SPECS.length);
-    expect(result.checked).toBe(98);
-    expect(result.created).toBe(98);
+    expect(result.checked).toBe(UPGRADE_INDEX_SPECS.length);
+    expect(result.created).toBe(UPGRADE_INDEX_SPECS.length);
     expect(result.skipped).toBe(0);
 
     expect(createIndexByCollection.get("ai_jobs")).toHaveBeenCalledWith(
@@ -248,8 +248,8 @@ describe("ensure-upgrade-indexes script", () => {
 
     const result = await runEnsureUpgradeIndexes(true);
 
-    expect(result.checked).toBe(98);
-    expect(result.created).toBe(98);
+    expect(result.checked).toBe(UPGRADE_INDEX_SPECS.length);
+    expect(result.created).toBe(UPGRADE_INDEX_SPECS.length);
     expect(result.skipped).toBe(0);
     expect(result.details.every((d) => d.action === "would_create")).toBe(true);
     expect(createIndexSpy).not.toHaveBeenCalled();
@@ -282,9 +282,9 @@ describe("ensure-upgrade-indexes script", () => {
 
     const result = await runEnsureUpgradeIndexes(false);
 
-    expect(result.checked).toBe(98);
+    expect(result.checked).toBe(UPGRADE_INDEX_SPECS.length);
     expect(result.created).toBe(0);
-    expect(result.skipped).toBe(98);
+    expect(result.skipped).toBe(UPGRADE_INDEX_SPECS.length);
     expect(createIndexSpy).not.toHaveBeenCalled();
   });
 

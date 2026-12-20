@@ -11,6 +11,7 @@ import {
   createRandomClassCode,
   deleteClass,
   getClassesByUser,
+  getClassDetail,
   isMember,
   joinClass,
   leaveClass,
@@ -20,6 +21,28 @@ import {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+it("serializes the learner roster with member names and only the viewer's target", async () => {
+  const id = new mongoose.Types.ObjectId();
+  const peerId = new mongoose.Types.ObjectId();
+  const cls = {
+    _id: new mongoose.Types.ObjectId(),
+    students: [
+      { _id: id, fullName: "Lan", targetBand: 7, email: "lan@example.test" },
+      { _id: peerId, fullName: "Mai", targetBand: 8, email: "mai@example.test" },
+    ],
+  };
+  vi.spyOn(ClassModel, "findById").mockReturnValue({
+    populate: () => ({ populate: async () => cls }),
+  } as never);
+
+  const detail = await getClassDetail(cls._id.toString(), id.toString(), "student");
+
+  expect(detail.students).toEqual([
+    { id: id.toString(), fullName: "Lan", targetBand: 7 },
+    { id: peerId.toString(), fullName: "Mai", targetBand: null },
+  ]);
 });
 
 describe("createRandomClassCode", () => {

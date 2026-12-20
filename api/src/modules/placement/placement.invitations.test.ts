@@ -376,14 +376,9 @@ describe("Placement invitations, RBAC & Exam purpose extensions", () => {
         lean: vi.fn().mockResolvedValueOnce([{ _id: s1 }, { _id: s2 }]),
       }),
     } as never);
-    vi.spyOn(PlacementInvitationModel, "find").mockReturnValueOnce({
-      select: vi.fn().mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValueOnce([{ studentId: s2 }]),
-      }),
-    } as never);
     const createInvSpy = vi
-      .spyOn(PlacementInvitationModel, "create")
-      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId(), studentId: s1 } as never);
+      .spyOn(PlacementInvitationModel, "bulkWrite")
+      .mockResolvedValueOnce({ upsertedIds: { 0: new mongoose.Types.ObjectId() } } as never);
     const classUpdateSpy = vi
       .spyOn(ClassModel, "updateOne")
       .mockResolvedValueOnce({ modifiedCount: 1 } as never);
@@ -411,15 +406,15 @@ describe("Placement invitations, RBAC & Exam purpose extensions", () => {
     expect(body.data).toEqual({ created: 1, skipped: 1 });
     expect(createInvSpy).toHaveBeenCalledTimes(1);
     expect(createInvSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        studentId: s1,
-        examId,
-        targetClassId: classId,
-        assignedBy: teacher._id,
-        status: "assigned",
-        showScoreAfterSubmit: false,
-        note: "Khảo sát đầu vào K12",
-      })
+      expect.arrayContaining([expect.objectContaining({
+        updateOne: expect.objectContaining({
+          update: { $setOnInsert: expect.objectContaining({
+            studentId: s1, examId, targetClassId: classId, assignedBy: teacher._id,
+            status: "assigned", showScoreAfterSubmit: false, note: "Khảo sát đầu vào K12",
+          }) },
+        }),
+      })]),
+      { ordered: false }
     );
     expect(classUpdateSpy).toHaveBeenCalledWith(
       { _id: classId },
@@ -468,6 +463,7 @@ describe("Placement invitations, RBAC & Exam purpose extensions", () => {
         studentId,
         examId,
         status: "assigned",
+        intakeCompletedAt: new Date(),
       } as never);
       vi.spyOn(ExamModel, "findById").mockReturnValueOnce({
         populate: vi.fn().mockResolvedValueOnce({
@@ -528,7 +524,7 @@ describe("Placement invitations, RBAC & Exam purpose extensions", () => {
         })
       );
       expect(updateInvSpy).toHaveBeenCalledWith(
-        { _id: invId },
+        { _id: invId, status: { $in: ["assigned", "in_progress"] } },
         { $set: { status: "in_progress", attemptId } }
       );
     } finally {
@@ -567,6 +563,8 @@ describe("Placement invitations, RBAC & Exam purpose extensions", () => {
       select: vi.fn().mockResolvedValueOnce(teacher.user),
     } as never);
     vi.spyOn(PlacementInvitationModel, "findById").mockResolvedValueOnce(invDoc as never);
+    vi.spyOn(PlacementInvitationModel, "updateOne").mockResolvedValueOnce({ matchedCount: 1 } as never);
+    vi.spyOn(AttemptModel, "updateMany").mockResolvedValueOnce({ modifiedCount: 1 } as never);
 
     const revokeRes = await fetch(
       `${baseUrl}/api/teacher/placement/invitations/${invId.toString()}`,

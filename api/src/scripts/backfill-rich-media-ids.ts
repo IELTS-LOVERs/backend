@@ -3,6 +3,9 @@ import { fileURLToPath } from "node:url";
 import mongoose, { type Types } from "mongoose";
 import { connectDB, disconnectDB } from "../config/database.js";
 import { collectExamReferencedMediaIds } from "../modules/exams/exam.mapper.js";
+import { CourseModel } from "../modules/courses/course.model.js";
+import { CourseLessonModel } from "../modules/courses/course-lesson.model.js";
+import { collectRichDocMediaIds } from "../modules/rich-text/rich-doc.validation.js";
 import { ExamModel, type IExam } from "../modules/exams/exam.model.js";
 import { QuestionModel, type IQuestion } from "../modules/questions/question.model.js";
 import { collectQuestionRichMediaIds } from "../modules/questions/question.service.js";
@@ -124,6 +127,31 @@ async function main(): Promise<void> {
   await connectDB();
   try {
     await runBackfillRichMediaIds(isDryRun);
+    let coursesChecked = 0;
+    for await (const course of CourseModel.find({ richMediaIds: { $exists: false } })
+      .select("descriptionDoc").lean().cursor()) {
+      coursesChecked += 1;
+      if (!isDryRun) {
+        await CourseModel.updateOne(
+          { _id: course._id, richMediaIds: { $exists: false } },
+          { $set: { richMediaIds: collectRichDocMediaIds(course.descriptionDoc) } },
+          { timestamps: false }
+        );
+      }
+    }
+    let lessonsChecked = 0;
+    for await (const lesson of CourseLessonModel.find({ richMediaIds: { $exists: false } })
+      .select("summaryDoc").lean().cursor()) {
+      lessonsChecked += 1;
+      if (!isDryRun) {
+        await CourseLessonModel.updateOne(
+          { _id: lesson._id, richMediaIds: { $exists: false } },
+          { $set: { richMediaIds: collectRichDocMediaIds(lesson.summaryDoc) } },
+          { timestamps: false }
+        );
+      }
+    }
+    console.log(`[backfill-rich-media-ids] Khóa học: ${coursesChecked}; bài học: ${lessonsChecked}.`);
   } finally {
     await disconnectDB();
   }

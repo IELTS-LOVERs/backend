@@ -538,7 +538,7 @@ function serializeComment(
     createdAt: doc.createdAt,
     ...(doc.editedAt ? { editedAt: doc.editedAt } : {}),
     ...(replies !== undefined ? { replies } : {}),
-    canEdit: !isDeleted && (canModerate || (isAuthor && withinEditWindow)),
+    canEdit: !isDeleted && isAuthor && (withinEditWindow || (canModerate && Boolean(doc.isPinned))),
     canDelete: !isDeleted && (canModerate || isAuthor),
     canModerate,
   };
@@ -867,7 +867,7 @@ export async function updateComment(
   const grader = isGrader(actor);
   const isAuthor = comment.authorId.toString() === actor.id;
 
-  if (!canModerate && !isAuthor) {
+  if (!isAuthor) {
     if (grader) {
       throw new ForbiddenError(
         "TEACHER_MODE_FORBIDDEN",
@@ -880,7 +880,7 @@ export async function updateComment(
     );
   }
 
-  if (!canModerate) {
+  if (!canModerate || !comment.isPinned) {
     const ageMs = Date.now() - new Date(comment.createdAt).getTime();
     if (ageMs > EDIT_WINDOW_MS) {
       throw new ForbiddenError(

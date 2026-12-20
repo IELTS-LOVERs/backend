@@ -9,6 +9,7 @@ import { CourseLessonProgressModel } from "./course-lesson-progress.model.js";
 import { CourseLessonModel } from "./course-lesson.model.js";
 import { CourseModel } from "./course.model.js";
 import {
+  getCourseDetailBySlug,
   getCourseLessonDetail,
   isStudentCourseLessonUnlocked,
   updateLessonProgress,
@@ -103,6 +104,8 @@ describe("Course Sequential Unlock & Progress Sync", () => {
         status: "active",
         source: "vietqr",
         expiresAt: null,
+        completedLessonsCount: 0,
+        progressPct: 0,
       }),
     } as never);
     vi.spyOn(CourseChapterModel, "find").mockReturnValue({
@@ -155,7 +158,26 @@ describe("Course Sequential Unlock & Progress Sync", () => {
       }),
     } as never);
 
-    return { courseId, l1Id, l2Id, examId, studentId };
+    const enrollmentUpdateOneSpy = vi
+      .spyOn(CourseEnrollmentModel, "updateOne")
+      .mockResolvedValue({ modifiedCount: 1 } as never);
+    const progressBulkWriteSpy = vi
+      .spyOn(CourseLessonProgressModel, "bulkWrite")
+      .mockResolvedValue({} as never);
+    const progressUpdateManySpy = vi
+      .spyOn(CourseLessonProgressModel, "updateMany")
+      .mockResolvedValue({ modifiedCount: 1 } as never);
+
+    return {
+      courseId,
+      l1Id,
+      l2Id,
+      examId,
+      studentId,
+      enrollmentUpdateOneSpy,
+      progressBulkWriteSpy,
+      progressUpdateManySpy,
+    };
   }
 
   it("blocks Lesson 2 with 403 COURSE_LESSON_LOCKED when Lesson 1 video is below threshold or practice not submitted", async () => {
@@ -200,7 +222,14 @@ describe("Course Sequential Unlock & Progress Sync", () => {
   });
 
   it("unlocks Lesson 2 when Lesson 1 meets video threshold AND practice exam is submitted", async () => {
-    const { l2Id, studentId } = setupSequentialCourseMocks({
+    const {
+      l1Id,
+      l2Id,
+      studentId,
+      enrollmentUpdateOneSpy,
+      progressBulkWriteSpy,
+      progressUpdateManySpy,
+    } = setupSequentialCourseMocks({
       examStatus: "published",
       requirePracticeSubmit: true,
       prevMaxWatchedSec: 85,
@@ -215,10 +244,160 @@ describe("Course Sequential Unlock & Progress Sync", () => {
     });
     expect(detail.lesson.id).toBe(l2Id.toString());
     expect(detail.lesson.video?.sourceUrl).toBe("https://youtu.be/xyz12345678");
+    expect(detail.course).toMatchObject({ progressPct: 50, completedLessonsCount: 1 });
+    expect(progressBulkWriteSpy).toHaveBeenCalled();
+    expect(progressUpdateManySpy).toHaveBeenCalled();
+    expect(enrollmentUpdateOneSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "active" }),
+      { $max: { completedLessonsCount: 1, progressPct: 50 } }
+    );
+    const completed = await getCourseLessonDetail("ielts-sequential", l1Id.toString(), {
+      id: studentId.toString(), role: "student", accountTier: "free",
+    });
+    expect(completed.progress).toMatchObject({ practiceSubmitted: true, completedAt: expect.any(Date) });
+  });
+
+  it("getCourseDetailBySlug computes and syncs myEnrollment completedLessonsCount & progressPct after practice submission", async () => {
+    const {
+      studentId,
+      enrollmentUpdateOneSpy,
+      progressBulkWriteSpy,
+      progressUpdateManySpy,
+    } = setupSequentialCourseMocks({
+      examStatus: "published",
+      requirePracticeSubmit: true,
+      prevMaxWatchedSec: 85,
+      prevVideoCompleted: true,
+      practiceAttemptSubmitted: true,
+    });
+
+    const detail = await getCourseDetailBySlug("ielts-sequential", {
+      id: studentId.toString(),
+      role: "student",
+      accountTier: "free",
+    });
+
+    expect(detail.hasAccess).toBe(true);
+    expect(detail.myEnrollment).toMatchObject({
+      status: "active",
+      completedLessonsCount: 1,
+      progressPct: 50,
+    });
+    expect(detail.chapters[0]?.lessons[0]).toMatchObject({
+      isCompleted: true,
+      isLocked: false,
+    });
+    expect(detail.chapters[0]?.lessons[1]).toMatchObject({
+      isCompleted: false,
+      isLocked: false,
+    });
+    expect(progressBulkWriteSpy).toHaveBeenCalledTimes(1);
+    expect(progressUpdateManySpy).toHaveBeenCalledTimes(1);
+    expect(enrollmentUpdateOneSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "active" }),
+      { $max: { completedLessonsCount: 1, progressPct: 50 } }
+    );
+  });
+
+  it("getCourseDetailBySlug skips progress write-back safely when Mongoose is disconnected and sync methods are unmocked", async () => {
+    const courseId = new mongoose.Types.ObjectId();
+    const ch1Id = new mongoose.Types.ObjectId();
+    const l1Id = new mongoose.Types.ObjectId();
+    const examId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(CourseModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValueOnce({
+        _id: courseId,
+        slug: "disconnected-course",
+        title: "Disconnected Course",
+        accessModel: "standalone",
+        unlockMode: "sequential",
+        status: "published",
+      }),
+    } as never);
+    vi.spyOn(CourseChapterModel, "find").mockReturnValueOnce({
+      sort: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([{ _id: ch1Id, courseId, title: "Ch 1", order: 0 }]),
+      }),
+    } as never);
+    vi.spyOn(CourseLessonModel, "find").mockReturnValueOnce({
+      sort: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([
+          {
+            _id: l1Id,
+            courseId,
+            chapterId: ch1Id,
+            title: "Bài 1",
+            order: 0,
+            isFreePreview: false,
+            video: {
+              provider: "youtube",
+              sourceUrl: "https://youtu.be/abc12345678",
+              videoId: "abc12345678",
+              durationSec: 100,
+              completionThresholdPct: 80,
+            },
+            documents: [],
+            practiceExamId: examId,
+            requirePracticeSubmit: true,
+            status: "published",
+          },
+        ]),
+      }),
+    } as never);
+    vi.spyOn(CourseEnrollmentModel, "findOne").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(),
+        userId: studentId,
+        courseId,
+        status: "active",
+        source: "vietqr",
+        expiresAt: null,
+        completedLessonsCount: 0,
+        progressPct: 0,
+      }),
+    } as never);
+    vi.spyOn(CourseLessonProgressModel, "find").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValueOnce([
+        {
+          userId: studentId,
+          courseId,
+          lessonId: l1Id,
+          watchedSec: 85,
+          maxWatchedSec: 85,
+          videoCompleted: true,
+          practiceSubmitted: false,
+          completedAt: null,
+        },
+      ]),
+    } as never);
+    vi.spyOn(ExamModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([{ _id: examId, title: "Practice 1", status: "published" }]),
+      }),
+    } as never);
+    vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([{ examId }]),
+      }),
+    } as never);
+
+    const detail = await getCourseDetailBySlug("disconnected-course", {
+      id: studentId.toString(),
+      role: "student",
+      accountTier: "free",
+    });
+
+    expect(detail.myEnrollment).toMatchObject({
+      completedLessonsCount: 1,
+      progressPct: 100,
+    });
+    expect(detail.chapters[0]?.lessons[0]?.isCompleted).toBe(true);
   });
 
   it("bypasses requirePracticeSubmit when linked practiceExamId is deleted or unpublished so students are never stuck", async () => {
-    const { l2Id, studentId } = setupSequentialCourseMocks({
+    const { l2Id, studentId, enrollmentUpdateOneSpy } = setupSequentialCourseMocks({
       examStatus: "draft", // unpublished!
       requirePracticeSubmit: true,
       prevMaxWatchedSec: 85,
@@ -232,6 +411,11 @@ describe("Course Sequential Unlock & Progress Sync", () => {
       accountTier: "free",
     });
     expect(detailDraft.lesson.id).toBe(l2Id.toString());
+    expect(detailDraft.course).toMatchObject({ progressPct: 50, completedLessonsCount: 1 });
+    expect(enrollmentUpdateOneSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "active" }),
+      { $max: { completedLessonsCount: 1, progressPct: 50 } }
+    );
 
     vi.restoreAllMocks();
     const deletedCase = setupSequentialCourseMocks({
@@ -251,6 +435,11 @@ describe("Course Sequential Unlock & Progress Sync", () => {
       }
     );
     expect(detailDeleted.lesson.id).toBe(deletedCase.l2Id.toString());
+    expect(detailDeleted.course).toMatchObject({ progressPct: 50, completedLessonsCount: 1 });
+    expect(deletedCase.enrollmentUpdateOneSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "active" }),
+      { $max: { completedLessonsCount: 1, progressPct: 50 } }
+    );
   });
 
   it("updateLessonProgress updates maxWatchedSec, marks videoCompleted & completedAt, and updates CourseEnrollment progressPct", async () => {

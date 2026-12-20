@@ -1,6 +1,7 @@
 import { Types } from "mongoose";
 import { roundIeltsBand } from "../../common/utils/ielts-calculator.js";
 import { AttemptModel, OUTCOME_EXCLUDED_REVIEW_STATUSES, type IAttemptScores } from "../attempts/attempt.model.js";
+import { findNonBandSpeakingAttemptIds } from "../attempts/attempt-band.util.js";
 import { diagnoseAttemptPacing } from "../attempts/attempt-diagnostics.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { WritingReviewModel, type IWritingReview } from "../grading/writing-review.model.js";
@@ -110,6 +111,7 @@ export async function getStudentIntelligence(
   const hiddenAttemptIds = [
     ...hiddenAttemptDocs.map((a) => a._id),
     ...hiddenPlacementIds,
+    ...await findNonBandSpeakingAttemptIds([id]),
   ];
   const speakingFilter: Record<string, unknown> = {
     studentId,

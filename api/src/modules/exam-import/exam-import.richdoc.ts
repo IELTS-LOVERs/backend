@@ -427,6 +427,8 @@ const LABELED_ANSWER_PREFIX_RE =
 
 const BARE_ANSWER_PREFIX_RE =
   /^(?:not\s+given|true|false|yes|no|[A-Z]{1,2})\b\s*(?:[-–.:]+\s*|\s+(?=(?:giải\s*thích|explanation|lý\s*do|reason)\b))/i;
+const SHORT_ANSWER_PREFIX_RE = /^[A-Z]{1,2}\b/;
+const TEXT_ANSWER_PREFIX_RE = /^(?:not\s+given|true|false|yes|no)\b/i;
 
 const EXPLANATION_LABEL_PREFIX_RE =
   /^(?:giải\s*thích|explanation|lý\s*do|reason)\s*[:-]?\s*/i;
@@ -465,7 +467,9 @@ export function stripRedundantExplanationPrefix(raw: string): string {
     return cleaned;
   }
 
-  if (hadQuestionPrefix && BARE_ANSWER_PREFIX_RE.test(cleaned)) {
+  if (hadQuestionPrefix &&
+      (SHORT_ANSWER_PREFIX_RE.test(cleaned) || TEXT_ANSWER_PREFIX_RE.test(cleaned)) &&
+      BARE_ANSWER_PREFIX_RE.test(cleaned)) {
     cleaned = cleaned.replace(BARE_ANSWER_PREFIX_RE, "").trim();
     if (EXPLANATION_LABEL_PREFIX_RE.test(cleaned)) {
       cleaned = cleaned.replace(EXPLANATION_LABEL_PREFIX_RE, "").trim();
@@ -511,26 +515,29 @@ export function buildExplanationRichDoc(rawExplanation: string): {
 
   const items: RichNodeInput[] = [];
   const plainLines: string[] = [];
+  const labelRe = new RegExp(`^(${labelPattern})\\s*:\\s*(.*)$`, "i");
 
   for (let i = 0; i < segments.length; i++) {
-    let seg = segments[i];
-    const labelMatch = seg.match(
-      new RegExp(`^(${labelPattern})\\s*:\\s*(.+)$`, "i")
-    );
+    const seg = segments[i];
+    const labelMatch = seg.match(labelRe);
 
     if (labelMatch) {
       const label = labelMatch[1].trim();
-      const body = labelMatch[2].trim();
+      let body = labelMatch[2].trim();
+      if (!body && segments[i + 1] && !labelRe.test(segments[i + 1])) {
+        body = segments[++i];
+      }
+      const labelText = body ? `${label}: ` : `${label}:`;
       items.push({
         type: "listItem",
         content: [
           makeParagraphNode([
-            { type: "text", text: `${label}: `, marks: [{ type: "bold" }] },
-            { type: "text", text: body },
+            { type: "text", text: labelText, marks: [{ type: "bold" }] },
+            ...(body ? [{ type: "text", text: body }] : []),
           ]),
         ],
       });
-      plainLines.push(`${label}: ${body}`);
+      plainLines.push(labelText + body);
     } else if (i === 0 && segments.length > 1) {
       // Prefix the first unlabeled rationale segment with "Giải thích: "
       items.push({
@@ -544,7 +551,6 @@ export function buildExplanationRichDoc(rawExplanation: string): {
       });
       plainLines.push(`Giải thích: ${seg}`);
     } else {
-      seg = seg.trim();
       items.push({
         type: "listItem",
         content: [makeParagraphNode([{ type: "text", text: seg }])],

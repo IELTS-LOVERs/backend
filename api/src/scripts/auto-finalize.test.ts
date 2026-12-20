@@ -77,9 +77,10 @@ describe("runAutoFinalize", () => {
       status: "in_progress",
       expiresAt: { $lt: expect.any(Date) },
       isSubmitting: { $ne: true },
+      isUnlimitedTime: { $ne: true },
     });
     expect(selectMock).toHaveBeenCalledWith(
-      "_id examId studentId expiresAt scoringMode bandConversionSnapshot scores"
+      "_id examId studentId assignmentId expiresAt scoringMode bandConversionSnapshot scores"
     );
     expect(finalizeSpy).toHaveBeenCalledTimes(2);
     expect(finalizeSpy).toHaveBeenNthCalledWith(

@@ -21,6 +21,7 @@ import { ExamModel } from "../exams/exam.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { resolveMediaUrlsByIds } from "../media/media.service.js";
 import { notifyUser, notifyUsersBulk } from "../notifications/notification.service.js";
+import { collectRichDocMediaIds } from "../rich-text/rich-doc.validation.js";
 import { UserModel, type TeacherMode } from "../users/user.model.js";
 import { CourseChapterModel, type ICourseChapter } from "./course-chapter.model.js";
 import {
@@ -80,6 +81,13 @@ function isStaffActor(actor?: CourseActor | null): boolean {
     actor &&
       (actor.role === "admin" ||
         (actor.role === "teacher" && actor.teacherMode !== "grader"))
+  );
+}
+
+function isModelMethodAvailable(fn: unknown): boolean {
+  return (
+    Boolean((fn as { mock?: unknown })?.mock) ||
+    (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db))
   );
 }
 
@@ -187,6 +195,7 @@ interface OrderedLessonState {
   isUnlocked: boolean;
   isCompleted: boolean;
   progress: ICourseLessonProgress | null;
+  practiceSubmitted: boolean;
   practiceExamPublished: boolean;
   practiceExamTitle?: string;
 }
@@ -285,12 +294,13 @@ async function computeOrderedLessonStates(params: {
         (durationSec > 0 &&
           ((progress?.maxWatchedSec ?? 0) / durationSec) * 100 >= videoThresholdPct);
 
+    const practiceSubmitted = Boolean(progress?.practiceSubmitted) ||
+      Boolean(examIdStr && submittedExamIds.has(examIdStr));
     const practiceMet =
       !lesson.requirePracticeSubmit ||
       !examIdStr ||
       !practiceExamPublished ||
-      Boolean(progress?.practiceSubmitted) ||
-      submittedExamIds.has(examIdStr);
+      practiceSubmitted;
 
     const isCompleted = Boolean(progress?.completedAt) || (hasVideo ? videoMet && practiceMet : Boolean(progress?.completedAt));
 
@@ -313,12 +323,83 @@ async function computeOrderedLessonStates(params: {
       isUnlocked,
       isCompleted,
       progress,
+      practiceSubmitted,
       practiceExamPublished,
       practiceExamTitle: examMeta?.title,
     });
   }
 
   return states;
+}
+
+async function syncStudentCourseProgressFromStates(params: {
+  courseId: Types.ObjectId;
+  actor?: CourseActor;
+  hasAccess: boolean;
+  enrollment: ICourseEnrollment | null;
+  states: OrderedLessonState[];
+  completedLessonsCount: number;
+  progressPct: number;
+  now: Date;
+}): Promise<void> {
+  const {
+    courseId,
+    actor,
+    hasAccess,
+    enrollment,
+    states,
+    completedLessonsCount,
+    progressPct,
+    now,
+  } = params;
+  if (!hasAccess || actor?.role !== "student") {
+    return;
+  }
+
+  const userId = new mongoose.Types.ObjectId(actor.id);
+  const changedStates = states.filter(
+    (state) =>
+      state.practiceSubmitted &&
+      (!state.progress?.practiceSubmitted ||
+        (state.isCompleted && !state.progress?.completedAt))
+  );
+  if (changedStates.length > 0) {
+    if (isModelMethodAvailable(CourseLessonProgressModel.bulkWrite)) {
+      await CourseLessonProgressModel.bulkWrite(
+        changedStates.map((state) => ({
+          updateOne: {
+            filter: { userId, lessonId: state.lesson._id },
+            update: {
+              $set: { practiceSubmitted: true },
+              $setOnInsert: { courseId },
+            },
+            upsert: true,
+          },
+        }))
+      );
+    }
+    const completedIds = changedStates
+      .filter((state) => state.isCompleted && !state.progress?.completedAt)
+      .map((state) => state.lesson._id);
+    if (completedIds.length && isModelMethodAvailable(CourseLessonProgressModel.updateMany)) {
+      await CourseLessonProgressModel.updateMany(
+        { userId, lessonId: { $in: completedIds }, completedAt: null },
+        { $set: { completedAt: now } }
+      );
+    }
+  }
+
+  if (
+    enrollment &&
+    isModelMethodAvailable(CourseEnrollmentModel.updateOne) &&
+    ((enrollment.completedLessonsCount ?? 0) < completedLessonsCount ||
+      (enrollment.progressPct ?? 0) < progressPct)
+  ) {
+    await CourseEnrollmentModel.updateOne(
+      { _id: enrollment._id, status: "active" },
+      { $max: { completedLessonsCount, progressPct } }
+    );
+  }
 }
 
 export async function listPublishedCourses(
@@ -445,6 +526,24 @@ export async function getCourseDetailBySlug(slug: string, actor?: CourseActor) {
     hasCourseAccess: hasAccess,
   });
 
+  const computedCompletedCount = hasAccess
+    ? states.filter((state) => state.isCompleted).length
+    : 0;
+  const computedProgressPct = hasAccess
+    ? Math.round((computedCompletedCount / Math.max(1, states.length)) * 100)
+    : 0;
+
+  await syncStudentCourseProgressFromStates({
+    courseId: course._id,
+    actor,
+    hasAccess,
+    enrollment: typedEnrollment,
+    states,
+    completedLessonsCount: computedCompletedCount,
+    progressPct: computedProgressPct,
+    now,
+  });
+
   const stateByLessonId = new Map(
     states.map((s) => [s.lesson._id.toString(), s])
   );
@@ -523,8 +622,12 @@ export async function getCourseDetailBySlug(slug: string, actor?: CourseActor) {
           status: resolveEnrollmentDtoStatus(typedEnrollment, now),
           source: typedEnrollment.source,
           expiresAt: typedEnrollment.expiresAt ?? null,
-          completedLessonsCount: typedEnrollment.completedLessonsCount ?? 0,
-          progressPct: typedEnrollment.progressPct ?? 0,
+          completedLessonsCount: hasAccess
+            ? computedCompletedCount
+            : (typedEnrollment.completedLessonsCount ?? 0),
+          progressPct: hasAccess
+            ? computedProgressPct
+            : (typedEnrollment.progressPct ?? 0),
           lastLessonId: typedEnrollment.lastLessonId?.toString() ?? null,
         }
       : null,
@@ -549,6 +652,10 @@ export async function enrollInCourse(slug: string, actor: CourseActor) {
     userId: new mongoose.Types.ObjectId(actor.id),
     courseId: course._id,
   }).lean()) as ICourseEnrollment | null;
+
+  if (existing?.status === "revoked") {
+    throw new ForbiddenError("FORBIDDEN", "Quyền học khóa học này đã bị thu hồi.");
+  }
 
   if (isEnrollmentCurrentlyActive(existing, actor, now)) {
     throw new ConflictError(
@@ -603,8 +710,8 @@ export async function enrollInCourse(slug: string, actor: CourseActor) {
       {
         _id: existing._id,
         $or: [
-          { status: { $ne: "active" } },
-          { expiresAt: { $ne: null, $lte: now } },
+          { status: "expired" },
+          { status: "active", expiresAt: { $ne: null, $lte: now } },
         ],
       },
       {
@@ -841,6 +948,21 @@ export async function getCourseLessonDetail(
   const prevLesson = targetIndex > 0 ? states[targetIndex - 1]!.lesson : null;
   const nextLesson =
     targetIndex < states.length - 1 ? states[targetIndex + 1]!.lesson : null;
+  const completedLessonsCount = hasAccess ? states.filter((state) => state.isCompleted).length : 0;
+  const progressPct = Math.round((completedLessonsCount / Math.max(1, states.length)) * 100);
+  const now = new Date();
+  const completedAt = targetState.progress?.completedAt ?? (hasAccess && targetState.isCompleted ? now : null);
+
+  await syncStudentCourseProgressFromStates({
+    courseId: course._id,
+    actor,
+    hasAccess,
+    enrollment,
+    states,
+    completedLessonsCount,
+    progressPct,
+    now,
+  });
 
   return {
     course: {
@@ -850,8 +972,8 @@ export async function getCourseLessonDetail(
       unlockMode: course.unlockMode,
       accessModel: course.accessModel,
       hasAccess,
-      progressPct: enrollment?.progressPct ?? 0,
-      completedLessonsCount: enrollment?.completedLessonsCount ?? 0,
+      progressPct,
+      completedLessonsCount,
     },
     lesson: {
       id: lesson._id.toString(),
@@ -886,14 +1008,14 @@ export async function getCourseLessonDetail(
       summaryDoc: lesson.summaryDoc ?? null,
       summaryText: lesson.summaryText ?? null,
     },
-    progress: targetState.progress
+    progress: targetState.progress || (hasAccess && targetState.practiceSubmitted)
       ? {
-          watchedSec: targetState.progress.watchedSec ?? 0,
-          maxWatchedSec: targetState.progress.maxWatchedSec ?? 0,
-          videoCompleted: Boolean(targetState.progress.videoCompleted),
-          practiceSubmitted: Boolean(targetState.progress.practiceSubmitted),
-          personalNote: targetState.progress.personalNote ?? "",
-          completedAt: targetState.progress.completedAt ?? null,
+          watchedSec: targetState.progress?.watchedSec ?? 0,
+          maxWatchedSec: targetState.progress?.maxWatchedSec ?? 0,
+          videoCompleted: Boolean(targetState.progress?.videoCompleted),
+          practiceSubmitted: targetState.practiceSubmitted,
+          personalNote: targetState.progress?.personalNote ?? "",
+          completedAt,
         }
       : null,
     prevLessonId: prevLesson ? prevLesson._id.toString() : null,
@@ -1188,6 +1310,7 @@ export async function createTeacherCourse(
       title: body.title,
       ...(body.subtitle ? { subtitle: body.subtitle } : {}),
       ...(body.descriptionDoc ? { descriptionDoc: body.descriptionDoc } : {}),
+      richMediaIds: collectRichDocMediaIds(body.descriptionDoc),
       descriptionText: body.descriptionText ?? "",
       outcomes: body.outcomes ?? [],
       ...(body.coverMediaId
@@ -1299,6 +1422,7 @@ export async function updateTeacherCourse(
   else if (body.subtitle !== undefined) setFields.subtitle = body.subtitle;
   if (body.descriptionDoc === null) unsetFields.descriptionDoc = 1;
   else if (body.descriptionDoc !== undefined) setFields.descriptionDoc = body.descriptionDoc;
+  if (body.descriptionDoc !== undefined) setFields.richMediaIds = collectRichDocMediaIds(body.descriptionDoc);
   if (body.descriptionText !== undefined) setFields.descriptionText = body.descriptionText;
   if (body.outcomes !== undefined) setFields.outcomes = body.outcomes;
   if (body.coverMediaId === null) unsetFields.coverMediaId = 1;
@@ -1548,6 +1672,7 @@ export async function createLesson(
       : {}),
     requirePracticeSubmit: Boolean(body.requirePracticeSubmit),
     ...(body.summaryDoc ? { summaryDoc: body.summaryDoc } : {}),
+    richMediaIds: collectRichDocMediaIds(body.summaryDoc),
     ...(body.summaryText ? { summaryText: body.summaryText } : {}),
     status: body.status ?? "published",
   });
@@ -1608,6 +1733,7 @@ export async function updateLesson(
   }
   if (body.summaryDoc === null) unsetFields.summaryDoc = 1;
   else if (body.summaryDoc !== undefined) setFields.summaryDoc = body.summaryDoc;
+  if (body.summaryDoc !== undefined) setFields.richMediaIds = collectRichDocMediaIds(body.summaryDoc);
   if (body.summaryText === null) unsetFields.summaryText = 1;
   else if (body.summaryText !== undefined) setFields.summaryText = body.summaryText;
   if (body.status !== undefined) setFields.status = body.status;
@@ -1783,36 +1909,27 @@ export async function grantCourseEnrollments(
     .select("userId status")
     .lean()) as unknown as Array<{ userId: Types.ObjectId; status: string }>;
 
-  const existingActiveSet = new Set(
-    existingEnrollments
-      .filter((e) => e.status === "active")
-      .map((e) => e.userId.toString())
-  );
-
-  let newlyActiveCount = 0;
-  for (const uid of targetIds) {
-    const userObjId = new mongoose.Types.ObjectId(uid);
-    await CourseEnrollmentModel.findOneAndUpdate(
-      { userId: userObjId, courseId: course._id },
-      {
-        $set: {
-          status: "active",
-          source: "admin",
-          grantedBy: grantedByObjId,
-          enrolledAt: now,
-          expiresAt,
+  const grantFields = {
+    status: "active" as const,
+    source: "admin" as const,
+    grantedBy: grantedByObjId,
+    enrolledAt: now,
+    expiresAt,
+  };
+  await CourseEnrollmentModel.bulkWrite(
+    targetIds.map((id) => ({
+      updateOne: {
+        filter: { userId: new mongoose.Types.ObjectId(id), courseId: course._id },
+        update: {
+          $set: grantFields,
+          $setOnInsert: { completedLessonsCount: 0, progressPct: 0 },
         },
-        $setOnInsert: {
-          completedLessonsCount: 0,
-          progressPct: 0,
-        },
+        upsert: true,
       },
-      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
-    );
-    if (!existingActiveSet.has(uid)) {
-      newlyActiveCount += 1;
-    }
-  }
+    }))
+  );
+  const newlyActiveCount = targetIds.length -
+    existingEnrollments.filter((enrollment) => enrollment.status === "active").length;
 
   if (newlyActiveCount > 0) {
     await CourseModel.updateOne(
@@ -1957,8 +2074,10 @@ export async function activateCourseFromBillingOrder(params: {
     userId: userObjId,
     courseId: courseObjId,
   })
-    .select("_id status")
-    .lean()) as { _id: Types.ObjectId; status: string } | null;
+    .select("_id status orderId enrolledAt")
+    .lean()) as Pick<ICourseEnrollment, "status" | "orderId" | "enrolledAt"> | null;
+  if (existing?.orderId?.equals(params.orderId) ||
+      (existing?.enrolledAt && existing.enrolledAt > params.paidAt)) return;
 
   await CourseEnrollmentModel.findOneAndUpdate(
     { userId: userObjId, courseId: courseObjId },

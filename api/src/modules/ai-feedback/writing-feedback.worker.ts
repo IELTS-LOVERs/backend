@@ -12,6 +12,7 @@ import {
   AiJobWorker,
   defaultAiJobWorker,
   type AiJobHandlerResult,
+  type AiJobRun,
 } from "../ai-gateway/ai-job.worker.js";
 import { getAiSettings } from "../ai-gateway/ai-settings.model.js";
 import { getPrompt } from "../ai-gateway/prompt-registry.js";
@@ -201,12 +202,17 @@ async function buildWorkerTasks(attempt: IAttempt): Promise<WorkerWritingTaskInp
 }
 
 export async function handleWritingFeedbackJob(
-  job: IAiJob
+  job: IAiJob,
+  run?: AiJobRun
 ): Promise<AiJobHandlerResult> {
   const attemptId = job.targetRef.id;
+  await run?.ensureLease();
 
   await AiWritingFeedbackModel.updateOne(
-    { attemptId },
+    run ? { attemptId, $or: [
+      { jobId: job._id, status: { $in: ["queued", "running", "succeeded"] } },
+      { jobId: { $exists: false }, status: "queued", requestedBy: job.requestedBy },
+    ] } : { attemptId },
     { $set: { status: "running", jobId: job._id }, $unset: { errorMessage: 1 } }
   );
 
@@ -232,6 +238,7 @@ export async function handleWritingFeedbackJob(
     let usedModel = "";
 
     for (const item of tasksInput) {
+      await run?.ensureLease();
       const res = await chatJson({
         feature: "writing_feedback",
         promptKey: promptDef.key,
@@ -351,8 +358,9 @@ export async function handleWritingFeedbackJob(
 
     const guidelineVersion = settings.guidelines?.writing_feedback?.version;
 
+    await run?.ensureLease();
     const updated = await AiWritingFeedbackModel.findOneAndUpdate(
-      { attemptId },
+      run ? { attemptId, jobId: job._id, status: "running" } : { attemptId },
       {
         $set: {
           studentId: attempt.studentId,
@@ -369,14 +377,16 @@ export async function handleWritingFeedbackJob(
         $unset: { errorMessage: 1 },
         $setOnInsert: { runCount: 1 },
       },
-      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+      { upsert: !run, returnDocument: "after", setDefaultsOnInsert: true }
     );
 
+    if (!updated) throw new NotFoundError("Không tìm thấy yêu cầu AI Writing Feedback đang xử lý.");
     return {
       collection: AiWritingFeedbackModel.collection.name,
       id: updated._id,
     };
   } catch (error: unknown) {
+    if (run) throw error;
     const message =
       error instanceof Error ? error.message.slice(0, 1000) : "Lỗi xử lý AI Writing Feedback.";
     await AiWritingFeedbackModel.updateOne(

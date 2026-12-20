@@ -401,6 +401,7 @@ describe("updateLesson & round-trip with update(), updateResources(), and getByI
     vi.spyOn(AttemptModel, "exists").mockResolvedValue({ _id: oid() } as never);
     vi.spyOn(AttemptModel, "countDocuments").mockResolvedValue(1 as never);
     vi.spyOn(AssignmentModel, "exists").mockResolvedValue(null as never);
+    vi.spyOn(MediaModel, "exists").mockResolvedValue({ _id: oid() } as never);
     vi.spyOn(MediaModel, "find").mockImplementation(() => ({
       select: vi.fn().mockResolvedValue([
         { _id: introImgId, key: "uploads/image/intro.png", type: "image", originalName: "intro.png" },
@@ -829,6 +830,7 @@ describe("Phase 5 Writing Round-Trip (writingDiscipline, lessonContent.writingSu
     }) as never);
     vi.spyOn(AttemptModel, "countDocuments").mockResolvedValue(0 as never);
     vi.spyOn(AssignmentModel, "exists").mockResolvedValueOnce(null as never);
+    vi.spyOn(MediaModel, "exists").mockResolvedValue({ _id: oid() } as never);
     vi.spyOn(MediaModel, "find").mockImplementation(() => ({
       select: vi.fn().mockResolvedValue([
         { _id: sampleImgId, key: "uploads/image/sample.png", type: "image", originalName: "sample.png" },
@@ -931,6 +933,7 @@ describe("Phase 5 Writing Round-Trip (writingDiscipline, lessonContent.writingSu
     }) as never);
     vi.spyOn(AttemptModel, "countDocuments").mockResolvedValue(0 as never);
     vi.spyOn(AssignmentModel, "exists").mockResolvedValue(null as never);
+    vi.spyOn(MediaModel, "exists").mockResolvedValue({ _id: oid() } as never);
     vi.spyOn(MediaModel, "find").mockImplementation(() => ({
       select: vi.fn().mockResolvedValue([
         { _id: sampleImgId, key: "uploads/image/hidden-sample.png", type: "image", originalName: "hidden-sample.png" },
@@ -1019,6 +1022,7 @@ describe("Phase 5 Writing Round-Trip (writingDiscipline, lessonContent.writingSu
 
     vi.spyOn(AttemptModel, "countDocuments").mockResolvedValue(0 as never);
     vi.spyOn(AssignmentModel, "exists").mockResolvedValue(null as never);
+    vi.spyOn(MediaModel, "exists").mockResolvedValue({ _id: oid() } as never);
     vi.spyOn(MediaModel, "find").mockImplementation(() => ({
       select: vi.fn().mockResolvedValue([
         { _id: introImgId, key: "uploads/image/intro.png", type: "image", originalName: "intro.png" },

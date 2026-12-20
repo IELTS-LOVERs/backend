@@ -1,3 +1,4 @@
+import { resolveLessonSteps } from "../lesson/resolve-lesson-steps.js";
 import mongoose, { type Types } from "mongoose";
 import { env } from "../../config/env.js";
 import {
@@ -7,7 +8,6 @@ import {
 } from "../../common/errors/AppError.js";
 import { assertTeacherCanViewAttempt } from "../../common/utils/attempt-access.util.js";
 import {
-  computeLessonSteps,
   hasRichContent,
   type LessonStepKey,
 } from "../../common/utils/lesson-steps.util.js";
@@ -305,7 +305,7 @@ async function loadPublishedPracticeExamForStudent(
 export async function getPreLesson(examId: string, user: LessonActor) {
   const exam = await loadPublishedPracticeExamForStudent(examId, user);
   const isPro = hasProAccess(user);
-  const steps = computeLessonSteps(exam, {
+  const steps = await resolveLessonSteps(exam, {
     hasExplanations: examHasExplanations(exam),
     isProUser: isPro,
   });
@@ -371,7 +371,7 @@ export async function checkWarmupLesson(
 ) {
   const exam = await loadPublishedPracticeExamForStudent(examId, user);
   const isPro = hasProAccess(user);
-  const steps = computeLessonSteps(exam, {
+  const steps = await resolveLessonSteps(exam, {
     hasExplanations: examHasExplanations(exam),
     isProUser: isPro,
   });
@@ -476,7 +476,7 @@ async function loadAttemptForLessonAccess(
 export async function getAttemptLesson(attemptId: string, user: LessonActor) {
   const { attempt, exam } = await loadAttemptForLessonAccess(attemptId, user);
   const isPro = Boolean(attempt.assignmentId) || hasProAccess(user);
-  const steps = computeLessonSteps(exam, {
+  const steps = await resolveLessonSteps(exam, {
     hasExplanations: attemptHasExplanations(attempt, exam),
     isProUser: isPro,
   });
@@ -537,6 +537,15 @@ export async function getAttemptLesson(attemptId: string, user: LessonActor) {
     }
   }
 
+  for (const detail of attempt.resultDetails?.length
+    ? attempt.resultDetails
+    : (exam.sections ?? []).flatMap((section) => section.questionGroups.flatMap((group) => group.questions))) {
+    for (const id of collectRichDocMediaIds(detail.explanationDoc)) {
+      richDocIds.add(id);
+      allMediaIds.add(id);
+    }
+  }
+
   const resRaw =
     steps.includes("resources") && !resourcesLocked
       ? exam.postSubmissionResources
@@ -587,7 +596,7 @@ export async function getAttemptLesson(attemptId: string, user: LessonActor) {
       .flatMap((s) => {
         const items = (s.mediaIds ?? [])
           .map((m) => toCandidateMediaItem(m, urlMap))
-          .filter((m): m is CandidateMediaItem => m !== null);
+          .filter((m): m is CandidateMediaItem => m?.type === "audio");
         return items.map((m) => ({
           sectionId: s._id?.toString() ?? "",
           part: s.part,
@@ -782,7 +791,7 @@ export async function updateAttemptLessonProgress(
     { requireOwnerStudent: true }
   );
 
-  const steps = computeLessonSteps(exam, {
+  const steps = await resolveLessonSteps(exam, {
     hasExplanations: attemptHasExplanations(attempt, exam),
     isProUser: Boolean(attempt.assignmentId) || hasProAccess(actor),
   });
@@ -909,7 +918,7 @@ export async function checkAttemptLesson(
     { requireOwnerStudent: true }
   );
 
-  const steps = computeLessonSteps(exam, {
+  const steps = await resolveLessonSteps(exam, {
     hasExplanations: attemptHasExplanations(attempt, exam),
     isProUser: Boolean(attempt.assignmentId) || hasProAccess(actor),
   });

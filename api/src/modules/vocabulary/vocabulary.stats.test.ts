@@ -4,13 +4,6 @@ import { UserVocabularyModel } from "./user-vocabulary.model.js";
 import { VocabularyReviewLogModel } from "./vocabulary-review-log.model.js";
 import { getVocabularyStats } from "./vocabulary.service.js";
 
-function makeLeanQuery<T>(value: T) {
-  return {
-    select: vi.fn().mockReturnThis(),
-    lean: vi.fn().mockResolvedValue(value),
-  };
-}
-
 describe("vocabulary.stats (Asia/Ho_Chi_Minh timezone)", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -29,9 +22,7 @@ describe("vocabulary.stats (Asia/Ho_Chi_Minh timezone)", () => {
       capturedQueries.push(query as Record<string, unknown>);
       return Promise.resolve(0);
     }) as never);
-    vi.spyOn(VocabularyReviewLogModel, "find").mockImplementation((() =>
-      makeLeanQuery([])
-    ) as never);
+    vi.spyOn(VocabularyReviewLogModel, "aggregate").mockResolvedValue([]);
 
     await getVocabularyStats(userId);
 
@@ -65,13 +56,11 @@ describe("vocabulary.stats (Asia/Ho_Chi_Minh timezone)", () => {
       .mockResolvedValueOnce(2 as never); // learning
 
     // Reviewed on VN 2026-12-08 (17:10Z Dec 7), VN 2026-12-07 (02:00Z Dec 7), VN 2026-12-06 (16:50Z Dec 6)
-    vi.spyOn(VocabularyReviewLogModel, "find").mockImplementationOnce((() =>
-      makeLeanQuery([
-        { reviewedAt: new Date("2026-12-07T17:10:00.000Z") }, // VN 2026-12-08
-        { reviewedAt: new Date("2026-12-07T02:00:00.000Z") }, // VN 2026-12-07
-        { reviewedAt: new Date("2026-12-06T16:50:00.000Z") }, // VN 2026-12-06 (23:50 VN)
-      ])
-    ) as never);
+    vi.spyOn(VocabularyReviewLogModel, "aggregate").mockResolvedValueOnce([
+        { _id: "2026-12-08" },
+        { _id: "2026-12-07" },
+        { _id: "2026-12-06" },
+      ]);
 
     const stats = await getVocabularyStats(userId);
     expect(stats).toEqual({
@@ -91,21 +80,17 @@ describe("vocabulary.stats (Asia/Ho_Chi_Minh timezone)", () => {
     const userId = new mongoose.Types.ObjectId().toString();
     vi.spyOn(UserVocabularyModel, "countDocuments").mockResolvedValue(0 as never);
 
-    vi.spyOn(VocabularyReviewLogModel, "find").mockImplementationOnce((() =>
-      makeLeanQuery([
-        { reviewedAt: new Date("2026-12-07T10:00:00.000Z") }, // VN 2026-12-07
-        { reviewedAt: new Date("2026-12-06T10:00:00.000Z") }, // VN 2026-12-06
-      ])
-    ) as never);
+    vi.spyOn(VocabularyReviewLogModel, "aggregate").mockResolvedValueOnce([
+        { _id: "2026-12-07" },
+        { _id: "2026-12-06" },
+      ]);
 
     const alive = await getVocabularyStats(userId);
     expect(alive.streakDays).toBe(2);
 
-    vi.spyOn(VocabularyReviewLogModel, "find").mockImplementationOnce((() =>
-      makeLeanQuery([
-        { reviewedAt: new Date("2026-12-06T10:00:00.000Z") }, // VN 2026-12-06 (missed Dec 7)
-      ])
-    ) as never);
+    vi.spyOn(VocabularyReviewLogModel, "aggregate").mockResolvedValueOnce([
+        { _id: "2026-12-06" },
+      ]);
 
     const broken = await getVocabularyStats(userId);
     expect(broken.streakDays).toBe(0);

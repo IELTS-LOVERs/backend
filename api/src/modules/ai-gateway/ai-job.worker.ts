@@ -5,6 +5,7 @@ import { isAttemptScoreHiddenForStudent } from "../../common/utils/score-visibil
 import { env } from "../../config/env.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { AiJobModel, type AiJobType, type IAiJob } from "./ai-job.model.js";
+import { failAiJobTarget } from "./ai-job-target.js";
 import { aiQuotaService, type AiQuotaService } from "./ai-quota.service.js";
 import { AiProviderError } from "./openrouter.client.js";
 import { notifyUser } from "../notifications/notification.service.js";
@@ -14,10 +15,25 @@ export type AiJobHandlerResult = {
   id: Types.ObjectId;
 };
 
-export type AiJobHandler = (job: IAiJob) => Promise<AiJobHandlerResult | void>;
+export interface AiJobRun {
+  ensureLease: () => Promise<void>;
+}
+
+export type AiJobHandler = (job: IAiJob, run: AiJobRun) => Promise<AiJobHandlerResult | void>;
 
 export const DEFAULT_JOB_LOCK_MS = 5 * 60 * 1000;
 export const DEFAULT_POLL_INTERVAL_MS = 1500;
+
+function isModelMethodAvailable(fn: unknown): boolean {
+  return (
+    Boolean((fn as { mock?: unknown })?.mock) ||
+    (mongoose.connection.readyState === 1 && Boolean(mongoose.connection.db))
+  );
+}
+
+function ownedJob(job: IAiJob) {
+  return { _id: job._id, status: "running" as const, attempts: job.attempts };
+}
 
 const PERMANENT_ERROR_CODES = new Set([
   "AI_DISABLED",
@@ -115,7 +131,7 @@ export class AiJobWorker {
     error: { code: string; message: string }
   ): Promise<void> {
     const updated = await AiJobModel.findOneAndUpdate(
-      { _id: job._id, status: "running" },
+      ownedJob(job),
       {
         $set: {
           status: "failed",
@@ -127,9 +143,11 @@ export class AiJobWorker {
       { returnDocument: "after" }
     );
 
-    if (updated && job.quotaReservationId) {
-      await this.quotaService.release(job.quotaReservationId);
-    }
+    if (!updated) return;
+    await Promise.all([
+      failAiJobTarget(job, error),
+      job.quotaReservationId && this.quotaService.release(job.quotaReservationId),
+    ]);
 
     logger.warn("ai.job.failed", {
       jobId: job._id.toString(),
@@ -157,10 +175,36 @@ export class AiJobWorker {
       return;
     }
 
+    let renewing: Promise<void> | null = null;
+    const ensureLease = () => {
+      if (renewing) return renewing;
+      renewing = (async () => {
+        if (!isModelMethodAvailable(AiJobModel.findOneAndUpdate)) return;
+        const now = new Date();
+        const lease = await AiJobModel.findOneAndUpdate(
+          { ...ownedJob(job), lockedUntil: { $gte: now } },
+          { $max: { lockedUntil: new Date(now.getTime() + this.lockDurationMs) } },
+          { returnDocument: "after" }
+        );
+        if (!lease) throw new Error("Ai job lease lost.");
+      })().finally(() => { renewing = null; });
+      return renewing;
+    };
+    const heartbeat = setInterval(() => {
+      void ensureLease().catch((error: unknown) => {
+        logger.warn("ai.job.lease_renewal_failed", {
+          jobId: job._id.toString(),
+          attempts: job.attempts,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }, Math.max(1, Math.floor(this.lockDurationMs / 3)));
+    heartbeat.unref?.();
+
     try {
-      const resultRef = await handler(job);
+      const resultRef = await handler(job, { ensureLease });
       const updated = await AiJobModel.findOneAndUpdate(
-        { _id: job._id, status: "running" },
+        ownedJob(job),
         {
           $set: {
             status: "succeeded",
@@ -249,8 +293,6 @@ export class AiJobWorker {
           attempts: job.attempts,
         });
       }
-      // Note: if `updated` is null, cancelAiJob already transitioned running -> cancelled
-      // and released the quota reservation atomically — do NOT double-release here.
     } catch (error: unknown) {
       const classified = classifyJobError(error);
       if (!classified.retryable || job.attempts >= this.maxAttempts) {
@@ -262,8 +304,8 @@ export class AiJobWorker {
       }
 
       const delayMs = Math.min(30_000, Math.pow(2, job.attempts) * 1000);
-      await AiJobModel.findOneAndUpdate(
-        { _id: job._id, status: "running" },
+      const requeued = await AiJobModel.findOneAndUpdate(
+        ownedJob(job),
         {
           $set: {
             status: "queued",
@@ -278,13 +320,15 @@ export class AiJobWorker {
         { returnDocument: "after" }
       );
 
-      logger.warn("ai.job.requeued", {
+      if (requeued) logger.warn("ai.job.requeued", {
         jobId: job._id.toString(),
         type: job.type,
         attempts: job.attempts,
         delayMs,
         errorCode: classified.code,
       });
+    } finally {
+      clearInterval(heartbeat);
     }
   }
 

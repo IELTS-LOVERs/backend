@@ -286,7 +286,11 @@ describe("Placement & Study Plan visibility/reopen Challenger", () => {
     // Now student calls startPlacement -> should NOT fail with 409 PLACEMENT_ALREADY_COMPLETED or resume staleAttempt
     vi.spyOn(PlacementInvitationModel, "findOne").mockResolvedValue(invDoc as never);
     vi.spyOn(UserModel, "updateOne").mockResolvedValueOnce({ modifiedCount: 1 } as never);
-    vi.spyOn(PlacementInvitationModel, "updateOne").mockResolvedValue({ modifiedCount: 1 } as never);
+    vi.spyOn(PlacementInvitationModel, "updateOne").mockImplementation(async (_filter, update) => {
+      const set = update as { $set?: { intakeCompletedAt?: Date } };
+      if (set.$set?.intakeCompletedAt) invDoc.intakeCompletedAt = set.$set.intakeCompletedAt;
+      return { modifiedCount: 1 } as never;
+    });
     vi.spyOn(ExamModel, "findById").mockResolvedValueOnce({
       _id: examId,
       status: "published",

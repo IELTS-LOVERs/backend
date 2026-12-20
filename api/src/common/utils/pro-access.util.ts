@@ -27,7 +27,6 @@ export function hasProAccess(
     if (isFutureTimestamp(user.proExpiresAt, nowMs)) return true;
   }
 
-  if (isFutureTimestamp(user.proExpiresAt, nowMs)) return true;
   if (isFutureTimestamp(user.proTrialEndsAt, nowMs)) return true;
 
   return false;

@@ -732,7 +732,7 @@ export function serializePostSubmissionResources(
 
   return {
     ...plain,
-    ...(presignedDocUrl ? { solutionDocumentUrl: presignedDocUrl } : {}),
+    ...(!plain.solutionDocumentUrl?.trim() && presignedDocUrl ? { solutionDocumentUrl: presignedDocUrl } : {}),
     ...(solutionDocumentMeta ? { solutionDocumentMeta } : {}),
     ...(serializedVocab !== undefined ? { vocabularyItems: serializedVocab } : {}),
   };
@@ -1003,7 +1003,7 @@ export function serializeLessonContent(
           ...(imageUrl ? { imageUrl } : {}),
         };
       }),
-      ...(pre.warmupGroups ? { warmupGroups: pre.warmupGroups } : {}),
+      ...(pre.warmupGroups ? { warmupGroups: pre.warmupGroups.map((group) => serializeQuestionGroup(group, mediaUrlMap)) } : {}),
     };
   }
 
@@ -1032,8 +1032,11 @@ export function serializeLessonContent(
             },
           }
         : {}),
-      ...(post.miniReading ? { miniReading: post.miniReading } : {}),
-      ...(post.exerciseGroups ? { exerciseGroups: post.exerciseGroups } : {}),
+      ...(post.miniReading ? { miniReading: {
+        ...toPlainObject(post.miniReading),
+        questionGroups: post.miniReading.questionGroups.map((group) => serializeQuestionGroup(group, mediaUrlMap)),
+      } } : {}),
+      ...(post.exerciseGroups ? { exerciseGroups: post.exerciseGroups.map((group) => serializeQuestionGroup(group, mediaUrlMap)) } : {}),
       ...(post.summaryWriting ? { summaryWriting: post.summaryWriting } : {}),
     };
   }

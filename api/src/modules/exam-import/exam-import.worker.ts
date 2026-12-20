@@ -13,6 +13,7 @@ import {
   AiJobWorker,
   defaultAiJobWorker,
   type AiJobHandlerResult,
+  type AiJobRun,
 } from "../ai-gateway/ai-job.worker.js";
 import { getAiSettings } from "../ai-gateway/ai-settings.model.js";
 import { AiProviderError, type OpenRouterClient } from "../ai-gateway/openrouter.client.js";
@@ -30,6 +31,7 @@ import { postprocessExamImportDraft } from "./exam-import.postprocess.js";
 
 export interface ExamImportWorkerDeps {
   client?: OpenRouterClient;
+  run?: AiJobRun;
   maxAttempts?: number;
   readObjectBuffer?: (bucket: string, key: string) => Promise<Buffer>;
   putObjectBuffer?: (
@@ -115,10 +117,20 @@ async function loadMediaBuffer(
   };
 }
 
+function isAiJobRun(value: unknown): value is AiJobRun {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as AiJobRun).ensureLease === "function"
+  );
+}
+
 export async function handleExamImportJob(
   job: IAiJob,
-  deps?: ExamImportWorkerDeps
+  runOrDeps?: AiJobRun | ExamImportWorkerDeps
 ): Promise<AiJobHandlerResult> {
+  const deps = isAiJobRun(runOrDeps) ? undefined : runOrDeps;
+  const run = isAiJobRun(runOrDeps) ? runOrDeps : deps?.run;
   const importJobId = job.targetRef.id;
   const importJob = (await ExamImportJobModel.findById(
     importJobId
@@ -131,13 +143,24 @@ export async function handleExamImportJob(
   const readObjectBuffer = deps?.readObjectBuffer ?? defaultReadObjectBuffer;
   const putObjectBuffer = deps?.putObjectBuffer ?? defaultPutObjectBuffer;
 
-  await ExamImportJobModel.findByIdAndUpdate(importJobId, {
+  const startUpdate = {
     $set: {
       status: "extracting",
       aiJobId: job._id,
     },
     $unset: { error: 1 },
-  });
+  };
+  if (run) {
+    await ExamImportJobModel.updateOne({
+      _id: importJobId,
+      $or: [
+        { status: "uploaded", attemptCount: importJob.attemptCount },
+        { aiJobId: job._id, status: { $in: ["extracting", "parsing", "ready"] } },
+      ],
+    }, startUpdate);
+  } else {
+    await ExamImportJobModel.findByIdAndUpdate(importJobId, startUpdate);
+  }
 
   try {
     let extracted: ExtractedDocumentResult;
@@ -175,7 +198,10 @@ export async function handleExamImportJob(
       extracted = await extractDocx(loaded.buffer);
     }
 
-    const storageKey = `imports/${importJobId.toString()}/extracted.json`;
+    await run?.ensureLease();
+    const storageKey = run
+      ? `imports/${importJobId.toString()}/${job._id.toString()}-${job.attempts}/extracted.json`
+      : `imports/${importJobId.toString()}/extracted.json`;
     let persistedStorageKey: string | undefined;
     try {
       const snapshotPayload = Buffer.from(
@@ -200,7 +226,7 @@ export async function handleExamImportJob(
       });
     }
 
-    await ExamImportJobModel.findByIdAndUpdate(importJobId, {
+    const parsingUpdate = {
       $set: {
         status: "parsing",
         "source.pageCount": extracted.pageCount,
@@ -213,11 +239,17 @@ export async function handleExamImportJob(
           preview: extracted.rawText.slice(0, 600),
         },
       },
-    });
+    };
+    if (run) {
+      await ExamImportJobModel.updateOne({ _id: importJobId, aiJobId: job._id, status: "extracting" }, parsingUpdate);
+    } else {
+      await ExamImportJobModel.findByIdAndUpdate(importJobId, parsingUpdate);
+    }
 
     const settings = await getAiSettings();
     const promptDef = getPrompt("import.structure.v1");
 
+    await run?.ensureLease();
     const aiResult = await chatJson({
       client: deps?.client,
       feature: "exam_import",
@@ -242,20 +274,31 @@ export async function handleExamImportJob(
       rawText: extracted.rawText,
     });
 
-    await ExamImportJobModel.findByIdAndUpdate(importJobId, {
+    await run?.ensureLease();
+    const resultUpdate = {
       $set: {
         status: "ready",
         draft,
         warnings,
       },
       $unset: { error: 1 },
-    });
+    };
+    if (run) {
+      const updated = await ExamImportJobModel.updateOne(
+        { _id: importJobId, aiJobId: job._id, status: "parsing" },
+        resultUpdate
+      );
+      if (!updated.matchedCount) throw new NotFoundError("Không tìm thấy tác vụ nhập đề đang xử lý.");
+    } else {
+      await ExamImportJobModel.findByIdAndUpdate(importJobId, resultUpdate);
+    }
 
     return {
       collection: ExamImportJobModel.collection.name,
       id: importJobId,
     };
   } catch (error: unknown) {
+    if (run) throw error;
     const maxAttempts = deps?.maxAttempts ?? env.AI_JOB_MAX_ATTEMPTS;
     const currentAttempt = Math.max(1, job.attempts ?? 1);
     const willBeRequeued =

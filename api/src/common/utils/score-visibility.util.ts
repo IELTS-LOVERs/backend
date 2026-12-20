@@ -125,7 +125,10 @@ export async function isPlacementAttemptHiddenForStudent(
       ? PlacementResultModel.exists({ attemptId, visibleToStudent: false })
       : Promise.resolve(null),
     canCheckInvitation
-      ? PlacementInvitationModel.exists({ attemptId, showScoreAfterSubmit: false })
+      ? PlacementInvitationModel.exists({
+          attemptId,
+          $or: [{ showScoreAfterSubmit: false }, { status: "revoked" }],
+        })
       : Promise.resolve(null),
   ]);
 

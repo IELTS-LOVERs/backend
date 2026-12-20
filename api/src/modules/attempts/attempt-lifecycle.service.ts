@@ -224,6 +224,7 @@ export async function startAttempt(
     _id: mongoose.Types.ObjectId;
     attemptId?: mongoose.Types.ObjectId;
     status: string;
+    intakeCompletedAt?: Date;
   } | null = null;
   if (isPlacement) {
     activePlacementInvitation = await PlacementInvitationModel.findOne({
@@ -237,7 +238,25 @@ export async function startAttempt(
         "Tài khoản chưa được cấp quyền làm bài kiểm tra đầu vào."
       );
     }
+    if (!activePlacementInvitation.intakeCompletedAt) {
+      throw new BadRequestError("VALIDATION_ERROR", "Vui lòng hoàn thành hồ sơ đầu vào trước khi bắt đầu bài thi.");
+    }
   }
+
+  const bindPlacementAttempt = async (attemptId: mongoose.Types.ObjectId) => {
+    if (!activePlacementInvitation) return;
+    const bound = await PlacementInvitationModel.updateOne(
+      { _id: activePlacementInvitation._id, status: { $in: ["assigned", "in_progress"] } },
+      { $set: { status: "in_progress", attemptId } }
+    );
+    if (!bound.matchedCount && !bound.modifiedCount) {
+      await AttemptModel.updateOne(
+        { _id: attemptId, status: "in_progress" },
+        { $set: { status: "expired", submittedAt: new Date(), isSubmitting: false } }
+      );
+      throw new ForbiddenError("FORBIDDEN", "Lượt kiểm tra đầu vào không còn hoạt động.");
+    }
+  };
 
   if (
     env.REQUIRE_ASSIGNMENT_FOR_ATTEMPT &&
@@ -474,10 +493,7 @@ export async function startAttempt(
       (activePlacementInvitation.status !== "in_progress" ||
         activePlacementInvitation.attemptId?.toString() !== existingAttempt._id.toString())
     ) {
-      await PlacementInvitationModel.updateOne(
-        { _id: activePlacementInvitation._id },
-        { $set: { status: "in_progress", attemptId: existingAttempt._id } }
-      );
+      await bindPlacementAttempt(existingAttempt._id);
     }
 
     return serializeStartResult(
@@ -532,12 +548,7 @@ export async function startAttempt(
       totalPoints,
     });
 
-    if (activePlacementInvitation) {
-      await PlacementInvitationModel.updateOne(
-        { _id: activePlacementInvitation._id },
-        { $set: { status: "in_progress", attemptId: attempt._id } }
-      );
-    }
+    await bindPlacementAttempt(attempt._id);
 
     return serializeStartResult(
       attempt,
@@ -578,12 +589,7 @@ export async function startAttempt(
           await concurrentAttempt.save();
         }
 
-        if (activePlacementInvitation) {
-          await PlacementInvitationModel.updateOne(
-            { _id: activePlacementInvitation._id },
-            { $set: { status: "in_progress", attemptId: concurrentAttempt._id } }
-          );
-        }
+        await bindPlacementAttempt(concurrentAttempt._id);
 
         return serializeStartResult(
           concurrentAttempt,
@@ -876,6 +882,18 @@ export async function finalizeAttempt(
           },
         ],
       });
+      if (invitation?.status === "revoked") {
+        throw new ForbiddenError("FORBIDDEN", "Lượt kiểm tra đầu vào đã bị thu hồi.");
+      }
+      if (invitation) {
+        const completed = await PlacementInvitationModel.updateOne(
+          { _id: invitation._id, status: { $in: ["assigned", "in_progress", "completed"] } },
+          { $set: { status: "completed", attemptId: attempt._id } }
+        );
+        if (!completed.matchedCount && !completed.modifiedCount) {
+          throw new ForbiddenError("FORBIDDEN", "Lượt kiểm tra đầu vào đã bị thu hồi.");
+        }
+      }
       const visibleToStudent = invitation?.showScoreAfterSubmit ?? true;
 
       await PlacementResultModel.findOneAndUpdate(
@@ -901,12 +919,6 @@ export async function finalizeAttempt(
         ...(estimatedBands.reading ? { reading: estimatedBands.reading.band } : {}),
       });
 
-      if (invitation) {
-        await PlacementInvitationModel.updateOne(
-          { _id: invitation._id },
-          { $set: { status: "completed", attemptId: attempt._id } }
-        );
-      }
     }
 
     return {

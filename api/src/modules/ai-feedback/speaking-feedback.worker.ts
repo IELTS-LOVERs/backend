@@ -12,6 +12,7 @@ import {
   AiJobWorker,
   defaultAiJobWorker,
   type AiJobHandlerResult,
+  type AiJobRun,
 } from "../ai-gateway/ai-job.worker.js";
 import { getAiSettings } from "../ai-gateway/ai-settings.model.js";
 import type { OpenRouterClient } from "../ai-gateway/openrouter.client.js";
@@ -124,14 +125,32 @@ interface AnalyzedQuestionStep1 {
   prosody: AudioProsodyResult["prosody"] & { pronunciationBand: number };
 }
 
+export interface SpeakingFeedbackWorkerDeps {
+  client?: OpenRouterClient;
+  run?: AiJobRun;
+}
+
+function isAiJobRun(value: unknown): value is AiJobRun {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as AiJobRun).ensureLease === "function"
+  );
+}
+
 export async function handleSpeakingFeedbackJob(
   job: IAiJob,
-  deps?: { client?: OpenRouterClient }
+  runOrDeps?: AiJobRun | SpeakingFeedbackWorkerDeps
 ): Promise<AiJobHandlerResult> {
+  const deps = isAiJobRun(runOrDeps) ? undefined : runOrDeps;
+  const run = isAiJobRun(runOrDeps) ? runOrDeps : deps?.run;
   const attemptId = job.targetRef.id;
 
   await AiSpeakingFeedbackModel.updateOne(
-    { attemptId },
+    run ? { attemptId, $or: [
+      { jobId: job._id, status: { $in: ["queued", "running", "succeeded"] } },
+      { jobId: { $exists: false }, status: "queued", requestedBy: job.requestedBy },
+    ] } : { attemptId },
     { $set: { status: "running", jobId: job._id }, $unset: { errorMessage: 1 } }
   );
 
@@ -194,6 +213,7 @@ export async function handleSpeakingFeedbackJob(
     let audioModel = "";
 
     for (const rec of orderedRecordings) {
+      await run?.ensureLease();
       const media = mediaMap.get(rec.mediaId.toString());
       if (!media?.key) {
         throw new BadRequestError(
@@ -288,6 +308,7 @@ export async function handleSpeakingFeedbackJob(
       },
     }));
 
+    await run?.ensureLease();
     const evalRes = await chatJson({
       client: deps?.client,
       feature: "speaking_feedback",
@@ -361,8 +382,9 @@ export async function handleSpeakingFeedbackJob(
 
     const guidelineVersion = settings.guidelines?.speaking_feedback?.version;
 
+    await run?.ensureLease();
     const updated = await AiSpeakingFeedbackModel.findOneAndUpdate(
-      { attemptId },
+      run ? { attemptId, jobId: job._id, status: "running" } : { attemptId },
       {
         $set: {
           studentId: attempt.studentId,
@@ -384,14 +406,16 @@ export async function handleSpeakingFeedbackJob(
         $unset: { errorMessage: 1 },
         $setOnInsert: { runCount: 1 },
       },
-      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+      { upsert: !run, returnDocument: "after", setDefaultsOnInsert: true }
     );
 
+    if (!updated) throw new NotFoundError("Không tìm thấy yêu cầu AI Speaking Feedback đang xử lý.");
     return {
       collection: AiSpeakingFeedbackModel.collection.name,
       id: updated._id,
     };
   } catch (error: unknown) {
+    if (run) throw error; // The worker owns retries and the final failure transition.
     const message =
       error instanceof Error
         ? error.message.slice(0, 1000)

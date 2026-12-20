@@ -54,6 +54,7 @@ PlacementInvitationSchema.index(
 );
 PlacementInvitationSchema.index({ examId: 1, status: 1, createdAt: -1 });
 PlacementInvitationSchema.index({ assignedBy: 1, createdAt: -1 });
+PlacementInvitationSchema.index({ attemptId: 1 }, { sparse: true });
 
 export const PlacementInvitationModel = model<IPlacementInvitation>(
   "PlacementInvitation",

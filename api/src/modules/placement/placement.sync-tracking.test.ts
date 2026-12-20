@@ -91,6 +91,7 @@ describe("Placement 6-field intake, milestoneTests['entrance'] sync & Class trac
         studentId,
         examId,
         status: "assigned",
+        intakeCompletedAt: new Date(),
       } as never);
 
     const userUpdateSpy = vi
@@ -173,7 +174,7 @@ describe("Placement 6-field intake, milestoneTests['entrance'] sync & Class trac
       { $set: { intakeCompletedAt: expect.any(Date) } }
     );
     expect(invUpdateSpy).toHaveBeenCalledWith(
-      { _id: invId },
+      { _id: invId, status: { $in: ["assigned", "in_progress"] } },
       { $set: { status: "in_progress", attemptId } }
     );
   });
@@ -431,7 +432,7 @@ describe("Placement 6-field intake, milestoneTests['entrance'] sync & Class trac
 
     // Check invitation status -> completed
     expect(invCompleteSpy).toHaveBeenCalledWith(
-      { _id: invId },
+      { _id: invId, status: { $in: ["assigned", "in_progress", "completed"] } },
       { $set: { status: "completed", attemptId } }
     );
 

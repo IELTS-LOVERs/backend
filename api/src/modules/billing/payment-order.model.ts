@@ -28,6 +28,7 @@ export interface IPaymentOrder extends mongoose.Document {
   planCode?: string;
   courseId?: Types.ObjectId;
   targetAttemptId?: Types.ObjectId;
+  targetSkill?: "writing" | "speaking";
   amountVnd: number;
   status: PaymentOrderStatus;
   paidSource?: PaymentPaidSource;
@@ -36,6 +37,7 @@ export interface IPaymentOrder extends mongoose.Document {
   sepayTransactionId?: string;
   referenceCode?: string;
   paidAt?: Date;
+  fulfillmentPending?: boolean;
   expiresAt: Date;
   confirmedBy?: Types.ObjectId;
   note?: string;
@@ -68,6 +70,7 @@ const PaymentOrderSchema = new Schema<IPaymentOrder>(
     planCode: { type: String, trim: true },
     courseId: { type: Schema.Types.ObjectId, ref: "Course" },
     targetAttemptId: { type: Schema.Types.ObjectId, ref: "Attempt" },
+    targetSkill: { type: String, enum: ["writing", "speaking"] },
     amountVnd: { type: Number, required: true, min: 1 },
     status: {
       type: String,
@@ -83,6 +86,7 @@ const PaymentOrderSchema = new Schema<IPaymentOrder>(
     sepayTransactionId: { type: String, trim: true },
     referenceCode: { type: String, trim: true },
     paidAt: { type: Date },
+    fulfillmentPending: { type: Boolean },
     expiresAt: { type: Date, required: true },
     confirmedBy: { type: Schema.Types.ObjectId, ref: "User" },
     note: { type: String, trim: true, maxlength: 500 },

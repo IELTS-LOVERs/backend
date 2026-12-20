@@ -469,6 +469,14 @@ export async function loginWithGoogle(
 }> {
   const claims = await verifyGoogleIdToken(data.idToken);
   const email = claims.email.toLowerCase().trim();
+  const assertGoogleIdentity = (candidate: IUser) => {
+    if (candidate.googleSub !== claims.sub) {
+      throw new ForbiddenError(
+        "GOOGLE_ACCOUNT_MISMATCH",
+        "Tài khoản Google này không khớp với tài khoản đã liên kết."
+      );
+    }
+  };
 
   let user = await UserModel.findOne({ googleSub: claims.sub });
   if (!user) {
@@ -477,28 +485,28 @@ export async function loginWithGoogle(
       assertAccountActiveForLogin(user);
     }
     if (user && !user.googleSub) {
+      const existingUserId = user._id;
       try {
-        await UserModel.updateOne(
+        user = await UserModel.findOneAndUpdate(
           {
-            _id: user._id,
+            _id: existingUserId,
             $or: [{ googleSub: null }, { googleSub: { $exists: false } }],
           },
-          { $set: { googleSub: claims.sub } }
+          { $set: { googleSub: claims.sub } },
+          { returnDocument: "after" }
         );
-        user.googleSub = claims.sub;
-        invalidateAuthUserCache(user._id.toString());
       } catch (err: unknown) {
-        const code = (err as { code?: number })?.code;
-        if (code === 11000) {
-          const linked = await UserModel.findOne({ googleSub: claims.sub });
-          if (linked) {
-            assertAccountActiveForLogin(linked);
-            user = linked;
-          }
-        } else {
-          throw err;
-        }
+        if ((err as { code?: number })?.code !== 11000) throw err;
+        user = await UserModel.findOne({ googleSub: claims.sub });
       }
+      user ??= await UserModel.findById(existingUserId);
+      if (!user) {
+        throw new ForbiddenError("GOOGLE_ACCOUNT_MISMATCH", "Không thể xác nhận tài khoản Google đã liên kết.");
+      }
+      assertGoogleIdentity(user);
+      invalidateAuthUserCache(existingUserId.toString());
+    } else if (user) {
+      assertGoogleIdentity(user);
     }
   }
 
@@ -527,6 +535,7 @@ export async function loginWithGoogle(
           (await UserModel.findOne({ googleSub: claims.sub })) ??
           (await UserModel.findOne({ email }));
         if (!user) throw err;
+        assertGoogleIdentity(user);
         assertAccountActiveForLogin(user);
       } else {
         throw err;

@@ -1,8 +1,10 @@
 import mongoose from "mongoose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "../../config/env.js";
+import { minioClient } from "../../config/minio.js";
+import * as aiJsonModule from "../ai-gateway/ai-json.js";
+import { AiJobModel, type IAiJob } from "../ai-gateway/ai-job.model.js";
 import { AiJobWorker } from "../ai-gateway/ai-job.worker.js";
-import type { IAiJob } from "../ai-gateway/ai-job.model.js";
 import { AiSettingsModel, buildDefaultAiSettings } from "../ai-gateway/ai-settings.model.js";
 import { AiUsageLogModel } from "../ai-gateway/ai-usage-log.model.js";
 import { AiProviderError, type OpenRouterClient } from "../ai-gateway/openrouter.client.js";
@@ -466,5 +468,77 @@ describe("exam-import.worker handleExamImportJob", () => {
       code: "IMPORT_PARSE_FAILED",
       message: expect.any(String),
     });
+  });
+
+  it("defers ExamImportJob failed transition on retryable error under AiJobWorker until maxAttempts is exhausted", async () => {
+    const worker = new AiJobWorker({ concurrency: 1, maxAttempts: 2 });
+    registerExamImportHandler(worker);
+
+    const storedImport = {
+      _id: importJobId,
+      createdBy: userId,
+      status: "uploaded",
+      sourceType: "text",
+      source: {
+        rawText: "Reading Passage 1: The ocean currents.",
+        originalName: "pasted.txt",
+        size: 38,
+      },
+      hints: { kind: "practice" },
+      warnings: [],
+      attemptCount: 1,
+    };
+
+    vi.spyOn(ExamImportJobModel, "findById").mockResolvedValue(storedImport as never);
+    const importUpdateSpy = vi
+      .spyOn(ExamImportJobModel, "updateOne")
+      .mockResolvedValue({ acknowledged: true, matchedCount: 1 } as never);
+    vi.spyOn(minioClient, "putObject").mockResolvedValue({} as never);
+    vi.spyOn(aiJsonModule, "chatJson").mockRejectedValue(
+      new AiProviderError("Upstream 503", { retryable: true, upstreamStatus: 503 })
+    );
+
+    const storedAiJob = {
+      _id: aiJobId,
+      type: "exam_import_parse",
+      status: "running",
+      requestedBy: userId,
+      targetRef: { kind: "import_job", id: importJobId },
+      idempotencyKey: `exam_import:${importJobId.toString()}:attempt:1`,
+      attempts: 1,
+      runAfter: new Date(),
+      lockedUntil: new Date(Date.now() + 60_000),
+      progress: 0,
+    } as unknown as IAiJob;
+
+    vi.spyOn(AiJobModel, "findOneAndUpdate").mockImplementation((async (
+      _filter: unknown,
+      update: { $set?: Record<string, unknown> }
+    ) => {
+      if (update.$set) Object.assign(storedAiJob, update.$set);
+      return { ...storedAiJob } as never;
+    }) as never);
+
+    // Attempt 1 of 2: job requeued, ExamImportJob NOT marked failed
+    await worker.processJob({ ...storedAiJob } as unknown as IAiJob);
+    expect(storedAiJob.status).toBe("queued");
+    expect(
+      importUpdateSpy.mock.calls.some(
+        (call) => (call[1] as { $set?: { status?: string } })?.$set?.status === "failed"
+      )
+    ).toBe(false);
+
+    // Attempt 2 of 2: job fails permanently, failAiJobTarget marks ExamImportJob failed
+    storedAiJob.status = "running";
+    storedAiJob.attempts = 2;
+    storedAiJob.lockedUntil = new Date(Date.now() + 60_000);
+    await worker.processJob({ ...storedAiJob } as unknown as IAiJob);
+    expect(storedAiJob.status).toBe("failed");
+    expect(importUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: importJobId }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: "failed", aiJobId }),
+      })
+    );
   });
 });

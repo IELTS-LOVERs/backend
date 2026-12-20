@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 import { UnauthorizedError } from "../../common/errors/AppError.js";
 import { logger } from "../../common/utils/logger.js";
 import { env } from "../../config/env.js";
-import { applyPaidOrderSideEffects } from "./billing.service.js";
+import { fulfillPaidOrder } from "./billing.service.js";
 import { PaymentOrderModel, type PaymentPaidSource } from "./payment-order.model.js";
 import { PaymentWebhookEventModel } from "./payment-webhook-event.model.js";
 
@@ -190,8 +190,7 @@ export async function matchAndActivateOrderFromTransfer(params: {
   if (env.SEPAY_ACCOUNT_NUMBER) {
     const accStr = sanitizeOptionalString(params.accountNumber) ?? "";
     const subAccStr = sanitizeOptionalString(params.subAccount) ?? "";
-    const incomingAcc = accStr || subAccStr;
-    if (incomingAcc !== env.SEPAY_ACCOUNT_NUMBER) {
+    if (accStr !== env.SEPAY_ACCOUNT_NUMBER && subAccStr !== env.SEPAY_ACCOUNT_NUMBER) {
       return { verdict: false, status: "unmatched", error: "account_mismatch" };
     }
   }
@@ -217,6 +216,7 @@ export async function matchAndActivateOrderFromTransfer(params: {
 
   if (order.status === "paid") {
     if (params.providerTxnId && order.sepayTransactionId === params.providerTxnId) {
+      if (order.fulfillmentPending) await fulfillPaidOrder(order);
       return {
         verdict: true,
         status: "processed",
@@ -244,6 +244,7 @@ export async function matchAndActivateOrderFromTransfer(params: {
       txDateCloseToPaidAt;
 
     if (isSameTransferFromOtherChannel) {
+      if (order.fulfillmentPending) await fulfillPaidOrder(order);
       return {
         verdict: true,
         status: "processed",
@@ -297,6 +298,7 @@ export async function matchAndActivateOrderFromTransfer(params: {
       $set: {
         status: "paid",
         paidAt: txDate,
+        fulfillmentPending: true,
         paidSource: params.source,
         sepayTransactionId: params.providerTxnId,
         ...(cleanReferenceCode ? { referenceCode: cleanReferenceCode } : {}),
@@ -321,6 +323,7 @@ export async function matchAndActivateOrderFromTransfer(params: {
         reloaded.status === "paid" &&
         reloaded.sepayTransactionId === params.providerTxnId
       ) {
+        if (reloaded.fulfillmentPending) await fulfillPaidOrder(reloaded);
         return {
           verdict: true,
           status: "processed",
@@ -338,7 +341,7 @@ export async function matchAndActivateOrderFromTransfer(params: {
     };
   }
 
-  await applyPaidOrderSideEffects(paidOrder);
+  await fulfillPaidOrder(paidOrder);
   return {
     verdict: true,
     status: "processed",

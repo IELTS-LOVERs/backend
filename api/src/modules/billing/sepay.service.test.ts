@@ -395,8 +395,44 @@ describe("processSepayWebhook (idempotency, matching, concurrency, DB errors)", 
     expect([r1.success, r2.success].sort()).toEqual([false, true]);
     expect(creditSpy).toHaveBeenCalledTimes(1);
     expect(creditSpy).toHaveBeenCalledWith(
-      { _id: userId },
-      { $inc: { gradingCredits: 1 } }
+      { _id: userId, creditedGradingOrderIds: { $ne: orderId } },
+      { $inc: { gradingCredits: 1 }, $addToSet: { creditedGradingOrderIds: orderId } }
+    );
+  });
+
+  it("resumes delivery when a paid order is retried after a credit write failed", async () => {
+    const orderId = new mongoose.Types.ObjectId();
+    const userId = new mongoose.Types.ObjectId();
+    const pending = {
+      _id: orderId, userId, orderCode: "ILABCD1234", itemType: "plan",
+      itemId: "GRADING_1", amountVnd: 79000, status: "pending",
+      expiresAt: new Date("2026-12-08T03:15:00.000Z"),
+    };
+    const paid = { ...pending, status: "paid", sepayTransactionId: "91003", fulfillmentPending: true };
+    vi.spyOn(PaymentOrderModel, "findOne")
+      .mockResolvedValueOnce(pending as never)
+      .mockResolvedValueOnce(paid as never);
+    vi.spyOn(PaymentOrderModel, "findOneAndUpdate").mockResolvedValueOnce(paid as never);
+    const markFulfilled = vi.spyOn(PaymentOrderModel, "updateOne").mockResolvedValue({} as never);
+    vi.spyOn(BillingPlanModel, "findOne").mockReturnValue({
+      lean: async () => ({ type: "grading_pack", gradingCredits: 1 }),
+    } as never);
+    vi.spyOn(UserModel, "updateOne")
+      .mockRejectedValueOnce(new Error("temporary database disconnect"))
+      .mockResolvedValueOnce({ modifiedCount: 1 } as never);
+    const transfer = {
+      source: "webhook" as const, providerTxnId: "91003", code: pending.orderCode,
+      transferType: "in", transferAmount: 79000,
+      accountNumber: "1234567890", subAccount: env.SEPAY_ACCOUNT_NUMBER,
+      transactionDate: "2026-12-08 10:06:00",
+    };
+
+    await expect(matchAndActivateOrderFromTransfer(transfer)).rejects.toThrow("temporary database disconnect");
+    expect(markFulfilled).not.toHaveBeenCalled();
+    await expect(matchAndActivateOrderFromTransfer(transfer)).resolves.toMatchObject({ verdict: true });
+    expect(markFulfilled).toHaveBeenCalledWith(
+      { _id: orderId, status: "paid", fulfillmentPending: true },
+      { $unset: { fulfillmentPending: 1 } }
     );
   });
 

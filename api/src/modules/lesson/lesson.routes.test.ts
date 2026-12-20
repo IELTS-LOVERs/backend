@@ -1380,6 +1380,7 @@ describe("BE-3B Lesson Module & Helpers", () => {
     });
 
     it("keeps sections.mediaIds in projection when !hasSnapshot so legacy per-section audio enables dictation step", async () => {
+      vi.spyOn(MediaModel, "exists").mockResolvedValue({ _id: new mongoose.Types.ObjectId() });
       const { examDoc, ids } = makePracticeListeningExam({
         listeningAudioMediaId: undefined,
         sections: [

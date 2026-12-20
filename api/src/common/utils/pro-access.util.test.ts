@@ -78,7 +78,7 @@ describe("hasProAccess", () => {
     ).toBe(true);
   });
 
-  it("returns true when proExpiresAt or proTrialEndsAt is in the future", () => {
+  it("uses a trial for free learners and ignores stale paid expiry metadata", () => {
     const now = new Date("2026-12-07T00:00:00.000Z");
 
     expect(
@@ -90,7 +90,7 @@ describe("hasProAccess", () => {
         },
         now
       )
-    ).toBe(true);
+    ).toBe(false);
 
     expect(
       hasProAccess(

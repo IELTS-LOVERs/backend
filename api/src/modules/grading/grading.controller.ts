@@ -92,6 +92,7 @@ export async function acquireClaim(req: Request, res: Response): Promise<void> {
   const user = requireUser(req);
   const body = req.body as CreateGradingClaimBody;
   const result = await gradingService.acquireOrRefreshClaim(body.attemptId, body.kind, {
+    ...(body.forceTakeOver ? { forceTakeOver: true } : {}),
     id: user.id,
     role: user.role,
     teacherMode: user.teacherMode,

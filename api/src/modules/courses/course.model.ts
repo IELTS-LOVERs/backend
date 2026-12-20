@@ -20,6 +20,7 @@ export interface ICourse extends mongoose.Document {
   title: string;
   subtitle?: string;
   descriptionDoc?: RichDocValue;
+  richMediaIds?: Types.ObjectId[];
   descriptionText: string;
   outcomes: string[];
   coverMediaId?: Types.ObjectId;
@@ -58,6 +59,7 @@ const CourseSchema = new Schema<ICourse>(
     title: { type: String, required: true, trim: true, maxlength: 160 },
     subtitle: { type: String, trim: true, maxlength: 300 },
     descriptionDoc: { type: Schema.Types.Mixed, default: undefined },
+    richMediaIds: { type: [Schema.Types.ObjectId], default: undefined },
     descriptionText: { type: String, default: "", trim: true, maxlength: 20_000 },
     outcomes: { type: [String], default: [] },
     coverMediaId: { type: Schema.Types.ObjectId, ref: "Media" },
@@ -102,5 +104,6 @@ CourseSchema.index({ slug: 1 }, { unique: true });
 CourseSchema.index({ status: 1, sortOrder: 1, createdAt: -1 });
 CourseSchema.index({ createdBy: 1, status: 1 });
 CourseSchema.index({ coverMediaId: 1 }, { sparse: true });
+CourseSchema.index({ richMediaIds: 1 }, { sparse: true });
 
 export const CourseModel = model<ICourse>("Course", CourseSchema);

@@ -28,6 +28,7 @@ export interface ITeacherGradingRequest extends mongoose.Document {
   assignedTeacherId?: Types.ObjectId;
   completedBy?: Types.ObjectId;
   completedAt?: Date;
+  gradingClaimExpiresAt?: Date;
   studentNote?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -50,6 +51,7 @@ const TeacherGradingRequestSchema = new Schema<ITeacherGradingRequest>(
     assignedTeacherId: { type: Schema.Types.ObjectId, ref: "User" },
     completedBy: { type: Schema.Types.ObjectId, ref: "User" },
     completedAt: { type: Date },
+    gradingClaimExpiresAt: { type: Date },
     studentNote: { type: String, trim: true, maxlength: 500 },
   },
   { timestamps: true, versionKey: false }
@@ -66,6 +68,8 @@ TeacherGradingRequestSchema.index(
 );
 TeacherGradingRequestSchema.index({ status: 1, skill: 1, createdAt: 1 });
 TeacherGradingRequestSchema.index({ studentId: 1, createdAt: -1 });
+TeacherGradingRequestSchema.index({ attemptId: 1, createdAt: -1 });
+TeacherGradingRequestSchema.index({ orderId: 1 }, { sparse: true });
 
 export const TeacherGradingRequestModel = model<ITeacherGradingRequest>(
   "TeacherGradingRequest",

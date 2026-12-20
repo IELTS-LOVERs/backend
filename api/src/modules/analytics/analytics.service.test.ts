@@ -353,6 +353,7 @@ describe("getClassAnalytics", () => {
     }
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnThis(),
         lean: vi.fn().mockReturnValue({
           cursor: () => attemptCursor(),
         }),
@@ -433,6 +434,7 @@ describe("getClassAnalytics", () => {
 
     vi.spyOn(AttemptModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnThis(),
         lean: vi.fn().mockReturnValue({
           cursor: () => attemptCursor(),
         }),

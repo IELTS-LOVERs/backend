@@ -46,7 +46,7 @@ export interface ClassSummary {
 
 export interface StudentSummary {
   id: string;
-  email: string;
+  email?: string;
   fullName: string;
   targetBand: number | null;
   phone?: string | null;
@@ -302,14 +302,15 @@ export async function getClassDetail(
     }
   }
   const isGrader = graderScope !== null;
+  const isStudent = role === "student";
+  const rosterFields = isStudent
+    ? "fullName targetBand"
+    : isGrader
+      ? "email fullName classLevelLabel milestoneTests targetBand examDate"
+      : "email fullName phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests targetBand examDate";
 
   const cls = await ClassModel.findById(classId)
-    .populate(
-      "students",
-      isGrader
-        ? "email fullName classLevelLabel milestoneTests targetBand examDate"
-        : "email fullName phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests targetBand examDate"
-    )
+    .populate("students", rosterFields)
     .populate("teacherId", "fullName");
 
   if (!cls) {
@@ -350,9 +351,17 @@ export async function getClassDetail(
   const students = ((cls.students ?? []) as unknown as (PopulatedStudent | null)[])
     .filter((student): student is PopulatedStudent => Boolean(student && student._id))
     .map((student) => {
+      const id = student._id.toString();
+      if (isStudent) {
+        return {
+          id,
+          fullName: student.fullName,
+          targetBand: id === userId ? (student.targetBand ?? null) : null,
+        };
+      }
       const examMeta = computeExamDeadlineMeta(student.examDate);
       return {
-        id: student._id.toString(),
+        id,
         email: student.email,
         fullName: student.fullName,
         targetBand: student.targetBand ?? null,

@@ -1,5 +1,6 @@
 export function normalizeEssayText(raw: string): string {
   return raw
+    .normalize("NFC")
     .replace(/\r\n?/g, "\n")
     .replace(/^[ \t]+$/gm, "")
     .replace(/\n{3,}/g, "\n\n")

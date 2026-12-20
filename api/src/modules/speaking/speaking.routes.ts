@@ -1,5 +1,6 @@
 import { Router } from "express";
 import mongoose, { type Types } from "mongoose";
+import { findNonBandSpeakingAttemptIds } from "../attempts/attempt-band.util.js";
 import { z } from "zod";
 import {
   BadRequestError,
@@ -378,6 +379,11 @@ async function list(actor: Actor, query: z.infer<typeof listQuery>) {
       rollingBandFilter.attemptId = { $nin: hiddenAttemptIds };
     }
   }
+  if (actor.role === "student") {
+    const excluded = await findNonBandSpeakingAttemptIds([new mongoose.Types.ObjectId(actor.id)]);
+    const excludedIds = [...hiddenAttemptIds, ...excluded];
+    if (excludedIds.length) rollingBandFilter.attemptId = { $nin: excludedIds };
+  }
 
   const [rows, total, latest] = await Promise.all([
     SpeakingEvaluationModel.find(filter).sort({ evaluatedAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).lean(),
@@ -496,7 +502,8 @@ router.post("/", authenticate, requireRoles("teacher", "admin"), validate(z.obje
         ...(resolvedClassId ? { classId: resolvedClassId } : {}),
         teacherId: actor.id,
         source: "attempt",
-        countsTowardBand: !isPractice,
+        countsTowardBand:
+          !isPractice && attempt.examPurpose !== "placement" && exam?.purpose !== "placement",
       });
     } catch (err) {
       if ((err as { code?: number })?.code === 11000) {

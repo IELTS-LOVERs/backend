@@ -64,6 +64,7 @@ export const CreateGradingClaimSchema = z.object({
   body: z.object({
     attemptId: z.string().regex(OBJECT_ID_REGEX, "ID bài làm không hợp lệ"),
     kind: z.enum(["writing", "speaking"]).default("writing"),
+    forceTakeOver: z.boolean().optional(),
   }),
 });
 

@@ -693,8 +693,8 @@ export async function deleteMedia(
   }
 
   const [usedByCourse, usedByCourseLesson] = await Promise.all([
-    CourseModel.exists({ coverMediaId: media._id }),
-    CourseLessonModel.exists({ "documents.mediaId": media._id }),
+    CourseModel.exists({ $or: [{ coverMediaId: media._id }, { richMediaIds: media._id }] }),
+    CourseLessonModel.exists({ $or: [{ "documents.mediaId": media._id }, { richMediaIds: media._id }] }),
   ]);
 
   if (usedByCourse || usedByCourseLesson) {
@@ -704,44 +704,32 @@ export async function deleteMedia(
     );
   }
 
-  const [hasCourseDescriptions, hasLessonSummaries] = await Promise.all([
-    CourseModel.exists({ descriptionDoc: { $ne: null } }),
-    CourseLessonModel.exists({ summaryDoc: { $ne: null } }),
+  // Read legacy rich documents until their indexed media references are backfilled.
+  const legacyCourses = {
+    descriptionDoc: { $ne: null },
+    richMediaIds: { $exists: false },
+  };
+  const legacyLessons = {
+    summaryDoc: { $ne: null },
+    richMediaIds: { $exists: false },
+  };
+  const [hasLegacyCourses, hasLegacyLessons] = await Promise.all([
+    CourseModel.exists(legacyCourses),
+    CourseLessonModel.exists(legacyLessons),
   ]);
-
-  if (hasCourseDescriptions) {
-    const coursesWithDocs = (await CourseModel.find({
-      descriptionDoc: { $ne: null },
-    })
-      .select("descriptionDoc")
-      .lean()) as unknown as Array<{ descriptionDoc?: unknown }>;
-    if (
-      coursesWithDocs.some((c) =>
-        collectRichDocMediaIds(c.descriptionDoc).includes(mediaIdStr)
-      )
-    ) {
-      throw new BadRequestError(
-        "MEDIA_IN_USE",
-        "Không thể xóa media đang được sử dụng trong mô tả khóa học."
-      );
+  if (hasLegacyCourses) {
+    for await (const course of CourseModel.find(legacyCourses).select("descriptionDoc").lean().cursor()) {
+      if (collectRichDocMediaIds(course.descriptionDoc).includes(mediaIdStr)) {
+        throw new BadRequestError("MEDIA_IN_USE", "Không thể xóa media đang được sử dụng trong mô tả khóa học.");
+      }
     }
   }
 
-  if (hasLessonSummaries) {
-    const lessonsWithDocs = (await CourseLessonModel.find({
-      summaryDoc: { $ne: null },
-    })
-      .select("summaryDoc")
-      .lean()) as unknown as Array<{ summaryDoc?: unknown }>;
-    if (
-      lessonsWithDocs.some((l) =>
-        collectRichDocMediaIds(l.summaryDoc).includes(mediaIdStr)
-      )
-    ) {
-      throw new BadRequestError(
-        "MEDIA_IN_USE",
-        "Không thể xóa media đang được sử dụng trong tóm tắt bài học."
-      );
+  if (hasLegacyLessons) {
+    for await (const lesson of CourseLessonModel.find(legacyLessons).select("summaryDoc").lean().cursor()) {
+      if (collectRichDocMediaIds(lesson.summaryDoc).includes(mediaIdStr)) {
+        throw new BadRequestError("MEDIA_IN_USE", "Không thể xóa media đang được sử dụng trong tóm tắt bài học.");
+      }
     }
   }
 

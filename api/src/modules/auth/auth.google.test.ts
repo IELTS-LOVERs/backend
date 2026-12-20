@@ -147,7 +147,11 @@ describe("POST /api/auth/google", () => {
     vi.spyOn(UserModel, "findOne")
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(existingUser as never);
-    const updateOneSpy = vi.spyOn(UserModel, "updateOne").mockResolvedValue({ modifiedCount: 1 } as never);
+    const linkSpy = vi.spyOn(UserModel, "findOneAndUpdate").mockImplementationOnce((async () => {
+      existingUser.googleSub = "google-sub-link-1";
+      return existingUser;
+    }) as never);
+    vi.spyOn(UserModel, "updateOne").mockResolvedValue({ modifiedCount: 1 } as never);
 
     const res = await fetch(`${baseUrl}/api/auth/google`, {
       method: "POST",
@@ -165,9 +169,10 @@ describe("POST /api/auth/google", () => {
     expect(decoded.sid).toBeTruthy();
     expect(decoded.sid).not.toBe("device-1-session-id");
     expect(existingUser.activeSessionId).toBe(decoded.sid);
-    expect(updateOneSpy).toHaveBeenCalledWith(
+    expect(linkSpy).toHaveBeenCalledWith(
       expect.objectContaining({ _id: userId }),
-      { $set: { googleSub: "google-sub-link-1" } }
+      { $set: { googleSub: "google-sub-link-1" } },
+      { returnDocument: "after" }
     );
   });
 
@@ -226,7 +231,7 @@ describe("POST /api/auth/google", () => {
     expect(pendBody.data.accessToken).toBeUndefined();
   });
 
-  it("blocks suspended email-matched user BEFORE linking googleSub via UserModel.updateOne", async () => {
+  it("blocks a suspended account before updating its Google identity", async () => {
     setGoogleTokenVerifierForTesting(async () => ({
       sub: "google-sub-susp-link",
       email: "suspended-unlinked@gmail.com",
@@ -242,7 +247,7 @@ describe("POST /api/auth/google", () => {
         status: "suspended",
         googleSub: undefined,
       } as never);
-    const updateOneSpy = vi.spyOn(UserModel, "updateOne");
+    const linkSpy = vi.spyOn(UserModel, "findOneAndUpdate");
 
     const res = await fetch(`${baseUrl}/api/auth/google`, {
       method: "POST",
@@ -253,7 +258,7 @@ describe("POST /api/auth/google", () => {
     expect(res.status).toBe(403);
     const body = (await res.json()) as { error: { code: string } };
     expect(body.error.code).toBe("ACCOUNT_SUSPENDED");
-    expect(updateOneSpy).not.toHaveBeenCalled();
+    expect(linkSpy).not.toHaveBeenCalled();
   });
 
   it("blocks suspended user recovered from 11000 race on UserModel.create", async () => {
@@ -284,5 +289,70 @@ describe("POST /api/auth/google", () => {
     expect(res.status).toBe(403);
     const body = (await res.json()) as { error: { code: string } };
     expect(body.error.code).toBe("ACCOUNT_SUSPENDED");
+  });
+
+  it("SEC-03: returns 403 GOOGLE_ACCOUNT_MISMATCH when findOne({ email }) matches an existing user linked to a different googleSub", async () => {
+    setGoogleTokenVerifierForTesting(async () => ({
+      sub: "google-sub-incoming",
+      email: "linked@gmail.com",
+      emailVerified: true,
+    }));
+
+    vi.spyOn(UserModel, "findOne")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(),
+        email: "linked@gmail.com",
+        role: "student",
+        status: "active",
+        googleSub: "google-sub-original",
+      } as never);
+    const linkSpy = vi.spyOn(UserModel, "findOneAndUpdate");
+    const updateSpy = vi.spyOn(UserModel, "updateOne");
+
+    const res = await fetch(`${baseUrl}/api/auth/google`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken: "fake-google-id-token-12345" }),
+    });
+
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("GOOGLE_ACCOUNT_MISMATCH");
+    expect(linkSpy).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it("SEC-03: returns 403 GOOGLE_ACCOUNT_MISMATCH on 11000 race recovery when email belongs to a different googleSub", async () => {
+    setGoogleTokenVerifierForTesting(async () => ({
+      sub: "google-sub-race-incoming",
+      email: "race-linked@gmail.com",
+      emailVerified: true,
+    }));
+
+    vi.spyOn(UserModel, "findOne")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        _id: new mongoose.Types.ObjectId(),
+        email: "race-linked@gmail.com",
+        role: "student",
+        status: "active",
+        googleSub: "google-sub-race-original",
+      } as never);
+    vi.spyOn(UserModel, "create").mockRejectedValueOnce({ code: 11000 });
+    const linkSpy = vi.spyOn(UserModel, "findOneAndUpdate");
+
+    const res = await fetch(`${baseUrl}/api/auth/google`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken: "fake-google-id-token-12345" }),
+    });
+
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("GOOGLE_ACCOUNT_MISMATCH");
+    expect(linkSpy).not.toHaveBeenCalled();
   });
 });

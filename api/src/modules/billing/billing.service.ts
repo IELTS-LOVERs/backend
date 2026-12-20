@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import mongoose, { type Types } from "mongoose";
 import {
+  AppError,
   BadRequestError,
   ConflictError,
   ForbiddenError,
@@ -14,7 +15,9 @@ import { isAttemptScoreHiddenForStudent } from "../../common/utils/score-visibil
 import { env } from "../../config/env.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
+import type { ICourseEnrollment } from "../courses/course-enrollment.model.js";
 import { ExamModel } from "../exams/exam.model.js";
+import { GradingClaimModel } from "../grading/grading-claim.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { toVnDateKey, vnDayStartUtc } from "../practice/vn-date.util.js";
 import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
@@ -181,8 +184,10 @@ async function activateCourseFallback(params: {
 
   const existing = await enrollmentModel
     .findOne({ userId: params.userId, courseId: params.courseId })
-    .select("_id status")
-    .lean();
+    .select("_id status orderId enrolledAt")
+    .lean() as Pick<ICourseEnrollment, "status" | "orderId" | "enrolledAt"> | null;
+  if (existing?.orderId?.equals(params.orderId) ||
+      (existing?.enrolledAt && existing.enrolledAt > params.paidAt)) return;
 
   await enrollmentModel.findOneAndUpdate(
     { userId: params.userId, courseId: params.courseId },
@@ -223,6 +228,10 @@ export async function createPaymentOrder(
   let planCode: string | undefined;
   let courseId: Types.ObjectId | undefined;
   let targetAttemptId: Types.ObjectId | undefined;
+  let targetSkill: TeacherGradingSkill | undefined;
+  if (body.targetSkill && (!body.targetAttemptId || body.itemType !== "plan")) {
+    throw new BadRequestError("VALIDATION_ERROR", "Cần chọn bài làm khi chỉ định kỹ năng chấm.");
+  }
 
   if (body.itemType === "plan") {
     const normalizedCode = body.itemId.trim().toUpperCase();
@@ -278,7 +287,7 @@ export async function createPaymentOrder(
         );
       }
 
-      const gradableSkill = await detectGradableSkillForAttempt(attempt);
+      const gradableSkill = await detectGradableSkillForAttempt(attempt, body.targetSkill);
       if (!gradableSkill) {
         throw new BadRequestError(
           "TEACHER_GRADING_NOT_ELIGIBLE",
@@ -310,6 +319,7 @@ export async function createPaymentOrder(
       }
 
       targetAttemptId = new mongoose.Types.ObjectId(body.targetAttemptId);
+      targetSkill = gradableSkill;
     }
   } else {
     const resolved = registeredCourseOrderResolver
@@ -345,6 +355,7 @@ export async function createPaymentOrder(
         ...(planCode ? { planCode } : {}),
         ...(courseId ? { courseId } : {}),
         ...(targetAttemptId ? { targetAttemptId } : {}),
+        ...(targetSkill ? { targetSkill } : {}),
         amountVnd,
         status: "pending",
         qrImageUrl,
@@ -485,7 +496,7 @@ async function detectGradableSkillForAttempt(attempt: {
   skills?: string[];
   resultDetails?: Array<{ skill?: string; groupType?: string }>;
   examId?: Types.ObjectId | unknown;
-} | null): Promise<TeacherGradingSkill | null> {
+} | null, preferred?: TeacherGradingSkill): Promise<TeacherGradingSkill | null> {
   const hasSpeaking = Boolean(
     attempt?.skills?.includes("speaking") ||
       attempt?.resultDetails?.some(
@@ -499,8 +510,11 @@ async function detectGradableSkillForAttempt(attempt: {
       )
   );
 
-  if (hasSpeaking && !hasWriting) return "speaking";
-  if (hasWriting) return "writing";
+  if (hasWriting || hasSpeaking) {
+    if (preferred === "speaking") return hasSpeaking ? preferred : null;
+    if (preferred === "writing") return hasWriting ? preferred : null;
+    return hasWriting ? "writing" : "speaking";
+  }
 
   if (attempt?.examId) {
     const exam = (await ExamModel.findById(attempt.examId)
@@ -512,6 +526,8 @@ async function detectGradableSkillForAttempt(attempt: {
     const examHasWriting = Boolean(
       exam?.sections?.some((s) => s.skill === "writing")
     );
+    if (preferred === "speaking") return examHasSpeaking ? preferred : null;
+    if (preferred === "writing") return examHasWriting ? preferred : null;
     if (examHasSpeaking && !examHasWriting) return "speaking";
     if (examHasWriting) return "writing";
   }
@@ -537,7 +553,7 @@ export async function activateSubscriptionForUser(params: {
   grantedBy?: Types.ObjectId;
   note?: string;
   now?: Date;
-}): Promise<{ endAt: Date | null }> {
+}, retries = 5): Promise<{ endAt: Date | null }> {
   const userObjId =
     typeof params.userId === "string"
       ? new mongoose.Types.ObjectId(params.userId)
@@ -545,6 +561,9 @@ export async function activateSubscriptionForUser(params: {
   const now = params.now ?? new Date();
 
   const existingSub = await SubscriptionModel.findOne({ userId: userObjId });
+  const orderAlreadyGranted = params.orderId && existingSub?.history?.some(
+    (entry) => entry.orderId?.toString() === params.orderId?.toString()
+  );
   const isExistingLifetime =
     existingSub?.status === "active" && existingSub.endAt === null;
 
@@ -554,7 +573,9 @@ export async function activateSubscriptionForUser(params: {
     existingSub.endAt.getTime() > now.getTime()
       ? existingSub.endAt
       : now;
-  const newEndAt: Date | null = isExistingLifetime
+  const newEndAt: Date | null = orderAlreadyGranted && existingSub
+    ? existingSub.endAt
+    : isExistingLifetime
     ? null
     : addDays(existingEnd, params.durationDays);
   const action =
@@ -565,8 +586,12 @@ export async function activateSubscriptionForUser(params: {
         ? "renewed"
         : "activated";
 
-  await SubscriptionModel.findOneAndUpdate(
-    { userId: userObjId },
+  if (!orderAlreadyGranted) {
+    const granted = await SubscriptionModel.findOneAndUpdate(
+    {
+      userId: userObjId,
+      ...(params.orderId && existingSub?.updatedAt ? { updatedAt: existingSub.updatedAt } : {}),
+    },
     {
       $set: {
         planCode: isExistingLifetime ? existingSub.planCode : params.planCode,
@@ -588,8 +613,16 @@ export async function activateSubscriptionForUser(params: {
         },
       },
     },
-    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
-  );
+    { upsert: !params.orderId || !existingSub, returnDocument: "after", setDefaultsOnInsert: true }
+    ).catch((error: unknown) => {
+      if (params.orderId && isDuplicateKeyError(error)) return null;
+      throw error;
+    });
+    if (!granted && params.orderId) {
+      if (retries === 0) throw new Error("Subscription was updated concurrently");
+      return activateSubscriptionForUser(params, retries - 1);
+    }
+  }
 
   await UserModel.updateOne(
     { _id: userObjId },
@@ -616,6 +649,7 @@ export async function applyPaidOrderSideEffects(
     | "planCode"
     | "courseId"
     | "targetAttemptId"
+    | "targetSkill"
     | "paidAt"
   >
 ): Promise<void> {
@@ -628,13 +662,16 @@ export async function applyPaidOrderSideEffects(
 
     if (plan?.type === "grading_pack") {
       const credits = plan.gradingCredits ?? 1;
-      await UserModel.updateOne(
-        { _id: order.userId },
-        { $inc: { gradingCredits: credits } }
+      const creditUpdate = await UserModel.updateOne(
+        { _id: order.userId, creditedGradingOrderIds: { $ne: order._id } },
+        {
+          $inc: { gradingCredits: credits },
+          $addToSet: { creditedGradingOrderIds: order._id },
+        }
       );
       invalidateAuthUserCache(userIdStr);
 
-      void notifyUser({
+      if (creditUpdate.modifiedCount) void notifyUser({
         userId: order.userId,
         type: "billing_paid",
         title: "Thanh toán lượt chấm bài thành công",
@@ -645,16 +682,16 @@ export async function applyPaidOrderSideEffects(
 
       if (order.targetAttemptId) {
         try {
-          const skill = await resolveSkillForAttempt(order.targetAttemptId);
-          await createTeacherGradingRequest(
-            userIdStr,
-            {
-              attemptId: order.targetAttemptId.toString(),
-              skill,
-            },
-            { source: "order", orderId: order._id }
-          );
+          if (!await TeacherGradingRequestModel.exists({ orderId: order._id })) {
+            const skill = order.targetSkill ?? await resolveSkillForAttempt(order.targetAttemptId);
+            await createTeacherGradingRequest(
+              userIdStr,
+              { attemptId: order.targetAttemptId.toString(), skill },
+              { source: "order", orderId: order._id }
+            );
+          }
         } catch (err) {
+          if (!(err instanceof AppError) || err.statusCode >= 500) throw err;
           logger.warn("billing.auto_grading_request_skipped", {
             orderCode: order.orderCode,
             attemptId: order.targetAttemptId.toString(),
@@ -716,6 +753,17 @@ export async function applyPaidOrderSideEffects(
   }
 }
 
+// Older orders have no pending flag and may already have delivered their benefits.
+export async function fulfillPaidOrder(order: IPaymentOrder): Promise<void> {
+  await applyPaidOrderSideEffects(order);
+  if (order.fulfillmentPending) {
+    await PaymentOrderModel.updateOne(
+      { _id: order._id, status: "paid", fulfillmentPending: true },
+      { $unset: { fulfillmentPending: 1 } }
+    );
+  }
+}
+
 export async function confirmOrderManually(
   orderCode: string,
   adminId: string,
@@ -727,6 +775,10 @@ export async function confirmOrderManually(
     throw new BadRequestError("ORDER_NOT_FOUND", "Không tìm thấy đơn thanh toán.");
   }
   if (existing.status === "paid") {
+    if (existing.fulfillmentPending) {
+      await fulfillPaidOrder(existing);
+      return existing;
+    }
     throw new ConflictError("ORDER_ALREADY_PAID", "Đơn hàng này đã được thanh toán.");
   }
   if (existing.status === "cancelled") {
@@ -745,6 +797,7 @@ export async function confirmOrderManually(
     {
       $set: {
         status: "paid",
+        fulfillmentPending: true,
         paidAt,
         paidSource: "admin" satisfies PaymentPaidSource,
         confirmedBy: new mongoose.Types.ObjectId(adminId),
@@ -758,7 +811,7 @@ export async function confirmOrderManually(
     throw new ConflictError("ORDER_ALREADY_PAID", "Đơn hàng đã được xử lý trước đó.");
   }
 
-  await applyPaidOrderSideEffects(updated);
+  await fulfillPaidOrder(updated);
   logger.info("billing.admin_order_confirmed", {
     orderCode: updated.orderCode,
     amountVnd: updated.amountVnd,
@@ -948,6 +1001,64 @@ export async function grantProToUserOrClass(
   const adminObjId = OBJECT_ID_REGEX.test(adminId)
     ? new mongoose.Types.ObjectId(adminId)
     : undefined;
+
+  if (body.classId && users.length) {
+    const userIds = users.map((user) => user._id);
+    const subscriptions = await SubscriptionModel.find({ userId: { $in: userIds } }).lean();
+    const subscriptionsByUser = new Map(subscriptions.map((sub) => [String(sub.userId), sub]));
+    const subscriptionWrites: Parameters<typeof SubscriptionModel.bulkWrite>[0] = [];
+    const userWrites: Parameters<typeof UserModel.bulkWrite>[0] = [];
+    for (const user of users) {
+      const previous = subscriptionsByUser.get(String(user._id));
+      const active = previous?.status === "active" &&
+        (previous.endAt === null || Number(previous.endAt) > Number(now));
+      const trial = body.mode === "trial";
+      const lifetime = body.mode === "lifetime";
+      const days = trial ? body.trialDays ?? 7 : lifetime ? null : body.durationDays ?? 30;
+      const planCode = trial ? "PRO_TRIAL" : lifetime ? "PRO_LIFETIME" : "ADMIN_GRANT";
+      const source = trial ? "trial" as const : "admin_grant" as const;
+      const preserve = active && (trial ? previous.source !== "trial" : !lifetime && previous.endAt === null);
+      const base = trial
+        ? user.proTrialEndsAt
+        : active ? previous.endAt : null;
+      const endAt = days === null ? null : addDays(base && base > now ? base : now, days);
+      const nextEndAt = preserve ? previous.endAt : endAt;
+      const activeFields = preserve ? {} : {
+        planCode, source, status: "active" as const, endAt: nextEndAt,
+        startedAt: trial || lifetime ? now : previous?.startedAt ?? now,
+      };
+      subscriptionWrites.push({
+        updateOne: {
+          filter: { userId: user._id },
+          update: {
+            $set: activeFields,
+            $push: { history: {
+              action: trial ? "trial_grant" : "admin_grant", source, planCode,
+              ...(adminObjId ? { grantedBy: adminObjId } : {}),
+              ...(body.note ? { note: body.note } : {}),
+              daysDelta: days, at: now,
+            } },
+          },
+          upsert: !preserve,
+        },
+      });
+      userWrites.push({
+        updateOne: {
+          filter: { _id: user._id },
+          update: { $set: trial
+            ? { proTrialEndsAt: endAt }
+            : { accountTier: "premium", proExpiresAt: nextEndAt } },
+        },
+      });
+    }
+    await SubscriptionModel.bulkWrite(subscriptionWrites);
+    await UserModel.bulkWrite(userWrites);
+    for (const id of userIds) invalidateAuthUserCache(id.toString());
+    logger.info("billing.admin_grant_pro", {
+      mode: body.mode, grantedCount: userIds.length, grantedBy: adminId, classId: body.classId,
+    });
+    return { grantedCount: userIds.length, userIds: userIds.map(String), mode: body.mode };
+  }
 
   for (const user of users) {
     const uid = user._id.toString();
@@ -1207,11 +1318,24 @@ export async function cancelTeacherGradingRequest(
   studentId: string
 ) {
   const studentObjId = new mongoose.Types.ObjectId(studentId);
+  const filter = {
+    _id: new mongoose.Types.ObjectId(requestId),
+    studentId: studentObjId,
+    status: { $in: ["pending_assignment", "queued"] as const },
+  };
+  const request = await TeacherGradingRequestModel.findOne(filter).select("attemptId skill").lean();
+  const now = new Date();
+  if (request && await GradingClaimModel.exists({
+    attemptId: request.attemptId,
+    kind: request.skill,
+    expiresAt: { $gt: now },
+  })) {
+    throw new BadRequestError("ORDER_CANCEL_FORBIDDEN", "Giáo viên đang chấm bài này nên yêu cầu chưa thể hủy.");
+  }
   const cancelled = await TeacherGradingRequestModel.findOneAndUpdate(
     {
-      _id: new mongoose.Types.ObjectId(requestId),
-      studentId: studentObjId,
-      status: { $in: ["pending_assignment", "queued"] },
+      ...filter,
+      $or: [{ gradingClaimExpiresAt: null }, { gradingClaimExpiresAt: { $lte: now } }],
     },
     { $set: { status: "cancelled" } },
     { returnDocument: "after" }

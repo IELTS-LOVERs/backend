@@ -68,9 +68,10 @@ function findNormalizedStartIndex(indexMap: number[], minCursor: number): number
 
 export function locateQuoteOffsets(
   normalizedEssay: string,
-  quote: string,
+  rawQuote: string,
   minCursor = 0
 ): QuoteLocationResult {
+  const quote = rawQuote.normalize("NFC");
   if (!normalizedEssay || !quote || !quote.trim()) {
     return { start: null, end: null, unlocated: true };
   }

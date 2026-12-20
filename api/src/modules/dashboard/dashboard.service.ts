@@ -2,6 +2,7 @@ import mongoose, { type Types } from "mongoose";
 import { getTeacherAttemptScope } from "../../common/utils/attempt-access.util.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { AttemptModel, OUTCOME_EXCLUDED_REVIEW_STATUSES } from "../attempts/attempt.model.js";
+import { mockBandEligibilityStages } from "../attempts/attempt-band.util.js";
 import {
   maskHiddenAttemptFields,
   resolveHiddenAssignmentIdsForStudent,
@@ -131,6 +132,7 @@ export async function getStudentDashboard(
             $or: [{ examKind: "mock" }, { examKind: { $exists: false } }],
           },
         },
+        ...mockBandEligibilityStages,
         {
           $group: {
             _id: null,
@@ -259,6 +261,7 @@ async function getDashboardSubmissionSummary(
   const [scoreAggResult, rawRecentSubmissions, intelligence] = await Promise.all([
     AttemptModel.aggregate<{ _id: null; averageBand: number | null }>([
       { $match: { $and: avgAndClauses } },
+      ...mockBandEligibilityStages,
       { $group: { _id: null, averageBand: { $avg: "$scores.overallBand" } } },
     ]),
     AttemptModel.find(recentFilter)

@@ -7,6 +7,7 @@ import { env } from "../../config/env.js";
 import { minioClient } from "../../config/minio.js";
 import { signAccessToken } from "../auth/auth.service.js";
 import { UserModel, type IUser } from "../users/user.model.js";
+import { AiWritingFeedbackModel } from "../ai-feedback/ai-writing-feedback.model.js";
 import { AiJobModel } from "./ai-job.model.js";
 import { AiQuotaCounterModel } from "./ai-quota-counter.model.js";
 import { AiSettingsModel, type IAiSettings } from "./ai-settings.model.js";
@@ -455,6 +456,37 @@ describe("ai-gateway routes", () => {
       expect(cancelOk.status).toBe(200);
       const cancelJson = (await cancelOk.json()) as { data: { status: string } };
       expect(cancelJson.data.status).toBe("cancelled");
+
+      // Cancel with targetRef syncs target feedback document to failed (AI-SPK-04)
+      const targetAttemptId = new mongoose.Types.ObjectId();
+      const targetSyncSpy = vi
+        .spyOn(AiWritingFeedbackModel, "updateOne")
+        .mockResolvedValueOnce({ acknowledged: true } as never);
+      vi.spyOn(AiJobModel, "findById").mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({ _id: jobId, status: "running" }),
+      } as never);
+      vi.spyOn(AiJobModel, "findOneAndUpdate").mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValue({
+          _id: jobId,
+          type: "writing_feedback",
+          status: "cancelled",
+          requestedBy: new mongoose.Types.ObjectId(),
+          targetRef: { kind: "attempt", id: targetAttemptId },
+          attempts: 1,
+          progress: 0,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+      } as never);
+      const cancelWithTarget = await fetch(`${baseUrl}/api/admin/ai/jobs/${jobId.toString()}/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      expect(cancelWithTarget.status).toBe(200);
+      expect(targetSyncSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ attemptId: targetAttemptId }),
+        expect.objectContaining({ $set: expect.objectContaining({ status: "failed", jobId }) })
+      );
 
       for (const terminalStatus of ["succeeded", "failed", "cancelled"] as const) {
         vi.spyOn(AiJobModel, "findById").mockReturnValueOnce({

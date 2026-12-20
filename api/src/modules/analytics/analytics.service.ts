@@ -8,7 +8,9 @@ import { isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
 import { resolveGraderScope } from "../../common/utils/grader-scope.util.js";
 import { canStaffViewStudent } from "../../common/utils/student-access.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
+import { shouldHideEntranceMilestoneForStudent } from "../../common/utils/score-visibility.util.js";
 import { buildResultDetails } from "../attempts/attempt-grading.js";
+import { countsTowardMockBand } from "../attempts/attempt-band.util.js";
 import { resolveHiddenAssignmentIdsForStudent } from "../attempts/attempt-visibility.util.js";
 import { resolveHiddenPlacementAttemptIdsForStudent } from "../placement/placement-result.model.js";
 import {
@@ -540,7 +542,8 @@ export async function getClassAnalytics(
     status: { $in: ["submitted", "expired"] },
     "antiCheatReview.status": { $nin: OUTCOME_EXCLUDED_REVIEW_STATUSES },
   })
-    .select("_id studentId assignmentId status submittedAt isLateSubmission examKind scoringMode totalPoints scores resultDetails")
+    .select("_id studentId examId assignmentId status submittedAt isLateSubmission examKind examPurpose scoringMode totalPoints scores resultDetails")
+    .populate("examId", "kind purpose scoringMode")
     .lean()
     .cursor() as AsyncIterable<ClassLearningAttempt>;
 
@@ -565,7 +568,7 @@ export async function getClassAnalytics(
       scoreMap.set(sId, acc);
     }
     acc.attempts += 1;
-    if (attempt.examKind === "practice" || attempt.scoringMode === "raw") continue;
+    if (!countsTowardMockBand(attempt)) continue;
     if (acc.listening.count < 3) addBandToAccumulator(acc.listening, attempt.scores?.listeningBand);
     if (acc.reading.count < 3) addBandToAccumulator(acc.reading, attempt.scores?.readingBand);
     if (acc.writing.count < 3) addBandToAccumulator(acc.writing, attempt.scores?.writingBand);
@@ -648,12 +651,15 @@ export async function getStudentProgress(
 
   const isGrader =
     currentUser.role === "teacher" && currentUser.teacherMode === "grader";
+  const isStudent = currentUser.role === "student";
+  const canViewInternalTracking = !isGrader && !isStudent;
 
   const student = (await UserModel.findById(studentId)
     .select(
       isGrader
         ? "fullName email role targetBand examDate classLevelLabel milestoneTests"
-        : "fullName email role targetBand examDate phone parentPhone classLevelLabel tuitionFee academicNotes milestoneTests"
+        : "fullName email role targetBand examDate phone parentPhone classLevelLabel milestoneTests" +
+          (canViewInternalTracking ? " tuitionFee academicNotes" : "")
     )
     .lean()) as {
     _id: Types.ObjectId;
@@ -802,6 +808,7 @@ export async function getStudentProgress(
 
   const latest = emptySkillAverages();
   for (let index = points.length - 1; index >= 0; index -= 1) {
+    if (!countsTowardMockBand(attempts[index])) continue;
     const point = points[index];
     if (latest.listening === null && point.listening !== null) latest.listening = point.listening;
     if (latest.reading === null && point.reading !== null) latest.reading = point.reading;
@@ -810,6 +817,9 @@ export async function getStudentProgress(
   }
 
   const examMeta = computeExamDeadlineMeta(student.examDate);
+  const milestones = serializeMilestoneTests(student.milestoneTests);
+  const hideEntrance = isStudent && milestones.some((entry) => entry.milestoneKey === "entrance") &&
+    await shouldHideEntranceMilestoneForStudent(studentId);
 
   return {
     studentId,
@@ -826,9 +836,9 @@ export async function getStudentProgress(
       examDate: student.examDate ?? null,
       daysToExam: examMeta.daysToExam,
       isExamWithinTwoMonths: examMeta.isExamWithinTwoMonths,
-      tuitionFee: isGrader ? null : (student.tuitionFee ?? null),
-      academicNotes: isGrader ? null : (student.academicNotes ?? null),
-      milestoneTests: serializeMilestoneTests(student.milestoneTests),
+      tuitionFee: canViewInternalTracking ? (student.tuitionFee ?? null) : null,
+      academicNotes: canViewInternalTracking ? (student.academicNotes ?? null) : null,
+      milestoneTests: hideEntrance ? milestones.filter((entry) => entry.milestoneKey !== "entrance") : milestones,
     },
     latest,
     points,

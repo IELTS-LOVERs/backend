@@ -1,3 +1,4 @@
+import { resolveLessonSteps } from "../lesson/resolve-lesson-steps.js";
 import mongoose, { type Types } from "mongoose";
 import {
   BadRequestError,
@@ -12,7 +13,6 @@ import { resolveBannerUrl } from "../../common/utils/banner-url.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
 import { countExamPoints } from "../../common/utils/exam-points.util.js";
 import {
-  computeLessonSteps,
   hasRichContent,
 } from "../../common/utils/lesson-steps.util.js";
 import { logger } from "../../common/utils/logger.js";
@@ -216,6 +216,9 @@ export function applyExamMetadataFields(
   data: UpdateExamMetadataBody | UpdateExamBody,
   resolved: ApplyExamMetadataResolved
 ): void {
+  if (resolved.nextKind === "practice" && (data.purpose ?? exam.purpose) === "placement") {
+    throw new BadRequestError("VALIDATION_ERROR", "Đề kiểm tra đầu vào không thể có loại bài luyện tập.");
+  }
   if (resolved.kindChanged) exam.kind = resolved.nextKind;
   if (data.purpose !== undefined) exam.purpose = data.purpose;
   if (data.discussionEnabled !== undefined) exam.discussionEnabled = data.discussionEnabled;
@@ -1215,7 +1218,7 @@ export async function updateLesson(
 
   await exam.save();
 
-  const steps = computeLessonSteps(exam, {
+  const steps = await resolveLessonSteps(exam, {
     hasExplanations: examHasExplanations(exam),
   });
 

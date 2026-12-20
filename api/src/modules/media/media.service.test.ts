@@ -1002,7 +1002,7 @@ describe("deleteMedia", () => {
     vi.spyOn(CourseLessonModel, "exists").mockResolvedValue(null);
     vi.spyOn(CourseModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValueOnce([
+        lean: vi.fn().mockReturnValueOnce({ cursor: () => [
           {
             _id: new mongoose.Types.ObjectId(),
             descriptionDoc: {
@@ -1020,7 +1020,7 @@ describe("deleteMedia", () => {
               ],
             },
           },
-        ]),
+        ] }),
       }),
     } as never);
     const removeSpy = vi.spyOn(minioClient, "removeObject");
@@ -1044,7 +1044,7 @@ describe("deleteMedia", () => {
       .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() }); // summaryDoc != null
     vi.spyOn(CourseLessonModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValueOnce([
+        lean: vi.fn().mockReturnValueOnce({ cursor: () => [
           {
             _id: new mongoose.Types.ObjectId(),
             summaryDoc: {
@@ -1052,7 +1052,7 @@ describe("deleteMedia", () => {
               content: [{ type: "image", attrs: { mediaId } }],
             },
           },
-        ]),
+        ] }),
       }),
     } as never);
 
@@ -1077,7 +1077,7 @@ describe("deleteMedia", () => {
       .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId() });
     vi.spyOn(CourseModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValueOnce([
+        lean: vi.fn().mockReturnValueOnce({ cursor: () => [
           {
             _id: new mongoose.Types.ObjectId(),
             descriptionDoc: {
@@ -1085,12 +1085,12 @@ describe("deleteMedia", () => {
               content: [{ type: "image", attrs: { mediaId: otherMediaId } }],
             },
           },
-        ]),
+        ] }),
       }),
     } as never);
     vi.spyOn(CourseLessonModel, "find").mockReturnValueOnce({
       select: vi.fn().mockReturnValueOnce({
-        lean: vi.fn().mockResolvedValueOnce([
+        lean: vi.fn().mockReturnValueOnce({ cursor: () => [
           {
             _id: new mongoose.Types.ObjectId(),
             summaryDoc: {
@@ -1098,7 +1098,7 @@ describe("deleteMedia", () => {
               content: [{ type: "image", attrs: { mediaId: otherMediaId } }],
             },
           },
-        ]),
+        ] }),
       }),
     } as never);
     vi.spyOn(minioClient, "removeObject").mockResolvedValueOnce(undefined as never);

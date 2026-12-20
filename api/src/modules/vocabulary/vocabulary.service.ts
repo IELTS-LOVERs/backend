@@ -55,6 +55,7 @@ import type {
 const NEW_CARDS_PER_DAY = 10;
 const REVIEW_FUTURE_TOLERANCE_MS = 5 * 60_000;
 const REVIEW_PAST_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+const REVIEW_REPEAT_WINDOW_MS = 400;
 
 export interface VocabularyActor {
   id: string;
@@ -125,6 +126,7 @@ type VocabDocLike = Pick<
   | "note"
   | "sources"
   | "srs"
+  | "lastClientReviewedAt"
   | "status"
   | "archivedAt"
   | "createdAt"
@@ -708,17 +710,15 @@ export async function getVocabularyStats(
         archivedAt: null,
         status: "learning",
       }),
-      VocabularyReviewLogModel.find({ userId: userObjectId })
-        .select("reviewedAt")
-        .lean() as unknown as Promise<Array<{ reviewedAt: Date }>>,
+      VocabularyReviewLogModel.aggregate<{ _id: string }>([
+        { $match: { userId: userObjectId, reviewedAt: { $lte: vnDayEnd } } },
+        { $group: { _id: { $dateToString: {
+          format: "%Y-%m-%d", date: "$reviewedAt", timezone: "Asia/Ho_Chi_Minh",
+        } } } },
+      ]),
     ]);
 
-  const activeDays = new Set<string>();
-  for (const log of reviewLogs) {
-    if (log.reviewedAt) {
-      activeDays.add(toVnDateKey(new Date(log.reviewedAt)));
-    }
-  }
+  const activeDays = new Set(reviewLogs.map((day) => day._id));
 
   let streakDays = 0;
   let cursor: string | null = null;
@@ -881,10 +881,11 @@ export async function reviewVocabulary(
   const userObjectId = new mongoose.Types.ObjectId(userId);
   const vocabObjectId = new mongoose.Types.ObjectId(vocabId);
 
-  const vocab = (await UserVocabularyModel.findOne({
+  const vocabFilter = {
     _id: vocabObjectId,
     userId: userObjectId,
-  }).lean()) as VocabDocLike | null;
+  };
+  const vocab = (await UserVocabularyModel.findOne(vocabFilter).lean()) as VocabDocLike | null;
 
   if (!vocab) {
     throw new NotFoundError("Từ vựng không tồn tại.");
@@ -895,21 +896,17 @@ export async function reviewVocabulary(
     clientReviewId: body.clientReviewId,
   }).lean();
 
-  if (existingLog) {
-    const currentSrs: SrsState = {
-      repetitions: vocab.srs.repetitions,
-      interval: vocab.srs.interval,
-      easeFactor: vocab.srs.easeFactor,
-      nextReviewAt: new Date(vocab.srs.nextReviewAt),
-      lastReviewedAt: vocab.srs.lastReviewedAt
-        ? new Date(vocab.srs.lastReviewedAt)
-        : null,
-      lapses: vocab.srs.lapses,
-    };
+  const reviewResponse = async (doc: VocabDocLike) => {
+    const item = await serializeOne(doc);
     return {
-      item: await serializeOne(vocab),
-      nextIntervals: previewNextIntervals(currentSrs, now),
+      item,
+      nextIntervals: previewNextIntervals(item.srs, now),
     };
+  };
+  const duplicateStep = vocab.lastClientReviewedAt != null &&
+    Math.abs(clientReviewedAt.getTime() - vocab.lastClientReviewedAt.getTime()) < REVIEW_REPEAT_WINDOW_MS;
+  if (existingLog || duplicateStep) {
+    return reviewResponse(vocab);
   }
 
   const currentSrs: SrsState = {
@@ -948,46 +945,34 @@ export async function reviewVocabulary(
     });
   } catch (err) {
     if (isMongoDuplicateError(err)) {
-      const latest = (await UserVocabularyModel.findOne({
-        _id: vocabObjectId,
-        userId: userObjectId,
-      }).lean()) as VocabDocLike | null;
-      const target = latest ?? vocab;
-      const targetSrs: SrsState = {
-        repetitions: target.srs.repetitions,
-        interval: target.srs.interval,
-        easeFactor: target.srs.easeFactor,
-        nextReviewAt: new Date(target.srs.nextReviewAt),
-        lastReviewedAt: target.srs.lastReviewedAt
-          ? new Date(target.srs.lastReviewedAt)
-          : null,
-        lapses: target.srs.lapses,
-      };
-      return {
-        item: await serializeOne(target),
-        nextIntervals: previewNextIntervals(targetSrs, now),
-      };
+      const latest = (await UserVocabularyModel.findOne(vocabFilter).lean()) as VocabDocLike | null;
+      return reviewResponse(latest ?? vocab);
     }
     throw err;
   }
 
   const updated = (await UserVocabularyModel.findOneAndUpdate(
-    { _id: vocabObjectId, userId: userObjectId },
+    {
+      ...vocabFilter,
+      "srs.lastReviewedAt": currentSrs.lastReviewedAt,
+      lastClientReviewedAt: vocab.lastClientReviewedAt ?? null,
+    },
     {
       $set: {
         srs: nextSrs,
         status: nextStatus,
+        lastClientReviewedAt: clientReviewedAt,
       },
     },
     { returnDocument: "after" }
   ).lean()) as VocabDocLike | null;
 
-  const finalDoc = updated ?? { ...vocab, srs: nextSrs, status: nextStatus };
+  if (updated) return reviewResponse(updated);
 
-  return {
-    item: await serializeOne(finalDoc),
-    nextIntervals: previewNextIntervals(nextSrs, now),
-  };
+  // A concurrent review won the compare-and-set. Remove the unused log entry.
+  await VocabularyReviewLogModel.deleteOne({ userId: userObjectId, clientReviewId: body.clientReviewId });
+  const latest = (await UserVocabularyModel.findOne(vocabFilter).lean()) as VocabDocLike | null;
+  return reviewResponse(latest ?? vocab);
 }
 
 export async function updateVocabulary(

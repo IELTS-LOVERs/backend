@@ -12,6 +12,8 @@ import {
   compareExamTitles,
   mapSections,
   normalizeBannerUrl,
+  serializePostSubmissionResources,
+  serializeLessonContent,
   serializeQuestionGroup,
   toStoredBannerUrl,
 } from "./exam.mapper.js";
@@ -19,6 +21,22 @@ import type { IExam, IQuestionGroup } from "./exam.model.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+it("retains both the external solution link and the uploaded resource", () => {
+  const id = new mongoose.Types.ObjectId();
+  const result = serializePostSubmissionResources({
+    solutionDocumentMediaId: id, solutionDocumentUrl: "https://external.example/notes"
+  }, new Map([[id.toString(), "/file"]]));
+  expect(result?.solutionDocumentUrl).toBe("https://external.example/notes");
+});
+
+it("serializes auxiliary exercise groups with their image preview", () => {
+  const group = { _id: new mongoose.Types.ObjectId(), groupType: "form_completion",
+    config: { imageMediaId: new mongoose.Types.ObjectId().toString() }, questions: [] } as unknown as IQuestionGroup;
+  const imageId = String(group.config?.imageMediaId);
+  const data = serializeLessonContent({ preVocabulary: { cards: [], warmupGroups: [group] } }, new Map([[imageId, "/image"]]));
+  expect(data?.preVocabulary?.warmupGroups?.[0]).toMatchObject({ id: group._id.toString(), media: [{ url: "/image" }] });
 });
 
 describe("mapSections", () => {

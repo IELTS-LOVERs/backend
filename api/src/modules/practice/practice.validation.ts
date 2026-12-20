@@ -88,6 +88,7 @@ export const HeatmapQuerySchema = z.object({
     studentId: z.string().optional(),
     from: z.iso.date().optional(),
     to: z.iso.date().optional(),
+    days: z.coerce.number().int().min(1).max(366).optional(),
     // Backward compatibility aliases
     startDate: z.iso.date().optional(),
     endDate: z.iso.date().optional(),

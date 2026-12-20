@@ -167,10 +167,10 @@ export async function resolveHiddenPlacementAttemptIdsForStudent(
       .lean(),
     PlacementInvitationModel.find({
       studentId: studentObjId,
-      showScoreAfterSubmit: false,
+      $or: [{ showScoreAfterSubmit: false }, { status: "revoked" }],
       attemptId: { $ne: null },
     })
-      .select("attemptId showScoreAfterSubmit")
+      .select("attemptId showScoreAfterSubmit status")
       .lean(),
   ]);
 
@@ -181,7 +181,7 @@ export async function resolveHiddenPlacementAttemptIdsForStudent(
     }
   }
   for (const inv of hiddenInvitations ?? []) {
-    if (inv.showScoreAfterSubmit === false && inv.attemptId) {
+    if ((inv.showScoreAfterSubmit === false || inv.status === "revoked") && inv.attemptId) {
       ids.add(inv.attemptId.toString());
     }
   }

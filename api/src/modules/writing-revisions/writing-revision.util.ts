@@ -329,7 +329,7 @@ export function assertRevisionInvariants(input: {
   const validDoc = validateSuggestDocStructure(input.docJson);
 
   const strippedNormalized = normalizeEssayText(stripInserted(validDoc));
-  if (strippedNormalized !== input.baseText) {
+  if (strippedNormalized !== input.baseText.normalize("NFC")) {
     throw new BadRequestError(
       "VALIDATION_ERROR",
       "Bản gốc sau khi loại bỏ phần chèn (stripInserted) không khớp với baseText."

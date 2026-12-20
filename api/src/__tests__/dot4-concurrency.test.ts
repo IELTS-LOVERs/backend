@@ -16,6 +16,7 @@ import { app } from "../app.js";
 import { invalidateAuthUserCache } from "../common/middlewares/auth.middleware.js";
 import { env } from "../config/env.js";
 import { AiJobModel, type IAiJob } from "../modules/ai-gateway/ai-job.model.js";
+import { AiWritingFeedbackModel } from "../modules/ai-feedback/ai-writing-feedback.model.js";
 import { AiJobWorker } from "../modules/ai-gateway/ai-job.worker.js";
 import { AiQuotaCounterModel } from "../modules/ai-gateway/ai-quota-counter.model.js";
 import { AiQuotaService } from "../modules/ai-gateway/ai-quota.service.js";
@@ -296,19 +297,43 @@ describe("Đợt 4 Backend Concurrency & Load Probes (Phase 12 Hardening)", () =
           return { ...candidate } as never;
         }
 
-        // Transition running -> succeeded | failed | queued
+        // Transition running -> succeeded | failed | queued | lease renewal
         const idStr = String(filter._id);
         const doc = jobs.get(idStr);
-        if (!doc || (filter.status && doc.status !== filter.status)) {
+        if (
+          !doc ||
+          (filter.status && doc.status !== filter.status) ||
+          (filter.attempts !== undefined && doc.attempts !== filter.attempts)
+        ) {
+          return null;
+        }
+        const lockedUntilGte = (filter.lockedUntil as { $gte?: Date } | undefined)?.$gte;
+        if (
+          lockedUntilGte &&
+          (!doc.lockedUntil || doc.lockedUntil.getTime() < lockedUntilGte.getTime())
+        ) {
           return null;
         }
         const setFields = (update.$set ?? {}) as Partial<IAiJob>;
         Object.assign(doc, setFields);
+        const maxFields = (update.$max ?? {}) as { lockedUntil?: Date };
+        if (maxFields.lockedUntil) {
+          doc.lockedUntil =
+            !doc.lockedUntil || maxFields.lockedUntil.getTime() > doc.lockedUntil.getTime()
+              ? maxFields.lockedUntil
+              : doc.lockedUntil;
+        }
         if ((update.$unset as Record<string, unknown> | undefined)?.lockedUntil) {
           doc.lockedUntil = undefined;
         }
         return { ...doc } as never;
       }) as never);
+
+      vi.spyOn(AiWritingFeedbackModel, "updateOne").mockResolvedValue({
+        acknowledged: true,
+        matchedCount: 1,
+        modifiedCount: 1,
+      } as never);
 
       vi.spyOn(InAppNotificationModel, "create").mockResolvedValue({} as never);
 
@@ -528,6 +553,7 @@ describe("Đợt 4 Backend Concurrency & Load Probes (Phase 12 Hardening)", () =
       status: "pending" | "paid" | "amount_mismatch";
       expiresAt: Date;
       paidAt?: Date;
+      fulfillmentPending?: boolean;
       paidSource?: string;
       sepayTransactionId?: string;
       referenceCode?: string;
@@ -597,6 +623,36 @@ describe("Đợt 4 Backend Concurrency & Load Probes (Phase 12 Hardening)", () =
         return { ...orderState } as never;
       }) as never);
 
+      vi.spyOn(PaymentOrderModel, "updateOne").mockImplementation((async (
+        filter: Record<string, unknown>,
+        update: Record<string, unknown>
+      ) => {
+        if (
+          (filter._id && String(filter._id) !== String(orderState._id)) ||
+          (filter.status && orderState.status !== filter.status) ||
+          (filter.fulfillmentPending !== undefined &&
+            Boolean(orderState.fulfillmentPending) !== Boolean(filter.fulfillmentPending))
+        ) {
+          return { acknowledged: true, matchedCount: 0, modifiedCount: 0 } as never;
+        }
+        const setFields = (update.$set ?? {}) as Partial<typeof orderState>;
+        Object.assign(orderState, setFields);
+        const unsetFields = (update.$unset ?? {}) as Record<string, unknown>;
+        if ("fulfillmentPending" in unsetFields) {
+          delete orderState.fulfillmentPending;
+        }
+        return { acknowledged: true, matchedCount: 1, modifiedCount: 1 } as never;
+      }) as never);
+
+      vi.spyOn(PaymentOrderModel, "findById").mockImplementation(((id: unknown) => {
+        const doc = String(id) === String(orderState._id) ? { ...orderState } : null;
+        const promise = Promise.resolve(doc) as Promise<typeof doc> & {
+          lean: () => Promise<typeof doc>;
+        };
+        promise.lean = vi.fn().mockResolvedValue(doc);
+        return promise as never;
+      }) as never);
+
       vi.spyOn(BillingPlanModel, "findOne").mockImplementation((() => ({
         lean: vi.fn().mockResolvedValue({
           code: "PRO_1M",
@@ -614,6 +670,7 @@ describe("Đợt 4 Backend Concurrency & Load Probes (Phase 12 Hardening)", () =
         sideEffectCount += 1;
         return {} as never;
       }) as never);
+      vi.spyOn(UserModel, "findOneAndUpdate").mockResolvedValue(null);
       vi.spyOn(UserModel, "updateOne").mockResolvedValue({ modifiedCount: 1 } as never);
       vi.spyOn(InAppNotificationModel, "create").mockResolvedValue({} as never);
 
@@ -919,24 +976,40 @@ describe("Đợt 4 Backend Concurrency & Load Probes (Phase 12 Hardening)", () =
       }) as never);
 
       let linkAttemptCount = 0;
-      vi.spyOn(UserModel, "updateOne").mockImplementation((async (
+      vi.spyOn(UserModel, "findOneAndUpdate").mockImplementation((async (
         filter: Record<string, unknown>,
         update: Record<string, unknown>
       ) => {
+        if (String(filter._id) !== String(storedUser._id)) {
+          return null;
+        }
         const setFields = (update.$set ?? {}) as { googleSub?: string };
         if (setFields.googleSub) {
           linkAttemptCount += 1;
-          if (!storedUser.googleSub) {
-            storedUser.googleSub = setFields.googleSub;
-            return { matchedCount: 1, modifiedCount: 1 } as never;
+          if (filter.$or && storedUser.googleSub) {
+            return null;
           }
-          // Simulate concurrent 11000 duplicate key on second linker
-          if (filter.$or) {
-            throw Object.assign(new Error("E11000 duplicate googleSub"), { code: 11000 });
-          }
+          storedUser.googleSub = setFields.googleSub;
+          return cloneDoc() as never;
         }
-        return { matchedCount: 1, modifiedCount: 1 } as never;
+        return cloneDoc() as never;
       }) as never);
+
+      vi.spyOn(UserModel, "findById").mockImplementation(((id: unknown) => {
+        const doc = String(id) === userId.toString() ? cloneDoc() : null;
+        const promise = Promise.resolve(doc) as Promise<typeof doc> & {
+          select: ReturnType<typeof vi.fn>;
+          lean: ReturnType<typeof vi.fn>;
+        };
+        promise.select = vi.fn().mockReturnValue(promise);
+        promise.lean = vi.fn().mockResolvedValue(doc);
+        return promise as never;
+      }) as never);
+
+      vi.spyOn(UserModel, "updateOne").mockResolvedValue({
+        matchedCount: 1,
+        modifiedCount: 1,
+      } as never);
 
       // Fire 2 concurrent POST /api/auth/google requests linking same email/sub
       const [res1, res2] = await Promise.all([
@@ -1078,6 +1151,7 @@ describe("Đợt 4 Backend Concurrency & Load Probes (Phase 12 Hardening)", () =
         return makeInstance() as never;
       }) as never);
 
+      vi.spyOn(UserModel, "findOneAndUpdate").mockResolvedValue(null);
       vi.spyOn(UserModel, "updateOne").mockResolvedValue({ modifiedCount: 1 } as never);
 
       const [r1, r2] = await Promise.all([

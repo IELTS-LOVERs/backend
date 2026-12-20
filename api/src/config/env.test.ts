@@ -121,7 +121,6 @@ describe("EnvSchema defaults", () => {
     expect(parsed.AI_WORKER_ENABLED).toBe(false);
     expect(parsed.AI_WORKER_CONCURRENCY).toBe(2);
     expect(parsed.AI_JOB_MAX_ATTEMPTS).toBe(3);
-    expect(parsed.PLACEMENT_RETAKE_DAYS).toBe(30);
   });
 
   it("provides expected Phase 10 SePay billing & Phase 11 Google OAuth defaults", () => {

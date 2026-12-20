@@ -1,3 +1,4 @@
+import { resolveLessonSteps } from "../lesson/resolve-lesson-steps.js";
 import mongoose, { type Types } from "mongoose";
 import { env } from "../../config/env.js";
 import {
@@ -13,13 +14,13 @@ import { resolveGraderScope } from "../../common/utils/grader-scope.util.js";
 import { buildExamPartLabels } from "../../common/utils/attempt-summary.util.js";
 import { isOpenEndedSkill } from "../../common/utils/exam-points.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
-import { computeLessonSteps, hasRichContent } from "../../common/utils/lesson-steps.util.js";
+import { hasRichContent } from "../../common/utils/lesson-steps.util.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
 import { hasProAccess } from "../../common/utils/pro-access.util.js";
 import { TeacherGradingRequestModel } from "../billing/teacher-grading-request.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { serializePostSubmissionResources } from "../exams/exam.mapper.js";
-import { ExamModel, type ExamKind } from "../exams/exam.model.js";
+import { ExamModel, type ExamKind, type ExamPurpose } from "../exams/exam.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { PlacementInvitationModel } from "../placement/placement-invitation.model.js";
 import { PlacementResultModel } from "../placement/placement-result.model.js";
@@ -504,10 +505,10 @@ export async function getAttemptResult(
   );
   const isProForSteps = Boolean(assignmentDoc) || hasProAccess(currentUser);
   const postLessonSteps = showScore
-    ? computeLessonSteps(populatedExam, {
+    ? (await resolveLessonSteps(populatedExam, {
         hasExplanations,
         isProUser: isProForSteps,
-      }).filter((step) => step !== "pre_vocabulary" && step !== "attempt")
+      })).filter((step) => step !== "pre_vocabulary" && step !== "attempt")
     : [];
 
   const canQueryGradingRequests =
@@ -692,7 +693,7 @@ export async function getMyAttempts(
   const [total, attempts] = await Promise.all([
     AttemptModel.countDocuments(filter),
     AttemptModel.find(filter)
-      .populate("examId", "title durationMinutes sections.skill kind")
+      .populate("examId", "title durationMinutes sections.skill kind purpose")
       .sort({ startedAt: -1 })
       .skip(skip)
       .limit(limit),
@@ -731,6 +732,7 @@ export async function getMyAttempts(
       title?: string;
       durationMinutes?: number;
       kind?: ExamKind;
+      purpose?: ExamPurpose;
       sections?: { skill?: string }[];
     } | null;
 
@@ -782,6 +784,7 @@ export async function getMyAttempts(
       scores: visibleScores,
       suspicious: attempt.suspicious,
       examKind,
+      examPurpose: attempt.examPurpose ?? examDoc?.purpose ?? "standard",
       scoringMode,
       totalPoints,
       rawScore,
@@ -860,7 +863,7 @@ export async function getAttemptReview(
   );
 
   let postRichMedia: Record<string, string> = {};
-  if (includePostSubmit) {
+  if (showScore) {
     const postDocIds = new Set<string>();
     for (const section of populatedExam.sections ?? []) {
       for (const group of section.questionGroups ?? []) {
@@ -872,9 +875,17 @@ export async function getAttemptReview(
       }
     }
     for (const id of collectRichDocMediaIds(
-      populatedExam.postSubmissionResources?.solutionNotesDoc
+      includePostSubmit ? populatedExam.postSubmissionResources?.solutionNotesDoc : undefined
     )) {
       postDocIds.add(id);
+    }
+    for (const detail of attempt.resultDetails ?? []) {
+      for (const id of collectRichDocMediaIds(detail.explanationDoc)) postDocIds.add(id);
+    }
+    const missing = [...postDocIds].filter((id) => !mediaUrlMap.has(id));
+    if (missing.length) {
+      const urls = await presignMediaIds(missing, examMediaPresignTtl(populatedExam.durationMinutes));
+      for (const [id, url] of urls) mediaUrlMap.set(id, url);
     }
     postRichMedia = buildRichMediaRecord(postDocIds, mediaUrlMap);
   }
@@ -886,7 +897,7 @@ export async function getAttemptReview(
     practiceMode: attempt.practiceMode,
     resourcesLocked,
     exam: candidateExam,
-    ...(includePostSubmit && Object.keys(postRichMedia).length > 0
+    ...(showScore && Object.keys(postRichMedia).length > 0
       ? { richMedia: postRichMedia }
       : {}),
     answers: (attempt.answers ?? []).map((answer) => ({

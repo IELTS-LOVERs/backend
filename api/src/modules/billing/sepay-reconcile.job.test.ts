@@ -75,11 +75,11 @@ describe("sepay-reconcile.job", () => {
         }),
       });
 
-    vi.spyOn(SepayReconciledTxnModel, "findOne").mockReturnValue({
-      lean: vi.fn().mockResolvedValue(null),
+    vi.spyOn(SepayReconciledTxnModel, "find").mockReturnValue({
+      select: () => ({ lean: async () => [] }),
     } as never);
     const reconciledCreateSpy = vi
-      .spyOn(SepayReconciledTxnModel, "create")
+      .spyOn(SepayReconciledTxnModel, "bulkWrite")
       .mockResolvedValue({} as never);
 
     vi.spyOn(PaymentOrderModel, "findOne")
@@ -135,7 +135,13 @@ describe("sepay-reconcile.job", () => {
       "https://userapi-sandbox.sepay.vn/v2/transactions?per_page=100&since_id=uuid-prev"
     );
     expect(res.processed).toBe(2); // uuid-1 already paid via webhook (verdict=true idempotent), uuid-2 newly activated
-    expect(reconciledCreateSpy).toHaveBeenCalledTimes(2);
+    expect(reconciledCreateSpy).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ updateOne: expect.objectContaining({ filter: { apiTxnId: "uuid-1" } }) }),
+        expect.objectContaining({ updateOne: expect.objectContaining({ filter: { apiTxnId: "uuid-2" } }) }),
+      ]),
+      { ordered: false }
+    );
     expect(cursorUpdateSpy).toHaveBeenCalledWith(
       { key: "default" },
       expect.objectContaining({
@@ -145,17 +151,17 @@ describe("sepay-reconcile.job", () => {
     );
   });
 
-  it("paginates GET /v2/transactions across multiple pages using since_id until fewer than per_page rows return", async () => {
+  it("reads ascending pages from the same SePay cursor", async () => {
     vi.spyOn(SepayReconcileCursorModel, "findOne").mockReturnValueOnce({
       lean: vi.fn().mockResolvedValue({ key: "default", lastApiTxnId: "txn-0" }),
     } as never);
     const cursorUpdateSpy = vi
       .spyOn(SepayReconcileCursorModel, "updateOne")
       .mockResolvedValueOnce({} as never);
-    vi.spyOn(SepayReconciledTxnModel, "findOne").mockReturnValue({
-      lean: vi.fn().mockResolvedValue(null),
+    vi.spyOn(SepayReconciledTxnModel, "find").mockReturnValue({
+      select: () => ({ lean: async () => [] }),
     } as never);
-    vi.spyOn(SepayReconciledTxnModel, "create").mockResolvedValue({} as never);
+    vi.spyOn(SepayReconciledTxnModel, "bulkWrite").mockResolvedValue({} as never);
 
     const page1Txns = Array.from({ length: 100 }, (_, i) => ({
       id: `txn-${i + 1}`,
@@ -194,8 +200,12 @@ describe("sepay-reconcile.job", () => {
     await runSepayReconcileOnce(fetchMock as never);
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("since_id=txn-0");
-    expect(String(fetchMock.mock.calls[1]?.[0])).toContain("since_id=txn-100");
+    const firstQuery = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams;
+    const secondQuery = new URL(String(fetchMock.mock.calls[1]?.[0])).searchParams;
+    expect(firstQuery.get("transaction_date_sort")).toBe("asc");
+    expect(firstQuery.get("page")).toBe("1");
+    expect(secondQuery.get("since_id")).toBe("txn-0");
+    expect(secondQuery.get("page")).toBe("2");
     expect(cursorUpdateSpy).toHaveBeenCalledWith(
       { key: "default" },
       expect.objectContaining({

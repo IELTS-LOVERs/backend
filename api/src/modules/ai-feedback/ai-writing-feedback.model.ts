@@ -187,7 +187,7 @@ const AiWritingTaskFeedbackSchema = new Schema<IAiWritingTaskFeedback>(
     overallCommentVi: { type: String, required: true, maxlength: 1500 },
     wordCount: { type: Number, required: true, min: 0 },
   },
-  { _id: false }
+  { _id: false, suppressReservedKeysWarning: true }
 );
 
 const AiWritingUsageSchema = new Schema<IAiWritingUsage>(

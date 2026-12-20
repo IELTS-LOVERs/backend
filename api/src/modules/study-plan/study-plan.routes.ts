@@ -22,7 +22,7 @@ studyPlanRoutes.post(
   "/",
   authenticate,
   requireRoles("student"),
-  validate(CreateStudyPlanSchema),
+  validate(CreateStudyPlanSchema, "PLAN_INPUT_INVALID"),
   studyPlanController.createStudyPlan
 );
 studyPlanRoutes.post(

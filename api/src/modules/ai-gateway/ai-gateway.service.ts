@@ -9,6 +9,7 @@ import { env } from "../../config/env.js";
 import { VN_TIMEZONE, vnDayEndUtc, vnDayStartUtc } from "../practice/vn-date.util.js";
 import { UserModel } from "../users/user.model.js";
 import { AiJobModel, type AiJobType, type IAiJob, type IAiJobTargetRef } from "./ai-job.model.js";
+import { failAiJobTarget } from "./ai-job-target.js";
 import { aiQuotaService, type AiQuotaService } from "./ai-quota.service.js";
 import {
   AI_FEATURES,
@@ -342,9 +343,13 @@ export async function cancelAiJob(
     throw new ConflictError("CONFLICT", "Tác vụ AI đã kết thúc, không thể hủy.");
   }
 
-  if (cancelled.quotaReservationId) {
-    await quotaService.release(cancelled.quotaReservationId);
-  }
+  await Promise.all([
+    failAiJobTarget(cancelled as IAiJob, {
+      code: "AI_JOB_CANCELLED",
+      message: "Tác vụ AI đã bị hủy.",
+    }),
+    cancelled.quotaReservationId && quotaService.release(cancelled.quotaReservationId),
+  ]);
 
   return serializeAiJob(cancelled as IAiJob);
 }

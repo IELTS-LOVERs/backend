@@ -1,10 +1,15 @@
 [
   {
+    "name": "section artwork alone does not enable dictation",
+    "exam": {"kind": "practice", "sections": [{"skill": "listening", "mediaIds": [{"type":"image"}]}], "lessonContent": {"dictation": {"segments": [{}]}}},
+    "ctx": {"hasExplanations": false}, "expected": ["attempt"]
+  },
+  {
     "name": "mock exam with full lessonContent returns only attempt",
     "exam": {
       "kind": "mock",
       "listeningAudioMediaId": "66e8641c262f3b9200000001",
-      "sections": [{ "skill": "listening", "mediaIds": ["66e8641c262f3b9200000002"] }],
+      "sections": [{ "skill": "listening", "mediaIds": [{ "_id": "66e8641c262f3b9200000002", "type": "audio" }] }],
       "postSubmissionResources": { "solutionVideoUrl": "https://youtube.com/watch?v=123" },
       "lessonContent": {
         "preVocabulary": { "cards": [{ "word": "resilient", "meaning": "kiên cường" }] },
@@ -80,7 +85,7 @@
     "name": "full 5-step listening practice exam with swapStep3And4 swaps dictation and resources",
     "exam": {
       "kind": "practice",
-      "sections": [{ "skill": "listening", "mediaIds": ["66e8641c262f3b9200000002"] }],
+      "sections": [{ "skill": "listening", "mediaIds": [{ "_id": "66e8641c262f3b9200000002", "type": "audio" }] }],
       "postSubmissionResources": { "solutionNotes": "Ghi chú" },
       "lessonContent": {
         "preVocabulary": { "introText": "Intro text" },

@@ -98,6 +98,7 @@ export interface IUser extends mongoose.Document {
   proExpiresAt?: Date | null;
   proTrialEndsAt?: Date | null;
   gradingCredits: number;
+  creditedGradingOrderIds?: Types.ObjectId[];
   approvedBy?: Types.ObjectId;
   approvedAt?: Date;
   rejectedReason?: string;
@@ -221,6 +222,7 @@ const UserSchema = new Schema<IUser>(
     proExpiresAt: { type: Date, default: null },
     proTrialEndsAt: { type: Date, default: null },
     gradingCredits: { type: Number, default: 0, min: 0 },
+    creditedGradingOrderIds: { type: [Schema.Types.ObjectId], default: undefined, select: false },
     approvedBy: { type: Schema.Types.ObjectId, ref: "User" },
     approvedAt: { type: Date },
     rejectedReason: { type: String, trim: true, maxlength: 300 },

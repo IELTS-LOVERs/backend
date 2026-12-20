@@ -25,7 +25,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "ai_jobs",
-    name: "idempotencyKey_1_active_unique",
+    name: "idempotencyKey_1",
     key: { idempotencyKey: 1 },
     options: {
       unique: true,
@@ -41,7 +41,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "ai_jobs",
-    name: "createdAt_1_terminal_ttl_180d",
+    name: "createdAt_1",
     key: { createdAt: 1 },
     options: {
       expireAfterSeconds: 180 * 24 * 60 * 60,
@@ -69,19 +69,19 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "ai_quota_counters",
-    name: "userId_1_feature_1_periodKey_1_unique",
+    name: "userId_1_feature_1_periodKey_1",
     key: { userId: 1, feature: 1, periodKey: 1 },
     options: { unique: true, background: true },
   },
   {
     collection: "gradingclaims",
-    name: "attemptId_1_kind_1_unique",
+    name: "attemptId_1_kind_1",
     key: { attemptId: 1, kind: 1 },
     options: { unique: true, background: true },
   },
   {
     collection: "gradingclaims",
-    name: "expiresAt_1_ttl",
+    name: "expiresAt_1",
     key: { expiresAt: 1 },
     options: { expireAfterSeconds: 0, background: true },
   },
@@ -93,7 +93,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "lessonprogresses",
-    name: "attemptId_1_unique",
+    name: "attemptId_1",
     key: { attemptId: 1 },
     options: { unique: true, background: true },
   },
@@ -129,7 +129,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "dictionarylexicons",
-    name: "dir_1_key_1_unique",
+    name: "dir_1_key_1",
     key: { dir: 1, key: 1 },
     options: { unique: true, background: true },
   },
@@ -141,19 +141,19 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "dictionarycaches",
-    name: "dir_1_key_1_kind_1_contextHash_1_unique",
+    name: "dir_1_key_1_kind_1_contextHash_1",
     key: { dir: 1, key: 1, kind: 1, contextHash: 1 },
     options: { unique: true, background: true },
   },
   {
     collection: "dictionarycaches",
-    name: "expiresAt_1_ttl",
+    name: "expiresAt_1",
     key: { expiresAt: 1 },
     options: { expireAfterSeconds: 0, background: true },
   },
   {
     collection: "uservocabularies",
-    name: "userId_1_key_1_unique",
+    name: "userId_1_key_1",
     key: { userId: 1, key: 1 },
     options: { unique: true, background: true },
   },
@@ -183,19 +183,19 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "uservocabularies",
-    name: "audioMediaId_1_sparse",
+    name: "audioMediaId_1",
     key: { audioMediaId: 1 },
     options: { sparse: true, background: true },
   },
   {
     collection: "uservocabularies",
-    name: "imageMediaId_1_sparse",
+    name: "imageMediaId_1",
     key: { imageMediaId: 1 },
     options: { sparse: true, background: true },
   },
   {
     collection: "vocabularyreviewlogs",
-    name: "userId_1_clientReviewId_1_unique",
+    name: "userId_1_clientReviewId_1",
     key: { userId: 1, clientReviewId: 1 },
     options: { unique: true, background: true },
   },
@@ -207,13 +207,13 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "vocabularyreviewlogs",
-    name: "reviewedAt_1_ttl_365d",
+    name: "reviewedAt_1",
     key: { reviewedAt: 1 },
     options: { expireAfterSeconds: 365 * 86400, background: true },
   },
   {
     collection: "writingrevisions",
-    name: "attemptId_1_task_1_unique",
+    name: "attemptId_1_task_1",
     key: { attemptId: 1, task: 1 },
     options: { unique: true, background: true },
   },
@@ -225,7 +225,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "aiwritingfeedbacks",
-    name: "attemptId_1_unique",
+    name: "attemptId_1",
     key: { attemptId: 1 },
     options: { unique: true, background: true },
   },
@@ -237,13 +237,13 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "aiwritingfeedbacks",
-    name: "jobId_1_sparse",
+    name: "jobId_1",
     key: { jobId: 1 },
     options: { sparse: true, background: true },
   },
   {
     collection: "aispeakingfeedbacks",
-    name: "attemptId_1_unique",
+    name: "attemptId_1",
     key: { attemptId: 1 },
     options: { unique: true, background: true },
   },
@@ -255,7 +255,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "aispeakingfeedbacks",
-    name: "jobId_1_sparse",
+    name: "jobId_1",
     key: { jobId: 1 },
     options: { sparse: true, background: true },
   },
@@ -267,7 +267,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "speakingrecordings",
-    name: "attemptId_1_questionId_1_isSelected_1_unique",
+    name: "attemptId_1_questionId_1_isSelected_1",
     key: { attemptId: 1, questionId: 1, isSelected: 1 },
     options: {
       unique: true,
@@ -283,7 +283,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "speakingevaluations",
-    name: "attemptId_1_unique",
+    name: "attemptId_1",
     key: { attemptId: 1 },
     options: {
       unique: true,
@@ -305,7 +305,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "exam_import_jobs",
-    name: "updatedAt_1_failed_ttl",
+    name: "updatedAt_1",
     key: { updatedAt: 1 },
     options: {
       expireAfterSeconds: 30 * 24 * 3600,
@@ -327,7 +327,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "placementinvitations",
-    name: "studentId_1_active_unique",
+    name: "unique_active_placement_invitation_per_student",
     key: { studentId: 1 },
     options: {
       unique: true,
@@ -348,8 +348,14 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
     options: { background: true },
   },
   {
+    collection: "placementinvitations",
+    name: "attemptId_1",
+    key: { attemptId: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
     collection: "placementresults",
-    name: "attemptId_1_unique",
+    name: "attemptId_1",
     key: { attemptId: 1 },
     options: { unique: true, background: true },
   },
@@ -361,7 +367,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "practiceplans",
-    name: "userId_1_active_unique",
+    name: "unique_active_practice_plan_per_user",
     key: { userId: 1 },
     options: {
       unique: true,
@@ -413,20 +419,20 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "discussionvotes",
-    name: "commentId_1_userId_1_unique",
+    name: "commentId_1_userId_1",
     key: { commentId: 1, userId: 1 },
     options: { unique: true, background: true },
   },
   // Phase 10: Billing, SePay VietQR, Pro Subscriptions & Teacher Grading Requests
   {
     collection: "users",
-    name: "googleSub_1_unique_sparse",
+    name: "googleSub_1",
     key: { googleSub: 1 },
     options: { unique: true, sparse: true, background: true },
   },
   {
     collection: "billingplans",
-    name: "code_1_unique",
+    name: "code_1",
     key: { code: 1 },
     options: { unique: true, background: true },
   },
@@ -438,13 +444,13 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "paymentorders",
-    name: "orderCode_1_unique",
+    name: "orderCode_1",
     key: { orderCode: 1 },
     options: { unique: true, background: true },
   },
   {
     collection: "paymentorders",
-    name: "bankInfo.transferContent_1_unique",
+    name: "bankInfo.transferContent_1",
     key: { "bankInfo.transferContent": 1 },
     options: { unique: true, background: true },
   },
@@ -462,7 +468,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "paymentwebhookevents",
-    name: "provider_1_eventId_1_unique",
+    name: "provider_1_eventId_1",
     key: { provider: 1, eventId: 1 },
     options: { unique: true, background: true },
   },
@@ -474,19 +480,19 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "paymentwebhookevents",
-    name: "orderCode_1_sparse",
+    name: "orderCode_1",
     key: { orderCode: 1 },
     options: { sparse: true, background: true },
   },
   {
     collection: "sepayreconcilecursors",
-    name: "key_1_unique",
+    name: "key_1",
     key: { key: 1 },
     options: { unique: true, background: true },
   },
   {
     collection: "sepayreconciledtxns",
-    name: "apiTxnId_1_unique",
+    name: "apiTxnId_1",
     key: { apiTxnId: 1 },
     options: { unique: true, background: true },
   },
@@ -498,7 +504,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "subscriptions",
-    name: "userId_1_unique",
+    name: "userId_1",
     key: { userId: 1 },
     options: { unique: true, background: true },
   },
@@ -510,7 +516,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "teachergradingrequests",
-    name: "attemptId_1_skill_1_active_unique",
+    name: "attemptId_1_skill_1",
     key: { attemptId: 1, skill: 1 },
     options: {
       unique: true,
@@ -532,10 +538,46 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
     key: { studentId: 1, createdAt: -1 },
     options: { background: true },
   },
+  {
+    collection: "teachergradingrequests",
+    name: "attemptId_1_createdAt_-1",
+    key: { attemptId: 1, createdAt: -1 },
+    options: { background: true },
+  },
+  {
+    collection: "teachergradingrequests",
+    name: "orderId_1",
+    key: { orderId: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
+    collection: "users",
+    name: "teacherProfile.mode_1_role_1",
+    key: { "teacherProfile.mode": 1, role: 1 },
+    options: { background: true },
+  },
+  {
+    collection: "users",
+    name: "teacherProfile.assignedClassIds_1",
+    key: { "teacherProfile.assignedClassIds": 1 },
+    options: { background: true },
+  },
   // Phase 11: Course LMS, Course Discussions & In-App Notifications
   {
     collection: "courses",
-    name: "slug_1_unique",
+    name: "richMediaIds_1",
+    key: { richMediaIds: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
+    collection: "courselessons",
+    name: "richMediaIds_1",
+    key: { richMediaIds: 1 },
+    options: { sparse: true, background: true },
+  },
+  {
+    collection: "courses",
+    name: "slug_1",
     key: { slug: 1 },
     options: { unique: true, background: true },
   },
@@ -553,7 +595,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "courses",
-    name: "coverMediaId_1_sparse",
+    name: "coverMediaId_1",
     key: { coverMediaId: 1 },
     options: { sparse: true, background: true },
   },
@@ -571,19 +613,19 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "courselessons",
-    name: "documents.mediaId_1_sparse",
+    name: "documents.mediaId_1",
     key: { "documents.mediaId": 1 },
     options: { sparse: true, background: true },
   },
   {
     collection: "courselessons",
-    name: "practiceExamId_1_sparse",
+    name: "practiceExamId_1",
     key: { practiceExamId: 1 },
     options: { sparse: true, background: true },
   },
   {
     collection: "courseenrollments",
-    name: "userId_1_courseId_1_unique",
+    name: "userId_1_courseId_1",
     key: { userId: 1, courseId: 1 },
     options: { unique: true, background: true },
   },
@@ -601,7 +643,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "courselessonprogresses",
-    name: "userId_1_lessonId_1_unique",
+    name: "userId_1_lessonId_1",
     key: { userId: 1, lessonId: 1 },
     options: { unique: true, background: true },
   },
@@ -637,7 +679,7 @@ export const UPGRADE_INDEX_SPECS: UpgradeIndexSpec[] = [
   },
   {
     collection: "inappnotifications",
-    name: "createdAt_1_ttl_90d",
+    name: "createdAt_1",
     key: { createdAt: 1 },
     options: { expireAfterSeconds: 7_776_000, background: true },
   },
@@ -691,7 +733,7 @@ async function assertNoDuplicateKeys(
         )
       : {};
   const groupId = Object.fromEntries(
-    Object.keys(spec.key).map((k) => [k, `$${k}`])
+    Object.keys(spec.key).map((key, index) => [`field${index}`, `$${key}`])
   );
   const pipeline: Record<string, unknown>[] = [];
   if (Object.keys(matchFilter).length > 0) {
@@ -753,7 +795,7 @@ export async function runEnsureUpgradeIndexes(
 
     if (!dryRun) {
       await assertNoDuplicateKeys(col, spec);
-      await col.createIndex(spec.key, spec.options);
+      await col.createIndex(spec.key, { ...spec.options, name: spec.name });
       details.push({
         collection: spec.collection,
         name: spec.name,

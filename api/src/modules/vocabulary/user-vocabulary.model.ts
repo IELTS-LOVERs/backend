@@ -58,6 +58,7 @@ export interface IUserVocabulary extends mongoose.Document {
   note?: string;
   sources: IVocabularySource[];
   srs: IVocabularySrsState;
+  lastClientReviewedAt?: Date;
   status: StoredVocabStatus;
   archivedAt?: Date | null;
   createdAt: Date;
@@ -117,6 +118,7 @@ const UserVocabularySchema = new Schema<IUserVocabulary>(
         lapses: 0,
       }),
     },
+    lastClientReviewedAt: Date,
     status: {
       type: String,
       enum: ["new", "learning", "mastered"],

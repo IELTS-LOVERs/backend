@@ -144,22 +144,36 @@ async function hasActivePaidRequestAccess(
   if (scope.canGradeWriting) allowedSkills.push("writing");
   if (scope.canGradeSpeaking) allowedSkills.push("speaking");
 
-  if (!skill && allowedSkills.length === 0) {
+  if (allowedSkills.length === 0 || (skill && !allowedSkills.includes(skill))) {
     return false;
   }
 
+  const teacherObjId = new mongoose.Types.ObjectId(teacherId);
   const req = (await TeacherGradingRequestModel.findOne({
     attemptId: new mongoose.Types.ObjectId(attemptIdStr),
     ...(skill ? { skill } : { skill: { $in: allowedSkills } }),
-    status: { $in: ACTIVE_TEACHER_GRADING_STATUSES },
+    $or: [
+      { status: { $in: ACTIVE_TEACHER_GRADING_STATUSES }, assignedTeacherId: teacherObjId },
+      ...(scope.canGradePaidRequests
+        ? [
+            { status: { $in: ACTIVE_TEACHER_GRADING_STATUSES }, assignedTeacherId: null },
+            { status: "completed" as const, completedBy: teacherObjId },
+          ]
+        : []),
+    ],
   })
-    .select("skill assignedTeacherId")
+    .select("skill assignedTeacherId status completedBy")
     .lean()) as {
     skill?: "writing" | "speaking";
     assignedTeacherId?: Types.ObjectId;
+    status?: string;
+    completedBy?: Types.ObjectId;
   } | null;
 
   if (!req) return false;
+  if (req.status === "completed") {
+    return scope.canGradePaidRequests && req.completedBy?.toString() === teacherId;
+  }
   if (req.assignedTeacherId) {
     return req.assignedTeacherId.toString() === teacherId;
   }

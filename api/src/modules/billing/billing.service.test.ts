@@ -6,6 +6,7 @@ import { env } from "../../config/env.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
 import { ClassModel } from "../classes/class.model.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
+import { GradingClaimModel } from "../grading/grading-claim.model.js";
 import { UserModel } from "../users/user.model.js";
 import { BillingPlanModel } from "./billing-plan.model.js";
 import { PaymentOrderModel } from "./payment-order.model.js";
@@ -165,9 +166,9 @@ describe("billing.service", () => {
         ]),
       }),
     } as never);
-    vi.spyOn(SubscriptionModel, "findOne").mockResolvedValue(null as never);
-    vi.spyOn(SubscriptionModel, "findOneAndUpdate").mockResolvedValue({} as never);
-    const userUpdateSpy = vi.spyOn(UserModel, "updateOne").mockResolvedValue({} as never);
+    vi.spyOn(SubscriptionModel, "find").mockReturnValue({ lean: async () => [] } as never);
+    const subscriptionWriteSpy = vi.spyOn(SubscriptionModel, "bulkWrite").mockResolvedValue({} as never);
+    const userUpdateSpy = vi.spyOn(UserModel, "bulkWrite").mockResolvedValue({} as never);
     const invSpy = vi.spyOn(authMiddleware, "invalidateAuthUserCache");
 
     const res = await grantProToUserOrClass(
@@ -177,7 +178,11 @@ describe("billing.service", () => {
     );
 
     expect(res.grantedCount).toBe(2);
-    expect(userUpdateSpy).toHaveBeenCalledTimes(2);
+    expect(subscriptionWriteSpy).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({ updateOne: expect.objectContaining({ filter: { userId: s1 } }) }),
+      expect.objectContaining({ updateOne: expect.objectContaining({ filter: { userId: s2 } }) }),
+    ]));
+    expect(userUpdateSpy).toHaveBeenCalledTimes(1);
     expect(invSpy).toHaveBeenCalledWith(s1.toString());
     expect(invSpy).toHaveBeenCalledWith(s2.toString());
   });
@@ -220,6 +225,10 @@ describe("billing.service", () => {
     );
 
     // Cancel queued request refunds 1 credit
+    vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValueOnce({
+      select: () => ({ lean: async () => ({ attemptId, skill: "writing" }) }),
+    } as never);
+    vi.spyOn(GradingClaimModel, "exists").mockResolvedValueOnce(null);
     vi.spyOn(TeacherGradingRequestModel, "findOneAndUpdate").mockResolvedValueOnce({
       _id: reqId,
       studentId,

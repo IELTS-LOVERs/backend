@@ -699,10 +699,10 @@ describe("SpeakingRecording lifecycle service", () => {
     expect(body.data.uploadUrl).toBe("https://minio.local/put");
   });
 
-  it("listAttemptRecordings passes 'speaking' to canTeacherViewAttempt and blocks writing-only paid-request grader", async () => {
+  it("listAttemptRecordings blocks writing-only paid-request grader via skill-scope short-circuit and queries { attemptId, skill: 'speaking' } for speaking-enabled grader", async () => {
     const graderId = new mongoose.Types.ObjectId();
-    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
-      populate: vi.fn().mockResolvedValueOnce({
+    vi.spyOn(AttemptModel, "findById").mockReturnValue({
+      populate: vi.fn().mockResolvedValue({
         _id: attemptId,
         studentId,
         examId: { _id: examId, createdBy: new mongoose.Types.ObjectId() },
@@ -711,7 +711,7 @@ describe("SpeakingRecording lifecycle service", () => {
         skills: ["writing", "speaking"],
       }),
     } as never);
-    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+    const scopeSpy = vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
       mode: "grader",
       studentIds: [],
       classIds: [],
@@ -733,10 +733,113 @@ describe("SpeakingRecording lifecycle service", () => {
         role: "teacher",
         teacherMode: "grader",
       })
-    ).rejects.toMatchObject({ statusCode: 403 });
+    ).rejects.toMatchObject({ statusCode: 403, errorCode: "FORBIDDEN" });
+
+    expect(reqFindSpy).not.toHaveBeenCalled();
+
+    scopeSpy.mockResolvedValue({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: false,
+      canGradeSpeaking: true,
+      canGradePaidRequests: true,
+    });
+
+    await expect(
+      listAttemptRecordings(attemptId.toString(), {
+        id: graderId.toString(),
+        role: "teacher",
+        teacherMode: "grader",
+      })
+    ).rejects.toMatchObject({ statusCode: 403, errorCode: "FORBIDDEN" });
 
     expect(reqFindSpy).toHaveBeenCalledWith(
       expect.objectContaining({ attemptId, skill: "speaking" })
     );
+  });
+
+  it("BILL-LMS-03: allows paid-request grader to list recordings when TeacherGradingRequest is completed by that teacher", async () => {
+    const teacherId = new mongoose.Types.ObjectId();
+    const mediaId = new mongoose.Types.ObjectId();
+    const recId = new mongoose.Types.ObjectId();
+
+    vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
+      populate: vi.fn().mockResolvedValueOnce({
+        _id: attemptId,
+        studentId,
+        examId: { _id: examId, createdBy: new mongoose.Types.ObjectId() },
+        assignmentId: null,
+        status: "submitted",
+        skills: ["speaking"],
+      }),
+    } as never);
+    vi.spyOn(graderScopeUtil, "resolveGraderScope").mockResolvedValue({
+      mode: "grader",
+      studentIds: [],
+      classIds: [],
+      canGradeWriting: false,
+      canGradeSpeaking: true,
+      canGradePaidRequests: true,
+    });
+    const reqFindSpy = vi
+      .spyOn(TeacherGradingRequestModel, "findOne")
+      .mockReturnValueOnce({
+        select: vi.fn().mockReturnValueOnce({
+          lean: vi.fn().mockResolvedValueOnce({
+            skill: "speaking",
+            status: "completed",
+            completedBy: teacherId,
+          }),
+        }),
+      } as never);
+    vi.spyOn(SpeakingRecordingModel, "find").mockReturnValueOnce({
+      sort: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([
+          {
+            _id: recId,
+            questionId: speakingQId,
+            part: 1,
+            take: 1,
+            durationMs: 12000,
+            isSelected: true,
+            status: "uploaded",
+            mediaId,
+          },
+        ]),
+      }),
+    } as never);
+    vi.spyOn(MediaModel, "find").mockReturnValueOnce({
+      select: vi.fn().mockReturnValueOnce({
+        lean: vi.fn().mockResolvedValueOnce([
+          { _id: mediaId, key: `recordings/${studentId}/${attemptId}/${speakingQId}/completed-1.webm` },
+        ]),
+      }),
+    } as never);
+    vi.spyOn(minioPresignClient, "presignedGetObject").mockResolvedValueOnce(
+      "https://minio.local/completed-play.webm"
+    );
+
+    const list = await listAttemptRecordings(attemptId.toString(), {
+      id: teacherId.toString(),
+      role: "teacher",
+      teacherMode: "grader",
+    });
+
+    expect(reqFindSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attemptId,
+        skill: "speaking",
+        $or: expect.arrayContaining([
+          expect.objectContaining({ status: "completed", completedBy: teacherId }),
+        ]),
+      })
+    );
+    expect(list.items).toEqual([
+      expect.objectContaining({
+        id: recId.toString(),
+        url: "https://minio.local/completed-play.webm",
+      }),
+    ]);
   });
 });

@@ -37,8 +37,9 @@ export async function runAutoFinalize(options: {
     status: "in_progress",
     expiresAt: { $lt: cutoff },
     isSubmitting: { $ne: true },
+    isUnlimitedTime: { $ne: true },
   })
-    .select("_id examId studentId expiresAt scoringMode bandConversionSnapshot scores")
+    .select("_id examId studentId assignmentId expiresAt scoringMode bandConversionSnapshot scores")
     .lean()
     .cursor() as AsyncIterable<IAttempt>;
 

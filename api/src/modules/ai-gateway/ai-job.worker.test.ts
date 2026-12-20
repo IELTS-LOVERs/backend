@@ -1,6 +1,9 @@
 import mongoose from "mongoose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConflictError, ForbiddenError, ServiceUnavailableError } from "../../common/errors/AppError.js";
+import { AiSpeakingFeedbackModel } from "../ai-feedback/ai-speaking-feedback.model.js";
+import { AiWritingFeedbackModel } from "../ai-feedback/ai-writing-feedback.model.js";
+import { ExamImportJobModel } from "../exam-import/exam-import-job.model.js";
 import { AiJobModel, type IAiJob } from "./ai-job.model.js";
 import { AiJobWorker } from "./ai-job.worker.js";
 import { AiProviderError } from "./openrouter.client.js";
@@ -41,6 +44,11 @@ function installInMemoryJobStore(initial: StoredJob[] = []) {
 
   function matches(job: StoredJob, filter: Record<string, unknown>): boolean {
     if (filter._id && job._id.toString() !== String(filter._id)) return false;
+    if (typeof filter.attempts === "number" && job.attempts !== filter.attempts) return false;
+    if (filter.lockedUntil && typeof filter.lockedUntil === "object") {
+      const gte = (filter.lockedUntil as { $gte?: Date }).$gte;
+      if (gte && (!job.lockedUntil || job.lockedUntil < gte)) return false;
+    }
     if (filter.status) {
       if (typeof filter.status === "string" && job.status !== filter.status) return false;
       if (typeof filter.status === "object" && "$in" in (filter.status as object)) {
@@ -80,8 +88,14 @@ function installInMemoryJobStore(initial: StoredJob[] = []) {
     const set = (update.$set ?? {}) as Partial<StoredJob>;
     const inc = (update.$inc ?? {}) as { attempts?: number };
     const unset = (update.$unset ?? {}) as Record<string, unknown>;
+    const maxFields = (update.$max ?? {}) as { lockedUntil?: Date };
 
     Object.assign(target, set);
+    if (maxFields.lockedUntil) {
+      if (!target.lockedUntil || maxFields.lockedUntil > target.lockedUntil) {
+        target.lockedUntil = maxFields.lockedUntil;
+      }
+    }
     if (inc.attempts) target.attempts += inc.attempts;
     for (const key of Object.keys(unset)) {
       delete (target as unknown as Record<string, unknown>)[key];
@@ -332,6 +346,184 @@ describe("AiJobWorker", () => {
 
     expect(quotaService.reserve).toHaveBeenCalledTimes(1);
   });
+
+  it("syncs AiSpeakingFeedback, AiWritingFeedback, and ExamImportJob to failed when AiJob exhausts maxAttempts", async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const writingAttemptId = new mongoose.Types.ObjectId();
+    const speakingAttemptId = new mongoose.Types.ObjectId();
+    const importJobId = new mongoose.Types.ObjectId();
+
+    const wJobId = new mongoose.Types.ObjectId();
+    const sJobId = new mongoose.Types.ObjectId();
+    const iJobId = new mongoose.Types.ObjectId();
+
+    installInMemoryJobStore([
+      {
+        _id: wJobId,
+        type: "writing_feedback",
+        status: "queued",
+        requestedBy: userId,
+        targetRef: { kind: "attempt", id: writingAttemptId },
+        idempotencyKey: `writing_feedback:${writingAttemptId.toString()}`,
+        quotaReservationId: "res-w",
+        attempts: 0,
+        runAfter: new Date(Date.now() - 1000),
+        createdAt: new Date(1000),
+        updatedAt: new Date(1000),
+      },
+      {
+        _id: sJobId,
+        type: "speaking_feedback",
+        status: "queued",
+        requestedBy: userId,
+        targetRef: { kind: "attempt", id: speakingAttemptId },
+        idempotencyKey: `speaking_feedback:${speakingAttemptId.toString()}`,
+        quotaReservationId: "res-s",
+        attempts: 0,
+        runAfter: new Date(Date.now() - 1000),
+        createdAt: new Date(2000),
+        updatedAt: new Date(2000),
+      },
+      {
+        _id: iJobId,
+        type: "exam_import_parse",
+        status: "queued",
+        requestedBy: userId,
+        targetRef: { kind: "import_job", id: importJobId },
+        idempotencyKey: `exam_import:${importJobId.toString()}:attempt:2`,
+        quotaReservationId: "res-i",
+        attempts: 0,
+        runAfter: new Date(Date.now() - 1000),
+        createdAt: new Date(3000),
+        updatedAt: new Date(3000),
+      },
+    ]);
+
+    const writingUpdateSpy = vi
+      .spyOn(AiWritingFeedbackModel, "updateOne")
+      .mockResolvedValue({ acknowledged: true } as never);
+    const speakingUpdateSpy = vi
+      .spyOn(AiSpeakingFeedbackModel, "updateOne")
+      .mockResolvedValue({ acknowledged: true } as never);
+    const importUpdateSpy = vi
+      .spyOn(ExamImportJobModel, "updateOne")
+      .mockResolvedValue({ acknowledged: true } as never);
+
+    const worker = new AiJobWorker({
+      quotaService: quotaService as unknown as AiQuotaService,
+      concurrency: 1,
+      maxAttempts: 1,
+    });
+    const failFn = async () => {
+      throw new ServiceUnavailableError("AI_INVALID_RESPONSE", "Permanent failure");
+    };
+    worker.registerHandler("writing_feedback", failFn);
+    worker.registerHandler("speaking_feedback", failFn);
+    worker.registerHandler("exam_import_parse", failFn);
+
+    await worker.tick();
+    await worker.tick();
+    await worker.tick();
+
+    expect(writingUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId: writingAttemptId }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: "failed", jobId: wJobId }),
+      })
+    );
+    expect(speakingUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId: speakingAttemptId }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: "failed", jobId: sJobId }),
+      })
+    );
+    expect(importUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        _id: importJobId,
+        $or: expect.arrayContaining([
+          expect.objectContaining({ status: "uploaded", attemptCount: 2 }),
+        ]),
+      }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: "failed", aiJobId: iJobId }),
+      })
+    );
+  });
+
+  it("prevents stale worker (attempts mismatch) from overwriting reclaimed job or releasing new quota, and detects lease loss", async () => {
+    const jobId = new mongoose.Types.ObjectId();
+    const userId = new mongoose.Types.ObjectId();
+    const attemptId = new mongoose.Types.ObjectId();
+    const resultId = new mongoose.Types.ObjectId();
+
+    const jobs = installInMemoryJobStore([
+      {
+        _id: jobId,
+        type: "writing_feedback",
+        status: "running",
+        requestedBy: userId,
+        targetRef: { kind: "attempt", id: attemptId },
+        idempotencyKey: "k-fenced",
+        quotaReservationId: "res-fenced",
+        attempts: 1,
+        runAfter: new Date(Date.now() - 60_000),
+        lockedUntil: new Date(Date.now() - 10_000),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+
+    const staleJobCopy = { ...jobs.get(jobId.toString())! } as unknown as IAiJob;
+    let releaseStaleHandler!: () => void;
+    const stalePaused = new Promise<void>((resolve) => {
+      releaseStaleHandler = resolve;
+    });
+    let staleLeaseError: unknown = null;
+
+    const staleWorker = new AiJobWorker({
+      quotaService: quotaService as unknown as AiQuotaService,
+      maxAttempts: 3,
+    });
+    staleWorker.registerHandler("writing_feedback", async (_job, run) => {
+      await stalePaused;
+      try {
+        await run.ensureLease();
+      } catch (err) {
+        staleLeaseError = err;
+        throw err;
+      }
+    });
+
+    const staleRunPromise = staleWorker.processJob(staleJobCopy);
+
+    const reclaimWorker = new AiJobWorker({
+      quotaService: quotaService as unknown as AiQuotaService,
+      maxAttempts: 3,
+    });
+    reclaimWorker.registerHandler("writing_feedback", async (_job, run) => {
+      await run.ensureLease();
+      return { collection: "aiwritingfeedbacks", id: resultId };
+    });
+
+    await reclaimWorker.tick();
+    expect(jobs.get(jobId.toString())?.status).toBe("succeeded");
+    expect(jobs.get(jobId.toString())?.attempts).toBe(2);
+    expect(quotaService.commit).toHaveBeenCalledTimes(1);
+    expect(quotaService.commit).toHaveBeenCalledWith("res-fenced");
+
+    const writingUpdateSpy = vi.spyOn(AiWritingFeedbackModel, "updateOne");
+    releaseStaleHandler();
+    await staleRunPromise;
+
+    expect(staleLeaseError).toBeInstanceOf(Error);
+    expect((staleLeaseError as Error).message).toContain("lease lost");
+    // Reclaimed job state & quota reservation must remain untouched
+    expect(jobs.get(jobId.toString())?.status).toBe("succeeded");
+    expect(jobs.get(jobId.toString())?.attempts).toBe(2);
+    expect(quotaService.release).not.toHaveBeenCalled();
+    expect(quotaService.commit).toHaveBeenCalledTimes(1);
+    expect(writingUpdateSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("ai-gateway service & validation", () => {
@@ -495,6 +687,39 @@ describe("ai-gateway service & validation", () => {
     const cancelled = await cancelAiJob(jobId.toString(), quotaMock);
     expect(cancelled.status).toBe("cancelled");
     expect(quotaRelease).toHaveBeenCalledWith("res-cancel");
+
+    // When targetRef is present, cancelAiJob also syncs the target document to failed
+    const targetAttemptId = new mongoose.Types.ObjectId();
+    const feedbackUpdateSpy = vi
+      .spyOn(AiWritingFeedbackModel, "updateOne")
+      .mockResolvedValueOnce({ acknowledged: true } as never);
+    vi.spyOn(AiJobModel, "findById").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue({ _id: jobId, status: "running" }),
+    } as never);
+    vi.spyOn(AiJobModel, "findOneAndUpdate").mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue({
+        _id: jobId,
+        type: "writing_feedback",
+        status: "cancelled",
+        requestedBy: new mongoose.Types.ObjectId(),
+        targetRef: { kind: "attempt", id: targetAttemptId },
+        quotaReservationId: "res-cancel-target",
+        attempts: 1,
+        progress: 0,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+    } as never);
+
+    const cancelledWithTarget = await cancelAiJob(jobId.toString(), quotaMock);
+    expect(cancelledWithTarget.status).toBe("cancelled");
+    expect(quotaRelease).toHaveBeenCalledWith("res-cancel-target");
+    expect(feedbackUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId: targetAttemptId }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: "failed", jobId }),
+      })
+    );
   });
 
   it("getUsageReport aggregates usage and getAiHealth summarizes worker counts", async () => {

@@ -2,6 +2,7 @@ import type { Types } from "mongoose";
 import { roundIeltsBand } from "../../common/utils/ielts-calculator.js";
 import { AssignmentModel } from "../assignments/assignment.model.js";
 import { type IAttemptResultDetail, type IAttemptScores } from "../attempts/attempt.model.js";
+import { countsTowardMockBand, findNonBandSpeakingAttemptIds } from "../attempts/attempt-band.util.js";
 import { WritingReviewModel } from "../grading/writing-review.model.js";
 import { addDays, getMondayKey, toVnDateKey } from "../practice/vn-date.util.js";
 import { SpeakingEvaluationModel } from "../speaking/speaking-evaluation.model.js";
@@ -16,6 +17,8 @@ export type ClassLearningAttempt = {
   submittedAt?: Date;
   isLateSubmission?: boolean;
   examKind?: "mock" | "practice";
+  examPurpose?: "standard" | "placement";
+  examId?: unknown;
   scoringMode?: "band" | "raw";
   totalPoints?: number;
   scores?: IAttemptScores;
@@ -47,6 +50,7 @@ export async function getClassIntelligence(
   const since = range === "all" ? undefined : new Date(+now - (range === "30d" ? 30 : 90) * DAY_MS);
   const thirtyDaysAgo = new Date(+now - 30 * DAY_MS);
   const eligibleIds = attempts.flatMap((attempt) => attempt._id ? [attempt._id] : []);
+  const excludedSpeakingAttemptIds = await findNonBandSpeakingAttemptIds(students.map((student) => student._id));
   const [assignments, speaking, reviews] = await Promise.all([
     AssignmentModel.find({ classId, ...(since ? { assignedAt: { $gte: since } } : {}) })
       .select("_id examId assignedAt deadline").populate("examId", "title kind scoringMode")
@@ -54,6 +58,7 @@ export async function getClassIntelligence(
     SpeakingEvaluationModel.find({
       classId,
       countsTowardBand: { $ne: false },
+      ...(excludedSpeakingAttemptIds.length ? { attemptId: { $nin: excludedSpeakingAttemptIds } } : {}),
       ...(since ? { evaluatedAt: { $gte: since } } : {}),
     })
       .select("studentId evaluatedAt overallBand").lean(),
@@ -117,7 +122,7 @@ export async function getClassIntelligence(
     });
     const exam = assignment.examId as unknown as { title?: string; kind?: "mock" | "practice"; scoringMode?: "band" | "raw" } | null;
     const examKind = exam?.kind === "practice" || exam?.scoringMode === "raw" ? "practice" : "mock";
-    const mock = uniqueRows.filter((row) => !isPractice(row));
+    const mock = uniqueRows.filter(countsTowardMockBand);
     const bands = mock.flatMap((row) => typeof row.scores?.overallBand === "number" ? [row.scores.overallBand] : []).sort((a, b) => a - b);
     const middle = Math.floor(bands.length / 2);
     const medianBand = !bands.length ? null : bands.length % 2 ? bands[middle] : (bands[middle - 1] + bands[middle]) / 2;
@@ -145,7 +150,7 @@ export async function getClassIntelligence(
       const rows = byWeek.get(week) ?? [];
       weeklySeries.push({
         weekKey: week, label: week.slice(5).split("-").reverse().join("/"),
-        mockMeanBand: mean(rows.filter((row) => !isPractice(row)).map((item) => item.scores?.overallBand)),
+        mockMeanBand: mean(rows.filter(countsTowardMockBand).map((item) => item.scores?.overallBand)),
         practiceAccuracyPct: avgAccuracy(rows),
         speakingMeanBand: mean(speakingByWeek.get(week) ?? []),
         activeStudentsCount: new Set(rows.map((row) => row.studentId.toString())).size,
@@ -156,7 +161,7 @@ export async function getClassIntelligence(
   const studentQuadrants = students.map((student) => {
     const studentId = student._id.toString();
     const history = byStudent.get(studentId) ?? [];
-    const recentMockBands = history.filter((row) => !isPractice(row) && row.scores?.overallBand != null)
+    const recentMockBands = history.filter((row) => countsTowardMockBand(row) && row.scores?.overallBand != null)
       .slice(0, 3).map((row) => row.scores!.overallBand!);
     const rollingBand = recentMockBands.length ? roundIeltsBand(recentMockBands.reduce((a, b) => a + b, 0) / recentMockBands.length) : null;
     const practiceAccuracyPct = avgAccuracy(history.slice(0, 30));

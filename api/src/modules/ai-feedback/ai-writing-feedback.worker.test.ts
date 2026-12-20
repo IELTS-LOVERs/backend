@@ -9,6 +9,7 @@ import * as aiGatewayService from "../ai-gateway/ai-gateway.service.js";
 import * as aiJsonModule from "../ai-gateway/ai-json.js";
 import { AiJobModel, type IAiJob } from "../ai-gateway/ai-job.model.js";
 import { AiJobWorker } from "../ai-gateway/ai-job.worker.js";
+import { AiProviderError } from "../ai-gateway/openrouter.client.js";
 import { aiQuotaService } from "../ai-gateway/ai-quota.service.js";
 import { AiSettingsModel, buildDefaultAiSettings } from "../ai-gateway/ai-settings.model.js";
 import { AttemptModel } from "../attempts/attempt.model.js";
@@ -623,17 +624,17 @@ describe("writing-feedback.worker", () => {
 
   it("registers writing_feedback handler on AiJobWorker", async () => {
     const worker = new AiJobWorker({ concurrency: 1, maxAttempts: 1 });
+    const registerSpy = vi.spyOn(worker, "registerHandler");
     registerWritingFeedbackHandler(worker);
+    expect(registerSpy).toHaveBeenCalledWith("writing_feedback", handleWritingFeedbackJob);
 
-    vi.spyOn(AiWritingFeedbackModel, "updateOne").mockResolvedValue({
-      acknowledged: true,
-    } as never);
+    const feedbackUpdateSpy = vi
+      .spyOn(AiWritingFeedbackModel, "updateOne")
+      .mockResolvedValue({ acknowledged: true } as never);
     vi.spyOn(AttemptModel, "findById").mockReturnValueOnce({
       lean: vi.fn().mockResolvedValue(null),
     } as never);
-    vi.spyOn(AiJobModel, "findOneAndUpdate").mockResolvedValueOnce(null as never);
-
-    const job = {
+    const jobDoc = {
       _id: jobId,
       type: "writing_feedback",
       status: "running",
@@ -642,16 +643,109 @@ describe("writing-feedback.worker", () => {
       idempotencyKey: "k",
       attempts: 1,
       runAfter: new Date(),
+      lockedUntil: new Date(Date.now() + 60_000),
       progress: 0,
     } as unknown as IAiJob;
 
-    await worker.processJob(job);
+    vi.spyOn(AiJobModel, "findOneAndUpdate").mockImplementation((async (
+      _filter: unknown,
+      update: { $set?: Record<string, unknown> }
+    ) => ({
+      ...jobDoc,
+      ...(update.$set ?? {}),
+    })) as never);
 
-    // Handler ran (attempted to load AttemptModel and marked feedback failed)
-    expect(AiWritingFeedbackModel.updateOne).toHaveBeenCalledWith(
-      { attemptId },
+    await worker.processJob(jobDoc);
+
+    // Handler ran (marked running, attempted to load AttemptModel, then worker failJob synced failed)
+    expect(feedbackUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId }),
       expect.objectContaining({
-        $set: expect.objectContaining({ status: "failed" }),
+        $set: expect.objectContaining({ status: "running", jobId }),
+      })
+    );
+    expect(feedbackUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: "failed", jobId }),
+      })
+    );
+  });
+
+  it("defers AiWritingFeedback failed transition on retryable error until maxAttempts is exhausted (AI-SPK-06)", async () => {
+    const worker = new AiJobWorker({ concurrency: 1, maxAttempts: 2 });
+    registerWritingFeedbackHandler(worker);
+
+    const feedbackUpdateSpy = vi
+      .spyOn(AiWritingFeedbackModel, "updateOne")
+      .mockResolvedValue({ acknowledged: true } as never);
+    vi.spyOn(AttemptModel, "findById").mockImplementation((() => ({
+      lean: vi.fn().mockResolvedValue({
+        _id: attemptId,
+        examId,
+        studentId,
+        status: "submitted",
+        answers: [],
+        resultDetails: [
+          {
+            questionId: q2Id,
+            groupType: "writing_task_2",
+            skill: "writing",
+            prompt: "Discuss both views.",
+            studentAnswer: "Some people agree while others disagree with this viewpoint in society.",
+          },
+        ],
+      }),
+    })) as never);
+    vi.spyOn(ExamModel, "findById").mockImplementation((() => ({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({ _id: examId, sections: [] }),
+      }),
+    })) as never);
+    vi.spyOn(aiJsonModule, "chatJson").mockRejectedValue(
+      new AiProviderError("Upstream 503", { retryable: true, upstreamStatus: 503 })
+    );
+
+    const storedJob = {
+      _id: jobId,
+      type: "writing_feedback",
+      status: "running",
+      requestedBy: teacherId,
+      targetRef: { kind: "attempt", id: attemptId },
+      idempotencyKey: "k-retry",
+      attempts: 1,
+      runAfter: new Date(),
+      lockedUntil: new Date(Date.now() + 60_000),
+      progress: 0,
+    } as unknown as IAiJob;
+
+    vi.spyOn(AiJobModel, "findOneAndUpdate").mockImplementation((async (
+      _filter: unknown,
+      update: { $set?: Record<string, unknown> }
+    ) => {
+      if (update.$set) Object.assign(storedJob, update.$set);
+      return { ...storedJob } as never;
+    }) as never);
+
+    // Attempt 1 of 2: job is requeued, feedback stays non-failed
+    await worker.processJob({ ...storedJob } as unknown as IAiJob);
+    expect(storedJob.status).toBe("queued");
+    expect(
+      feedbackUpdateSpy.mock.calls.some(
+        (call) => (call[1] as { $set?: { status?: string } })?.$set?.status === "failed"
+      )
+    ).toBe(false);
+
+    // Attempt 2 of 2: job fails permanently and failAiJobTarget marks feedback failed
+    storedJob.status = "running";
+    storedJob.attempts = 2;
+    storedJob.lockedUntil = new Date(Date.now() + 60_000);
+    await worker.processJob({ ...storedJob } as unknown as IAiJob);
+    expect(storedJob.status).toBe("failed");
+    expect(feedbackUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: "failed", jobId }),
       })
     );
   });

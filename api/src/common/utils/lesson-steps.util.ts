@@ -11,6 +11,7 @@ export interface ComputeLessonStepsExamInput {
   sections?: Array<{
     skill?: string | null;
     mediaIds?: unknown[] | null;
+    media?: Array<{ type?: string }> | null;
     audioMediaId?: unknown;
   }> | null;
   lessonContent?: {
@@ -56,6 +57,7 @@ export interface ComputeLessonStepsExamInput {
 export interface ComputeLessonStepsContext {
   hasExplanations: boolean;
   isProUser?: boolean;
+  hasSectionAudio?: boolean;
 }
 
 export function hasRichContent(doc: unknown, text?: string | null): boolean {
@@ -102,7 +104,10 @@ export function hasListeningAudio(exam: ComputeLessonStepsExamInput): boolean {
   return (exam.sections ?? []).some(
     (s) =>
       s.skill === "listening" &&
-      ((s.mediaIds?.length ?? 0) > 0 || Boolean(s.audioMediaId))
+      (Boolean(s.audioMediaId) ||
+        (s.media ?? s.mediaIds ?? []).some((item) =>
+          typeof item === "object" && item !== null && "type" in item && item.type === "audio"
+        ))
   );
 }
 
@@ -146,7 +151,7 @@ export function computeLessonSteps(
     dictation:
       isListening &&
       (lc.dictation?.segments?.length ?? 0) > 0 &&
-      hasListeningAudio(exam),
+      (ctx.hasSectionAudio === true || hasListeningAudio(exam)),
     resources: hasAnyResource(exam.postSubmissionResources) || ctx.hasExplanations,
     post_vocabulary: Boolean(
       post &&

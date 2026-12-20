@@ -296,7 +296,7 @@ export async function regenerateCurrentStudyPlan(
     .lean();
 
   const inputs = {
-    targetBand: user?.targetBand ?? activePlan.inputs.targetBand,
+    targetBand: Math.min(9, Math.max(4, user?.targetBand ?? activePlan.inputs.targetBand)),
     examDate: user?.examDate ?? activePlan.inputs.examDate,
     weeklyHours:
       user?.studyPreferences?.weeklyHours ?? activePlan.inputs.weeklyHours,

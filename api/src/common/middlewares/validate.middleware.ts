@@ -1,8 +1,8 @@
 import type { NextFunction, Request, Response } from "express";
 import { z } from "zod";
-import { BadRequestError } from "../errors/AppError.js";
+import { BadRequestError, type StandardErrorCode } from "../errors/AppError.js";
 
-export function validate(schema: z.ZodType) {
+export function validate(schema: z.ZodType, errorCode: StandardErrorCode = "VALIDATION_ERROR") {
   return (req: Request, _res: Response, next: NextFunction): void => {
     const result = schema.safeParse({
       body: req.body,
@@ -13,7 +13,7 @@ export function validate(schema: z.ZodType) {
     if (!result.success) {
       next(
         new BadRequestError(
-          "VALIDATION_ERROR",
+          errorCode,
           "Dữ liệu đầu vào không hợp lệ.",
           result.error.issues
         )

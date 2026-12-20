@@ -226,7 +226,7 @@ describe("course.service", () => {
       }),
     } as never);
     const upsertSpy = vi
-      .spyOn(CourseEnrollmentModel, "findOneAndUpdate")
+      .spyOn(CourseEnrollmentModel, "bulkWrite")
       .mockResolvedValue({ _id: new mongoose.Types.ObjectId(), status: "active" } as never);
     const incSpy = vi.spyOn(CourseModel, "updateOne").mockResolvedValue({} as never);
     vi.spyOn(InAppNotificationModel, "insertMany").mockResolvedValue([] as never);
@@ -237,7 +237,7 @@ describe("course.service", () => {
       { id: teacherId.toString(), role: "teacher" }
     );
     expect(granted.grantedCount).toBe(2);
-    expect(upsertSpy).toHaveBeenCalledTimes(2);
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
     expect(incSpy).toHaveBeenCalledWith(
       { _id: courseId },
       { $inc: { "stats.enrolledCount": 2 } }

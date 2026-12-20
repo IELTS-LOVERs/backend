@@ -14,6 +14,7 @@ import { PaymentOrderModel } from "./payment-order.model.js";
 import { PaymentWebhookEventModel } from "./payment-webhook-event.model.js";
 import { SubscriptionModel } from "./subscription.model.js";
 import { TeacherGradingRequestModel } from "./teacher-grading-request.model.js";
+import { GradingClaimModel } from "../grading/grading-claim.model.js";
 
 let server: Server;
 let baseUrl: string;
@@ -319,6 +320,10 @@ describe("Billing, SePay Webhook & Grading Request HTTP Routes", () => {
       attemptId,
     });
 
+    vi.spyOn(TeacherGradingRequestModel, "findOne").mockReturnValueOnce({
+      select: () => ({ lean: async () => ({ attemptId, skill: "writing" }) }),
+    } as never);
+    vi.spyOn(GradingClaimModel, "exists").mockResolvedValueOnce(null);
     vi.spyOn(TeacherGradingRequestModel, "findOneAndUpdate").mockResolvedValueOnce({
       _id: reqId,
       studentId,

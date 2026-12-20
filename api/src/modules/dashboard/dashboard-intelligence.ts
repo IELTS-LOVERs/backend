@@ -1,4 +1,5 @@
 import { Types } from "mongoose";
+import { countsTowardMockBand } from "../attempts/attempt-band.util.js";
 import {
   AttemptModel,
   OUTCOME_EXCLUDED_REVIEW_STATUSES,
@@ -161,7 +162,7 @@ async function getWritingSla(now: Date, teacherId?: string, classId?: string) {
   }));
 }
 
-type TriageAttempt = Pick<IAttempt, "scores" | "scoringMode" | "examKind" | "totalPoints">;
+type TriageAttempt = Pick<IAttempt, "scores" | "scoringMode" | "examKind" | "examPurpose" | "examId" | "totalPoints">;
 function isRaw(attempt: TriageAttempt) {
   return attempt.examKind === "practice" || attempt.scoringMode === "raw";
 }
@@ -239,8 +240,9 @@ export async function getTeacherIntelligence(
         ...OUTCOME_FILTER,
       })
         .select(
-          "studentId submittedAt scores examKind scoringMode totalPoints questionCount blankCount"
+          "studentId submittedAt scores examId examKind examPurpose scoringMode totalPoints questionCount blankCount"
         )
+        .populate("examId", "kind purpose scoringMode")
         .sort({ submittedAt: -1, _id: -1 })
         .lean<DashboardAttempt[]>(),
       AttemptModel.countDocuments({
@@ -396,7 +398,7 @@ export async function getTeacherIntelligence(
         if (!student) return [];
         const attempts = attemptsByStudent.get(id) ?? [];
         const bands = attempts.flatMap((row) =>
-          !isRaw(row) && row.scores?.overallBand != null ? [row.scores.overallBand] : []
+          countsTowardMockBand(row) && row.scores?.overallBand != null ? [row.scores.overallBand] : []
         );
         const accuracy = attempts.flatMap((row) => practicePct(row) ?? []);
         const rollingBand = average(bands.slice(0, 3));
@@ -498,7 +500,7 @@ export async function getTeacherIntelligence(
       const studentHistory = attemptsByStudent.get(id) ?? [];
       const rollingBand = average(
         studentHistory
-          .filter((row) => !isRaw(row) && typeof row.scores?.overallBand === "number")
+          .filter((row) => countsTowardMockBand(row) && typeof row.scores?.overallBand === "number")
           .slice(0, 5)
           .map((row) => row.scores?.overallBand as number)
       );

@@ -35,6 +35,7 @@ export interface ICourseLesson extends mongoose.Document {
   practiceExamId?: Types.ObjectId;
   requirePracticeSubmit: boolean;
   summaryDoc?: RichDocValue;
+  richMediaIds?: Types.ObjectId[];
   summaryText?: string;
   status: CourseLessonStatus;
   createdAt: Date;
@@ -89,6 +90,7 @@ const CourseLessonSchema = new Schema<ICourseLesson>(
     practiceExamId: { type: Schema.Types.ObjectId, ref: "Exam" },
     requirePracticeSubmit: { type: Boolean, default: false, required: true },
     summaryDoc: { type: Schema.Types.Mixed, default: undefined },
+    richMediaIds: { type: [Schema.Types.ObjectId], default: undefined },
     summaryText: { type: String, trim: true, maxlength: 20_000 },
     status: {
       type: String,
@@ -103,6 +105,7 @@ const CourseLessonSchema = new Schema<ICourseLesson>(
 CourseLessonSchema.index({ courseId: 1, chapterId: 1, order: 1 });
 CourseLessonSchema.index({ "documents.mediaId": 1 }, { sparse: true });
 CourseLessonSchema.index({ practiceExamId: 1 }, { sparse: true });
+CourseLessonSchema.index({ richMediaIds: 1 }, { sparse: true });
 
 export const CourseLessonModel = model<ICourseLesson>(
   "CourseLesson",

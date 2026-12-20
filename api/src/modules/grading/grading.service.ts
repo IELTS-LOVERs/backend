@@ -1473,7 +1473,7 @@ function serializeGradingClaim(doc: {
 export async function acquireOrRefreshClaim(
   attemptId: string,
   kind: GradingClaimKind,
-  user: { id: string; role: string; teacherMode?: TeacherMode }
+  user: { id: string; role: string; teacherMode?: TeacherMode; forceTakeOver?: boolean }
 ): Promise<{ claim: GradingClaimDto; heldByMe: boolean }> {
   if (!mongoose.isValidObjectId(attemptId)) {
     throw new BadRequestError("VALIDATION_ERROR", "ID bài làm không hợp lệ.");
@@ -1508,6 +1508,36 @@ export async function acquireOrRefreshClaim(
   const expiresAt = new Date(now.getTime() + GRADING_CLAIM_TTL_MS);
   const attemptObjId = new mongoose.Types.ObjectId(attemptId);
   const teacherObjId = new mongoose.Types.ObjectId(user.id);
+  const finishClaim = async (claim: Parameters<typeof serializeGradingClaim>[0]) => {
+    const heldByMe = claim.teacherId.toString() === user.id;
+    if (heldByMe && isModelMethodAvailable(TeacherGradingRequestModel.updateMany)) {
+      const activeRequests = await TeacherGradingRequestModel.updateMany(
+        { attemptId: attemptObjId, skill: kind, status: { $in: ACTIVE_TEACHER_GRADING_STATUSES } },
+        { $max: { gradingClaimExpiresAt: claim.expiresAt } }
+      );
+      if (!activeRequests.matchedCount) {
+        try {
+          await assertCanGradeAttempt(attempt, user, kind);
+        } catch (error) {
+          await GradingClaimModel.deleteOne({
+            attemptId: attemptObjId, kind, teacherId: teacherObjId, expiresAt: claim.expiresAt,
+          });
+          throw error;
+        }
+      }
+    }
+    return { claim: serializeGradingClaim(claim), heldByMe };
+  };
+
+  if (user.forceTakeOver) {
+    if (user.role !== "admin") throw new ForbiddenError("FORBIDDEN", "Chỉ quản trị viên mới có thể tiếp quản quyền chấm bài.");
+    const claim = await GradingClaimModel.findOneAndUpdate(
+      { attemptId: attemptObjId, kind },
+      { $set: { teacherId: teacherObjId, teacherName, claimedAt: now, expiresAt } },
+      { upsert: true, returnDocument: "after" }
+    ).lean();
+    if (claim) return finishClaim(claim);
+  }
 
   const ownRefreshed = await GradingClaimModel.findOneAndUpdate(
     {
@@ -1521,7 +1551,7 @@ export async function acquireOrRefreshClaim(
   ).lean();
 
   if (ownRefreshed) {
-    return { claim: serializeGradingClaim(ownRefreshed), heldByMe: true };
+    return finishClaim(ownRefreshed);
   }
 
   const acquiredExpired = await GradingClaimModel.findOneAndUpdate(
@@ -1535,7 +1565,7 @@ export async function acquireOrRefreshClaim(
   ).lean();
 
   if (acquiredExpired) {
-    return { claim: serializeGradingClaim(acquiredExpired), heldByMe: true };
+    return finishClaim(acquiredExpired);
   }
 
   const existingActive = await GradingClaimModel.findOne({
@@ -1545,10 +1575,7 @@ export async function acquireOrRefreshClaim(
   }).lean();
 
   if (existingActive) {
-    return {
-      claim: serializeGradingClaim(existingActive),
-      heldByMe: existingActive.teacherId.toString() === user.id,
-    };
+    return finishClaim(existingActive);
   }
 
   try {
@@ -1560,10 +1587,7 @@ export async function acquireOrRefreshClaim(
       claimedAt: now,
       expiresAt,
     });
-    return {
-      claim: serializeGradingClaim(created.toObject()),
-      heldByMe: true,
-    };
+    return finishClaim(created.toObject());
   } catch (err) {
     const mongoCode = (err as { code?: number })?.code;
     if (mongoCode === 11000) {
@@ -1572,10 +1596,7 @@ export async function acquireOrRefreshClaim(
         kind,
       }).lean();
       if (winner) {
-        return {
-          claim: serializeGradingClaim(winner),
-          heldByMe: winner.teacherId.toString() === user.id,
-        };
+        return finishClaim(winner);
       }
     }
     throw err;
@@ -1607,7 +1628,16 @@ export async function releaseClaim(
     );
   }
 
-  await GradingClaimModel.deleteOne({ _id: existing._id });
+  const released = await GradingClaimModel.deleteOne({
+    _id: existing._id, expiresAt: existing.expiresAt,
+    ...(user.role !== "admin" ? { teacherId: existing.teacherId } : {}),
+  });
+  if (released.deletedCount && isModelMethodAvailable(TeacherGradingRequestModel.updateMany)) {
+    await TeacherGradingRequestModel.updateMany(
+      { attemptId, skill: kind, gradingClaimExpiresAt: existing.expiresAt },
+      { $unset: { gradingClaimExpiresAt: 1 } }
+    );
+  }
   return { released: true };
 }
 

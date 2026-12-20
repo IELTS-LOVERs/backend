@@ -226,7 +226,7 @@ describe("GradingClaim lifecycle & gradeWriting conflict rules", () => {
       role: "admin",
     });
     expect(adminRes).toEqual({ released: true });
-    expect(delSpy).toHaveBeenCalledWith({ _id: claimDoc._id });
+    expect(delSpy).toHaveBeenCalledWith({ _id: claimDoc._id, expiresAt: claimDoc.expiresAt });
 
     // Holder -> succeeds
     vi.spyOn(GradingClaimModel, "findOne").mockReturnValueOnce({
@@ -238,6 +238,7 @@ describe("GradingClaim lifecycle & gradeWriting conflict rules", () => {
       role: "teacher",
     });
     expect(holderRes).toEqual({ released: true });
+    expect(delSpy).toHaveBeenLastCalledWith(expect.objectContaining({ teacherId: teacherAId }));
   });
 
   it("rejects gradeWriting with 409 CONFLICT when another active teacher holds the claim", async () => {

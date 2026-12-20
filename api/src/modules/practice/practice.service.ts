@@ -657,7 +657,8 @@ export async function getPracticeHeatmap(
 
   const todayKey = toVnDateKey(new Date());
   let to = query.to ?? query.endDate ?? todayKey;
-  let from = query.from ?? query.startDate ?? addDays(to, -180);
+  const defaultDayOffset = query.days === undefined ? -180 : 1 - query.days;
+  let from = query.from ?? query.startDate ?? addDays(to, defaultDayOffset);
 
   if (from > to) {
     const temp = from;

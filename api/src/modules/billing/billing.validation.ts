@@ -13,6 +13,7 @@ export const CreatePaymentOrderSchema = z.object({
     itemType: z.enum(["plan", "course"]),
     itemId: z.string().trim().min(1, "Thiếu mã sản phẩm").max(80),
     targetAttemptId: objectIdString.optional(),
+    targetSkill: z.enum(["writing", "speaking"]).optional(),
   }),
 });
 

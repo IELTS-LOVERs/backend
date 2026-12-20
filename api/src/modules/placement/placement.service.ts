@@ -158,14 +158,6 @@ function serializeInvitation(doc: {
   };
 }
 
-function isDuplicateKeyError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { code?: number }).code === 11000
-  );
-}
-
 export async function getCurrentPlacement(
   studentId: string
 ): Promise<CurrentPlacementResponse> {
@@ -583,6 +575,9 @@ export async function createPlacementInvitations(
       "Chỉ có thể chỉ định đề thi có mục đích kiểm tra đầu vào (purpose: placement)."
     );
   }
+  if (exam.status !== "published") {
+    throw new BadRequestError("EXAM_NOT_PUBLISHED", "Chỉ có thể chỉ định đề kiểm tra đầu vào đã xuất bản.");
+  }
 
   let targetClassObjId: Types.ObjectId | undefined;
   if (body.targetClassId) {
@@ -613,46 +608,37 @@ export async function createPlacementInvitations(
     .lean();
   const validIdSet = new Set(validStudents.map((s) => s._id.toString()));
 
-  const existingActive = await PlacementInvitationModel.find({
-    studentId: { $in: validStudents.map((s) => s._id) },
-    status: { $in: ["assigned", "in_progress"] },
-  })
-    .select("studentId")
-    .lean();
-  const activeSet = new Set(existingActive.map((inv) => inv.studentId.toString()));
-
-  let created = 0;
-  let skipped = 0;
-  const createdStudentIds: Types.ObjectId[] = [];
+  const candidates = studentObjIds.filter((id) => validIdSet.has(id.toString()));
+  if (candidates.length === 0) return { created: 0, skipped: uniqueStudentIds.length };
   const assignedByObjId = new mongoose.Types.ObjectId(actor.id);
-
-  for (const sid of uniqueStudentIds) {
-    if (!validIdSet.has(sid) || activeSet.has(sid)) {
-      skipped += 1;
-      continue;
+  const result = await PlacementInvitationModel.bulkWrite(
+    candidates.map((studentId) => ({
+      updateOne: {
+        filter: { studentId, status: { $in: ["assigned", "in_progress"] } },
+        update: { $setOnInsert: {
+          studentId,
+          examId: exam._id,
+          ...(targetClassObjId ? { targetClassId: targetClassObjId } : {}),
+          assignedBy: assignedByObjId,
+          status: "assigned",
+          showScoreAfterSubmit: body.showScoreAfterSubmit ?? true,
+          ...(body.note ? { note: body.note } : {}),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } },
+        timestamps: false,
+        upsert: true,
+      },
+    })),
+    { ordered: false }
+  ).catch((error: unknown) => {
+    if (error instanceof mongoose.mongo.MongoBulkWriteError) {
+      const writeErrors = error.result.getWriteErrors();
+      if (writeErrors.length && writeErrors.every((row) => row.code === 11000)) return error.result;
     }
-
-    const studentObjectId = new mongoose.Types.ObjectId(sid);
-    try {
-      await PlacementInvitationModel.create({
-        studentId: studentObjectId,
-        examId: exam._id,
-        ...(targetClassObjId ? { targetClassId: targetClassObjId } : {}),
-        assignedBy: assignedByObjId,
-        status: "assigned",
-        showScoreAfterSubmit: body.showScoreAfterSubmit ?? true,
-        ...(body.note ? { note: body.note } : {}),
-      });
-      created += 1;
-      createdStudentIds.push(studentObjectId);
-    } catch (err) {
-      if (isDuplicateKeyError(err)) {
-        skipped += 1;
-      } else {
-        throw err;
-      }
-    }
-  }
+    throw error;
+  });
+  const createdStudentIds = Object.keys(result.upsertedIds).map((index) => candidates[Number(index)]);
 
   if (targetClassObjId && createdStudentIds.length > 0) {
     await ClassModel.updateOne(
@@ -662,7 +648,7 @@ export async function createPlacementInvitations(
     invalidateGraderScopeCache();
   }
 
-  return { created, skipped };
+  return { created: createdStudentIds.length, skipped: uniqueStudentIds.length - createdStudentIds.length };
 }
 
 export async function updatePlacementInvitation(
@@ -695,9 +681,19 @@ export async function updatePlacementInvitation(
       );
     }
     if (invitation.status !== "revoked") {
+      const revoked = await PlacementInvitationModel.updateOne(
+        { _id: invitation._id, status: { $in: ["assigned", "in_progress"] } },
+        { $set: { status: "revoked" } }
+      );
+      if (!revoked.matchedCount) {
+        throw new ConflictError("CONFLICT", "Trạng thái lượt kiểm tra đầu vào vừa thay đổi. Vui lòng tải lại.");
+      }
       invitation.status = "revoked";
-      await invitation.save();
     }
+    await AttemptModel.updateMany(
+      { studentId: invitation.studentId, examId: invitation.examId, status: "in_progress" },
+      { $set: { status: "expired", submittedAt: new Date(), isSubmitting: false } }
+    );
   } else if (body.action === "reopen") {
     const otherActive = await PlacementInvitationModel.exists({
       studentId: invitation.studentId,

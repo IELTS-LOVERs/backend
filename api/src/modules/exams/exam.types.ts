@@ -109,11 +109,7 @@ export interface SerializedLessonContent {
     introImageMediaId?: Types.ObjectId | string;
     introImageUrl?: string | null;
     cards: SerializedVocabularyItem[];
-    warmupGroups?: ILessonContent["preVocabulary"] extends infer T
-      ? T extends { warmupGroups?: infer W }
-        ? W
-        : never
-      : never;
+    warmupGroups?: SerializedQuestionGroup[];
   };
   dictation?: ILessonContent["dictation"];
   postVocabulary?: {
@@ -121,8 +117,8 @@ export interface SerializedLessonContent {
       showWordBank: boolean;
       items: SerializedImageMatchingItem[];
     };
-    miniReading?: NonNullable<ILessonContent["postVocabulary"]>["miniReading"];
-    exerciseGroups?: NonNullable<ILessonContent["postVocabulary"]>["exerciseGroups"];
+    miniReading?: Omit<NonNullable<NonNullable<ILessonContent["postVocabulary"]>["miniReading"]>, "questionGroups"> & { questionGroups: SerializedQuestionGroup[] };
+    exerciseGroups?: SerializedQuestionGroup[];
     summaryWriting?: NonNullable<ILessonContent["postVocabulary"]>["summaryWriting"];
   };
   writingSupport?: IWritingSupport;
