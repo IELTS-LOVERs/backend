@@ -6,7 +6,7 @@ export interface PromptDefinition<TInput, TOutput> {
   key: string;
   version: number;
   feature: AiFeature;
-  maxTokens: number;
+  maxTokens?: number;
   system: (settings: IAiSettings) => string;
   user: (input: TInput) => string;
   schema: z.ZodType<TOutput>;
@@ -70,7 +70,7 @@ export const PROMPT_REGISTRY = {
     key: "import.structure.v1",
     version: 1,
     feature: "exam_import",
-    maxTokens: 16384,
+    maxTokens: undefined,
     system: (_settings?: IAiSettings) =>
       [
         "Bạn là công cụ bóc tách đề thi IELTS có cấu trúc chuẩn xác cao.",
