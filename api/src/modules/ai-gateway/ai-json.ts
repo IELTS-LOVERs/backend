@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ServiceUnavailableError } from "../../common/errors/AppError.js";
+import { logger } from "../../common/utils/logger.js";
 import { env } from "../../config/env.js";
 import { getAiSettings, type AiFeature } from "./ai-settings.model.js";
 import { AiUsageLogModel } from "./ai-usage-log.model.js";
@@ -141,6 +142,13 @@ export async function chatJson<TOutput>(
   }
 
   // Pass 2: single repair attempt with compact Zod/JSON error summary
+  logger.warn("ai.json.invalid_pass1", {
+    feature: options.feature,
+    promptKey: options.promptKey,
+    model: pass1.model,
+    outputTokens: pass1.usage.completionTokens,
+    reason: check1.summary,
+  });
   const repairMessages: OpenRouterMessage[] = [
     ...messages,
     { role: "assistant", content: pass1.content.slice(0, 12_000) },
@@ -192,6 +200,14 @@ export async function chatJson<TOutput>(
       repairsUsed: 1,
     };
   }
+
+  logger.warn("ai.json.invalid_pass2", {
+    feature: options.feature,
+    promptKey: options.promptKey,
+    model: pass2.model,
+    outputTokens: pass2.usage.completionTokens,
+    reason: check2.summary,
+  });
 
   await recordUsageLog({
     feature: options.feature,

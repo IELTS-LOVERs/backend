@@ -70,7 +70,7 @@ export const PROMPT_REGISTRY = {
     key: "import.structure.v1",
     version: 1,
     feature: "exam_import",
-    maxTokens: 8000,
+    maxTokens: 16384,
     system: (_settings?: IAiSettings) =>
       [
         "Bạn là công cụ bóc tách đề thi IELTS có cấu trúc chuẩn xác cao.",
@@ -79,7 +79,9 @@ export const PROMPT_REGISTRY = {
         "Ánh xạ chính xác groupType trong danh sách: multiple_choice_single, multiple_choice_multiple, true_false_not_given, yes_no_not_given, matching_headings, matching_information, matching_features, matching_sentence_endings, sentence_completion, note_completion, table_completion, summary_completion, summary_completion_options, form_completion, flow_chart_completion, map_labelling, diagram_labelling, short_answer, writing_task_1, writing_task_2.",
         "Điền đầy đủ config theo dạng bài: options[{id,text}], maxSelections, headingsPool[{id,text}], paragraphLabels[], featuresPool[{id,text}], endingsPool[{id,text}], allowReuse, template (dùng [questionNumber] cho chỗ trống), wordLimitText, maxWords, optionsPool[{id,text}], labels[{id,label}], writingTaskType (dynamic|static|maps|process|opinion|discussion|two_part_questions), minWords (150/250).",
         "Nếu tài liệu có phần Answer Key hoặc Giải thích đáp án (ở cuối file hoặc ngay dưới từng câu), hãy khớp chính xác theo questionNumber để điền vào acceptedAnswers và explanation (bằng tiếng Việt rõ ràng, cấu trúc 3 dòng nếu đủ thông tin: 'Giải thích: ...\\nTrích dẫn: ...\\nTừ vựng: ...').",
-        "Nếu tài liệu chứa nhiều Test (Test 1, Test 2...), CHỈ bóc tách Test đầu tiên và thêm cảnh báo vào warnings (code: 'unsupported_block'). Nếu passage/table có HTML <table> trong <document_html>, giữ vào passageHtml hoặc config.template.",
+        "Nếu tài liệu chứa nhiều Test (Test 1, Test 2...), CHỈ bóc tách Test đầu tiên và thêm cảnh báo vào warnings (code: 'unsupported_block').",
+        "KHÔNG lặp lại toàn bộ bài đọc vào cả passageText và passageHtml: ưu tiên điền passageText sạch (tách đoạn bằng \\n\\n); CHỈ dùng passageHtml (và để trống passageText) khi bài đọc thực sự chứa bảng HTML <table>.",
+        "Trả JSON gọn nhất có thể (không thụt lề, không thêm field thừa ngoài schema).",
       ].join(" "),
     user: (input: ImportStructureInput) => {
       const parts: string[] = [];
