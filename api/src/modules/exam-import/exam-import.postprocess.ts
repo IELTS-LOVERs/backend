@@ -233,6 +233,26 @@ function sanitizeGroupConfig(
     }
   }
 
+  if (
+    groupType === "true_false_not_given" &&
+    (!Array.isArray(config.options) || config.options.length === 0)
+  ) {
+    config.options = [
+      { id: "TRUE", text: "TRUE" },
+      { id: "FALSE", text: "FALSE" },
+      { id: "NOT GIVEN", text: "NOT GIVEN" },
+    ];
+  } else if (
+    groupType === "yes_no_not_given" &&
+    (!Array.isArray(config.options) || config.options.length === 0)
+  ) {
+    config.options = [
+      { id: "YES", text: "YES" },
+      { id: "NO", text: "NO" },
+      { id: "NOT GIVEN", text: "NOT GIVEN" },
+    ];
+  }
+
   const parsed = QuestionGroupConfigObjectSchema.safeParse(config);
   if (parsed.success) {
     return parsed.data as Record<string, unknown>;

@@ -167,6 +167,51 @@ describe("exam-import.postprocess", () => {
     expect(warningCodes).toContain("needs_image");
     expect(warningCodes).toContain("needs_audio");
   });
+
+  it("populates default options for true_false_not_given and yes_no_not_given when missing", () => {
+    const result = postprocessExamImportDraft({
+      aiStructure: {
+        title: "TFNG & YNNG Defaults",
+        kind: "practice",
+        durationMinutes: 20,
+        sections: [
+          {
+            skill: "reading",
+            part: 1,
+            title: "Passage 1",
+            passageText: "Sample passage text.",
+            questionGroups: [
+              {
+                groupType: "true_false_not_given",
+                instructions: "Choose TRUE, FALSE or NOT GIVEN.",
+                config: {},
+                questions: [{ questionNumber: 1, prompt: "Q1", acceptedAnswers: ["TRUE"], points: 1 }],
+              },
+              {
+                groupType: "yes_no_not_given",
+                instructions: "Choose YES, NO or NOT GIVEN.",
+                config: { options: [] },
+                questions: [{ questionNumber: 2, prompt: "Q2", acceptedAnswers: ["NO"], points: 1 }],
+              },
+            ],
+            questions: [],
+          },
+        ],
+        warnings: [],
+      },
+    });
+
+    expect(result.draft.sections[0].questionGroups[0].config.options).toEqual([
+      { id: "TRUE", text: "TRUE" },
+      { id: "FALSE", text: "FALSE" },
+      { id: "NOT GIVEN", text: "NOT GIVEN" },
+    ]);
+    expect(result.draft.sections[0].questionGroups[1].config.options).toEqual([
+      { id: "YES", text: "YES" },
+      { id: "NO", text: "NO" },
+      { id: "NOT GIVEN", text: "NOT GIVEN" },
+    ]);
+  });
 });
 
 describe("exam-import.worker handleExamImportJob", () => {
