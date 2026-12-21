@@ -106,11 +106,43 @@ describe("shouldEnforceWordLimit & checkWordLimit", () => {
     expect(checkWordLimit("  one   two  ", { maxWords: 2 })).toBe(true);
     expect(checkWordLimit("one two three", { maxWords: 2 })).toBe(false);
   });
+
+  it("allows a number alongside maxWords when allowNumbers is enabled or omitted (IELTS AND/OR A NUMBER)", () => {
+    expect(checkWordLimit("48 North Avenue", { maxWords: 2, allowNumbers: true })).toBe(true);
+    expect(checkWordLimit("48 North Avenue", { maxWords: 2 })).toBe(true);
+    expect(checkWordLimit("$15 per week", { maxWords: 2, allowNumbers: true })).toBe(true);
+    expect(checkWordLimit("21st July 2026", { maxWords: 2, allowNumbers: true })).toBe(true);
+    expect(checkWordLimit("10:30 in morning", { maxWords: 2, allowNumbers: true })).toBe(true);
+    expect(checkWordLimit("48", { maxWords: 1, allowNumbers: true })).toBe(true);
+    // Rejects when non-number words still exceed maxWords or too many extra numbers
+    expect(checkWordLimit("48 North East Avenue", { maxWords: 2, allowNumbers: true })).toBe(false);
+    expect(checkWordLimit("48 99 North Avenue", { maxWords: 2, allowNumbers: true })).toBe(false);
+    // Respects explicit allowNumbers: false
+    expect(checkWordLimit("48 North Avenue", { maxWords: 2, allowNumbers: false })).toBe(false);
+  });
 });
 
 describe("gradeGroupedQuestions word limit (FIX-11)", () => {
   const qId = new mongoose.Types.ObjectId();
   const answers = [{ questionId: qId, value: "one two three" }];
+
+  it("grades '48 North Avenue' as correct under maxWords=2 with allowNumbers", () => {
+    const score = gradeGroupedQuestions(
+      [{ questionId: qId, value: "48 North Avenue" }],
+      [
+        {
+          _id: qId,
+          questionNumber: 3,
+          acceptedAnswers: ["48 North Avenue"],
+          points: 1,
+          groupConfig: { maxWords: 2, allowNumbers: true },
+          groupType: "form_completion",
+        },
+      ]
+    );
+
+    expect(score).toBe(1);
+  });
 
   it("ignores maxWords for non-completion group types", () => {
     const score = gradeGroupedQuestions(answers, [

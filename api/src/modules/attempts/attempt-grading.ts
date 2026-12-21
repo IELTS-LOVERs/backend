@@ -70,12 +70,48 @@ export function shouldEnforceWordLimit(groupType: string): boolean {
   return WORD_LIMIT_GROUP_TYPES.has(groupType);
 }
 
-/** Check word count for completion-type answers */
+const NUMBER_TOKEN_RE =
+  /^(?:\d+(?:[.,:/-]\d+)*)(?:st|nd|rd|th|am|pm|a\.m\.|p\.m\.|km|cm|mm|kg|mg|ml|gb|mb|tb|hz|khz|mhz|m|g|l|°c|°f)?$/i;
+
+/**
+ * Returns true if a whitespace-delimited token represents a number
+ * (e.g. `48`, `1,000`, `3.5`, `21st`, `$15`, `£45.50`, `20%`, `10:30`, `10am`, `5km`).
+ */
+export function isNumberToken(token: string): boolean {
+  const cleaned = token.replace(/^[£$€¥₫(]+|[),.;:!?%]+$/g, "");
+  if (!cleaned) return false;
+  return NUMBER_TOKEN_RE.test(cleaned);
+}
+
+/**
+ * Check word count for completion-type answers.
+ *
+ * Follows IELTS "NO MORE THAN N WORDS AND/OR A NUMBER" rules:
+ * - When `config.allowNumbers !== false` (the default in Exam Builder),
+ *   a number token does not count against `maxWords` (up to `maxWords` non-number
+ *   words and at most `maxWords + 1` total tokens, e.g. `"48 North Avenue"`
+ *   with `maxWords: 2` is 2 words + 1 number → valid).
+ * - When `config.allowNumbers === false`, every token counts toward `maxWords`.
+ */
 export function checkWordLimit(answer: string, config: Record<string, unknown>): boolean {
   const maxWords = config.maxWords as number | undefined;
   if (!maxWords) return true;
-  const wordCount = answer.trim().split(/\s+/).filter(Boolean).length;
-  return wordCount <= maxWords;
+  const tokens = answer.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length <= maxWords) return true;
+
+  const allowNumbers = config.allowNumbers !== false;
+  if (!allowNumbers) {
+    return false;
+  }
+
+  let wordCount = 0;
+  for (const token of tokens) {
+    if (!isNumberToken(token)) {
+      wordCount += 1;
+    }
+  }
+
+  return wordCount <= maxWords && tokens.length <= maxWords + 1;
 }
 
 /** Grade questions and return raw points + correct/wrong/blank counts. */
