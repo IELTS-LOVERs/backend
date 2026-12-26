@@ -195,7 +195,20 @@ function sanitizeGroupConfig(
 
   if (typeof config.template === "string" && config.template.trim()) {
     const rawTpl = config.template.trim();
-    if (/<(?:table|p|ul|ol|div|br)\b/i.test(rawTpl)) {
+    if (groupType === "table_completion") {
+      if (/<(?:table|p|ul|ol|div|br)\b/i.test(rawTpl)) {
+        const converted = htmlToRichDoc(rawTpl);
+        config.template = converted.plainText || rawTpl.replace(/<[^>]+>/g, " ").trim();
+        if (converted.truncatedTable) {
+          warnings.push({
+            path: groupPath,
+            code: "unsupported_block",
+            message: "Bảng mẫu vượt quá 30 hàng hoặc 12 cột đã được rút gọn.",
+          });
+        }
+      }
+      delete config.templateDoc;
+    } else if (/<(?:table|p|ul|ol|div|br)\b/i.test(rawTpl)) {
       const converted = htmlToRichDoc(rawTpl);
       config.templateDoc = converted.doc;
       config.template = converted.plainText || rawTpl.replace(/<[^>]+>/g, " ").trim();
@@ -481,9 +494,14 @@ export function postprocessExamImportDraft(
 
       const config = sanitizeGroupConfig(grp.config, groupType, baseWarnings, groupPath);
 
+      const isWritingQuestion =
+        skill === "writing" ||
+        groupType === "writing_task_1" ||
+        groupType === "writing_task_2";
+
       const questions = (grp.questions ?? []).map((q, qIdx) => {
         const prompt = q.prompt?.trim() ?? "";
-        const promptDoc = prompt ? plainTextToRichDoc(prompt) : undefined;
+        const promptDoc = isWritingQuestion && prompt ? plainTextToRichDoc(prompt) : undefined;
         const acceptedAnswers = isOpenEndedSkill(skill)
           ? []
           : expandAnswerVariants(q.acceptedAnswers ?? []);

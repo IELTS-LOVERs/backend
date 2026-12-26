@@ -212,6 +212,86 @@ describe("exam-import.postprocess", () => {
       { id: "NOT GIVEN", text: "NOT GIVEN" },
     ]);
   });
+
+  it("omits promptDoc for non-writing questions and templateDoc for table_completion while keeping writing promptDoc", () => {
+    const result = postprocessExamImportDraft({
+      aiStructure: {
+        title: "Non-Writing PromptDoc Test",
+        kind: "practice",
+        durationMinutes: 60,
+        sections: [
+          {
+            skill: "reading",
+            part: 1,
+            title: "Passage 1",
+            passageText: "Sample passage.",
+            questionGroups: [
+              {
+                groupType: "matching_headings",
+                instructions: "Match headings.",
+                config: {
+                  headingsPool: [{ id: "i", text: "Intro" }],
+                },
+                questions: [
+                  {
+                    questionNumber: 1,
+                    prompt: "Paragraph A",
+                    acceptedAnswers: ["i"],
+                    points: 1,
+                  },
+                ],
+              },
+              {
+                groupType: "table_completion",
+                instructions: "Complete the table.",
+                config: {
+                  template: "| Col A | Col B |\n| --- | --- |\n| Val | [2] |",
+                },
+                questions: [
+                  {
+                    questionNumber: 2,
+                    prompt: "",
+                    acceptedAnswers: ["answer"],
+                    points: 1,
+                  },
+                ],
+              },
+            ],
+            questions: [],
+          },
+          {
+            skill: "writing",
+            part: 1,
+            title: "Task 1",
+            questionGroups: [
+              {
+                groupType: "writing_task_1",
+                instructions: "Summarize the chart.",
+                config: { minWords: 150 },
+                questions: [
+                  {
+                    questionNumber: 1,
+                    prompt: "The chart shows energy use.",
+                    acceptedAnswers: [],
+                    points: 1,
+                  },
+                ],
+              },
+            ],
+            questions: [],
+          },
+        ],
+        warnings: [],
+      },
+    });
+
+    const readingGroups = result.draft.sections[0].questionGroups;
+    expect(readingGroups[0].questions[0].prompt).toBe("Paragraph A");
+    expect(readingGroups[0].questions[0].promptDoc).toBeUndefined();
+    expect(readingGroups[1].config.templateDoc).toBeUndefined();
+    expect(readingGroups[1].config.template).toContain("| Col A | Col B |");
+    expect(result.draft.sections[1].questionGroups[0].questions[0].promptDoc).toBeDefined();
+  });
 });
 
 describe("exam-import.worker handleExamImportJob", () => {

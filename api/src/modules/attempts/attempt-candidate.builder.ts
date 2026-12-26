@@ -3,6 +3,7 @@ import { env } from "../../config/env.js";
 import { NotFoundError } from "../../common/errors/AppError.js";
 import { logger } from "../../common/utils/logger.js";
 import { extractMediaId } from "../../common/utils/media.util.js";
+import { resolveSyncedPromptDoc } from "../../common/utils/rich-doc.util.js";
 import { presignGetObject } from "../../config/minio.js";
 import { MediaModel } from "../media/media.model.js";
 import {
@@ -397,7 +398,8 @@ export function buildCandidateExam(
                 id: q._id?.toString() ?? "",
                 questionNumber: q.questionNumber,
                 prompt: q.prompt ?? "",
-                promptDoc: q.promptDoc ?? null,
+                promptDoc:
+                  resolveSyncedPromptDoc(q.prompt, q.promptDoc, group.groupType) ?? null,
                 points: q.points ?? 1,
                 mediaIds: qMediaIds,
                 media: qMedia,

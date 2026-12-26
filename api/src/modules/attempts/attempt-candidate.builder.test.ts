@@ -731,4 +731,79 @@ describe("loadPopulatedExam & presignMediaMap (BE-HIGH-05)", () => {
       },
     ]);
   });
+
+  it("drops stale promptDoc on non-writing questions when plain-text prompt differs, while keeping writing and synced promptDoc", () => {
+    const staleDoc = {
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Paragraph 27" }] }],
+    };
+    const syncedDoc = {
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Paragraph B" }] }],
+    };
+    const writingDoc = {
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Original rich writing prompt" }] }],
+    };
+
+    const examStub = {
+      _id: new mongoose.Types.ObjectId(),
+      title: "Heading Sync Exam",
+      sections: [
+        {
+          _id: new mongoose.Types.ObjectId(),
+          skill: "reading",
+          part: 3,
+          title: "Passage 3",
+          mediaIds: [],
+          questionGroups: [
+            makeGroup({
+              groupType: "matching_headings",
+              questions: [
+                makeGroupQuestion({
+                  questionNumber: 27,
+                  prompt: "Paragraph A",
+                  promptDoc: staleDoc,
+                }),
+                makeGroupQuestion({
+                  questionNumber: 28,
+                  prompt: "Paragraph B",
+                  promptDoc: syncedDoc,
+                }),
+              ],
+            }),
+          ],
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          skill: "writing",
+          part: 1,
+          title: "Task 1",
+          mediaIds: [],
+          questionGroups: [
+            makeGroup({
+              groupType: "writing_task_1",
+              questions: [
+                makeGroupQuestion({
+                  questionNumber: 1,
+                  prompt: "Edited summary",
+                  promptDoc: writingDoc,
+                }),
+              ],
+            }),
+          ],
+        },
+      ],
+    } as unknown as IExam;
+
+    const candidate = buildCandidateExam(examStub);
+    const readingQuestions = candidate.sections[0].questionGroups[0].questions;
+    const writingQuestion = candidate.sections[1].questionGroups[0].questions[0];
+
+    expect(readingQuestions[0].prompt).toBe("Paragraph A");
+    expect(readingQuestions[0].promptDoc).toBeNull();
+    expect(readingQuestions[1].prompt).toBe("Paragraph B");
+    expect(readingQuestions[1].promptDoc).toEqual(syncedDoc);
+    expect(writingQuestion.promptDoc).toEqual(writingDoc);
+  });
 });
