@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConflictError, ForbiddenError, ServiceUnavailableError } from "../../common/errors/AppError.js";
+import { env } from "../../config/env.js";
 import { AiSpeakingFeedbackModel } from "../ai-feedback/ai-speaking-feedback.model.js";
 import { AiWritingFeedbackModel } from "../ai-feedback/ai-writing-feedback.model.js";
 import { ExamImportJobModel } from "../exam-import/exam-import-job.model.js";
@@ -752,12 +753,18 @@ describe("ai-gateway service & validation", () => {
       .mockResolvedValueOnce(3 as never)
       .mockResolvedValueOnce(1 as never);
 
-    const health = await getAiHealth();
-    expect(health.worker).toEqual({
-      enabled: false,
-      queued: 3,
-      running: 1,
-    });
-    expect(health.lastOkAt).toEqual(new Date("2026-12-06T10:00:00Z"));
+    const prevWorkerEnabled = env.AI_WORKER_ENABLED;
+    env.AI_WORKER_ENABLED = false;
+    try {
+      const health = await getAiHealth();
+      expect(health.worker).toEqual({
+        enabled: false,
+        queued: 3,
+        running: 1,
+      });
+      expect(health.lastOkAt).toEqual(new Date("2026-12-06T10:00:00Z"));
+    } finally {
+      env.AI_WORKER_ENABLED = prevWorkerEnabled;
+    }
   });
 });

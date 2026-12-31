@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import mongoose, { type Types } from "mongoose";
+import mongoose, { type AnyBulkWriteOperation, type Types } from "mongoose";
 import {
   AppError,
   BadRequestError,
@@ -32,7 +32,7 @@ import {
   type IPaymentOrder,
   type PaymentPaidSource,
 } from "./payment-order.model.js";
-import { SubscriptionModel } from "./subscription.model.js";
+import { SubscriptionModel, type ISubscription } from "./subscription.model.js";
 import {
   ACTIVE_TEACHER_GRADING_STATUSES,
   TeacherGradingRequestModel,
@@ -1006,7 +1006,7 @@ export async function grantProToUserOrClass(
     const userIds = users.map((user) => user._id);
     const subscriptions = await SubscriptionModel.find({ userId: { $in: userIds } }).lean();
     const subscriptionsByUser = new Map(subscriptions.map((sub) => [String(sub.userId), sub]));
-    const subscriptionWrites: Parameters<typeof SubscriptionModel.bulkWrite>[0] = [];
+    const subscriptionWrites: AnyBulkWriteOperation<ISubscription>[] = [];
     const userWrites: Parameters<typeof UserModel.bulkWrite>[0] = [];
     for (const user of users) {
       const previous = subscriptionsByUser.get(String(user._id));
@@ -1033,7 +1033,7 @@ export async function grantProToUserOrClass(
           update: {
             $set: activeFields,
             $push: { history: {
-              action: trial ? "trial_grant" : "admin_grant", source, planCode,
+              action: trial ? ("trial_grant" as const) : ("admin_grant" as const), source, planCode,
               ...(adminObjId ? { grantedBy: adminObjId } : {}),
               ...(body.note ? { note: body.note } : {}),
               daysDelta: days, at: now,
