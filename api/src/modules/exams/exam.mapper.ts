@@ -1,6 +1,7 @@
 import mongoose, { type Types } from "mongoose";
 import { extractMediaId } from "../../common/utils/media.util.js";
 import { escapeRegExp } from "../../common/utils/escape-regexp.js";
+import { resolveSyncedPromptDoc } from "../../common/utils/rich-doc.util.js";
 import { BadRequestError } from "../../common/errors/AppError.js";
 import {
   normalizeBandConversion,
@@ -193,7 +194,10 @@ export function mapSpeakingSupportInput(
   return Object.keys(mapped).length > 0 ? mapped : undefined;
 }
 
-export function mapQuestionItemInput(item: QuestionItemInput): Partial<IQuestionItem> {
+export function mapQuestionItemInput(
+  item: QuestionItemInput,
+  groupType?: string
+): Partial<IQuestionItem> {
   const safeId = toSafeObjectId(item._id);
   const mediaIds = (item.mediaIds ?? [])
     .map(toSafeObjectId)
@@ -204,7 +208,7 @@ export function mapQuestionItemInput(item: QuestionItemInput): Partial<IQuestion
     ...(safeId ? { _id: safeId } : {}),
     questionNumber: item.questionNumber,
     prompt: item.prompt ?? "",
-    promptDoc: item.promptDoc ?? undefined,
+    promptDoc: resolveSyncedPromptDoc(item.prompt, item.promptDoc, groupType),
     acceptedAnswers: item.acceptedAnswers ?? [],
     points: item.points ?? 1,
     explanation: item.explanation ?? undefined,
@@ -222,7 +226,9 @@ export function mapQuestionGroupInput(group: QuestionGroupInput): Partial<IQuest
     instructions: group.instructions ?? "",
     instructionsDoc: group.instructionsDoc ?? undefined,
     config: group.config ?? {},
-    questions: (group.questions ?? []).map(mapQuestionItemInput) as IQuestionItem[],
+    questions: (group.questions ?? []).map((item) =>
+      mapQuestionItemInput(item, group.groupType)
+    ) as IQuestionItem[],
   };
 }
 

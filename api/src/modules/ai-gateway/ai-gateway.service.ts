@@ -42,8 +42,8 @@ export function serializeAiJob(job: IAiJob): SerializedAiJob {
     progress: job.progress ?? 0,
     ...(job.stage ? { stage: job.stage } : {}),
     attempts: job.attempts ?? 0,
-    ...(job.error ? { error: job.error } : {}),
-    ...(job.resultRef
+    ...(job.error?.code ? { error: job.error } : {}),
+    ...(job.resultRef?.id
       ? {
           resultRef: {
             collection: job.resultRef.collection,

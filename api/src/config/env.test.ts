@@ -116,8 +116,8 @@ describe("EnvSchema defaults", () => {
     expect(parsed.AI_MODEL_VISION).toBe("google/gemini-3.5-flash");
     expect(parsed.AI_MODEL_AUDIO).toBe("google/gemini-3.5-flash-lite");
     expect(parsed.AI_MODEL_STT).toBe("google/gemini-3.5-flash-lite");
-    expect(parsed.AI_REQUEST_TIMEOUT_MS).toBe(45000);
-    expect(parsed.AI_MAX_RETRIES).toBe(2);
+    expect(parsed.AI_REQUEST_TIMEOUT_MS).toBe(300000);
+    expect(parsed.AI_MAX_RETRIES).toBe(1);
     expect(parsed.AI_WORKER_ENABLED).toBe(false);
     expect(parsed.AI_WORKER_CONCURRENCY).toBe(2);
     expect(parsed.AI_JOB_MAX_ATTEMPTS).toBe(3);
