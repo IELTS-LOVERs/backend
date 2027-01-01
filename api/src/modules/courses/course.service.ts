@@ -17,6 +17,7 @@ import {
   type CourseOrderResolution,
 } from "../billing/billing.service.js";
 import { ClassModel } from "../classes/class.model.js";
+import { DiscussionCommentModel } from "../discussions/discussion-comment.model.js";
 import { ExamModel } from "../exams/exam.model.js";
 import { MediaModel } from "../media/media.model.js";
 import { resolveMediaUrlsByIds } from "../media/media.service.js";
@@ -402,6 +403,14 @@ async function syncStudentCourseProgressFromStates(params: {
   }
 }
 
+async function resolveCourseCovers(courses: ICourse[]) {
+  const ids = courses.flatMap((course) =>
+    course.coverMediaId ? [course.coverMediaId.toString()] : []
+  );
+  if (!ids.length) return new Map<string, string>();
+  return resolveMediaUrlsByIds(ids).catch(() => new Map<string, string>());
+}
+
 export async function listPublishedCourses(
   query: ListPublicCoursesQuery,
   actor?: CourseActor
@@ -422,13 +431,7 @@ export async function listPublishedCourses(
     .sort({ sortOrder: 1, createdAt: -1 })
     .lean()) as unknown as ICourse[];
 
-  const coverIds = courses
-    .map((c) => (c.coverMediaId ? c.coverMediaId.toString() : ""))
-    .filter(Boolean);
-  const coverUrlMap =
-    coverIds.length > 0
-      ? await resolveMediaUrlsByIds(coverIds).catch(() => new Map<string, string>())
-      : new Map<string, string>();
+  const coverUrlMap = await resolveCourseCovers(courses);
 
   const enrollmentMap = new Map<string, ICourseEnrollment>();
   if (actor && courses.length > 0) {
@@ -441,10 +444,75 @@ export async function listPublishedCourses(
     }
   }
 
+  // Batch-resolve resumeLesson titles without per-card N+1 detail queries
+  const resumeLessonMap = new Map<string, { id: string; title: string }>();
+  const lastLessonIds = Array.from(enrollmentMap.values())
+    .map((en) => en.lastLessonId?.toString())
+    .filter((id): id is string => Boolean(id && OBJECT_ID_REGEX.test(id)));
+  const lessonTitleById = new Map<string, string>();
+  if (lastLessonIds.length > 0 && isModelMethodAvailable(CourseLessonModel.find)) {
+    const lastLessons = (await CourseLessonModel.find({
+      _id: { $in: lastLessonIds.map((id) => new mongoose.Types.ObjectId(id)) },
+      status: "published",
+    })
+      .select("_id title")
+      .lean()) as unknown as Array<{ _id: Types.ObjectId; title: string }>;
+    for (const l of lastLessons) {
+      lessonTitleById.set(l._id.toString(), l.title);
+    }
+  }
+  const coursesNeedingFirstLesson = courses
+    .filter((c) => {
+      const en = enrollmentMap.get(c._id.toString());
+      if (!en) return false;
+      const lid = en.lastLessonId?.toString();
+      return !lid || !lessonTitleById.has(lid);
+    })
+    .map((c) => c._id);
+  const firstLessonByCourseId = new Map<string, { id: string; title: string }>();
+  if (
+    coursesNeedingFirstLesson.length > 0 &&
+    isModelMethodAvailable(CourseLessonModel.find)
+  ) {
+    const candidateLessons = (await CourseLessonModel.find({
+      courseId: { $in: coursesNeedingFirstLesson },
+      status: "published",
+    })
+      .select("_id courseId title order")
+      .sort({ order: 1 })
+      .lean()) as unknown as Array<{
+      _id: Types.ObjectId;
+      courseId: Types.ObjectId;
+      title: string;
+      order: number;
+    }>;
+    for (const l of candidateLessons) {
+      const cid = l.courseId.toString();
+      if (!firstLessonByCourseId.has(cid)) {
+        firstLessonByCourseId.set(cid, { id: l._id.toString(), title: l.title });
+      }
+    }
+  }
+  for (const c of courses) {
+    const cid = c._id.toString();
+    const en = enrollmentMap.get(cid);
+    if (!en) continue;
+    const lid = en.lastLessonId?.toString();
+    if (lid && lessonTitleById.has(lid)) {
+      resumeLessonMap.set(cid, { id: lid, title: lessonTitleById.get(lid)! });
+    } else if (firstLessonByCourseId.has(cid)) {
+      resumeLessonMap.set(cid, firstLessonByCourseId.get(cid)!);
+    }
+  }
+
   const now = new Date();
   return courses.map((c) => {
     const enrollment = enrollmentMap.get(c._id.toString()) ?? null;
     const hasAccess = hasStudentCourseAccess(c, enrollment, actor, now);
+    const resumeLesson =
+      enrollment && hasAccess
+        ? (resumeLessonMap.get(c._id.toString()) ?? null)
+        : null;
     return {
       id: c._id.toString(),
       slug: c.slug,
@@ -470,6 +538,7 @@ export async function listPublishedCourses(
             completedLessonsCount: enrollment.completedLessonsCount ?? 0,
             progressPct: enrollment.progressPct ?? 0,
             lastLessonId: enrollment.lastLessonId?.toString() ?? null,
+            resumeLesson,
           }
         : null,
     };
@@ -964,6 +1033,15 @@ export async function getCourseLessonDetail(
     now,
   });
 
+  const discussionCount =
+    actor && isModelMethodAvailable(DiscussionCommentModel.countDocuments)
+      ? await DiscussionCommentModel.countDocuments({
+          courseLessonId: lesson._id,
+          rootId: null,
+          status: "visible",
+        }).catch(() => 0)
+      : 0;
+
   return {
     course: {
       id: course._id.toString(),
@@ -975,6 +1053,7 @@ export async function getCourseLessonDetail(
       progressPct,
       completedLessonsCount,
     },
+    discussionCount,
     lesson: {
       id: lesson._id.toString(),
       courseId: lesson.courseId.toString(),
@@ -1275,23 +1354,168 @@ export async function listTeacherCourses(actor: CourseActor) {
     .sort({ sortOrder: 1, updatedAt: -1 })
     .lean()) as unknown as ICourse[];
 
-  return courses.map((c) => ({
-    id: c._id.toString(),
-    slug: c.slug,
-    title: c.title,
-    subtitle: c.subtitle ?? null,
-    levelTag: c.levelTag ?? null,
-    skills: c.skills ?? [],
-    accessModel: c.accessModel,
-    priceVnd: c.priceVnd ?? null,
-    defaultDurationDays: c.defaultDurationDays ?? null,
-    unlockMode: c.unlockMode,
-    status: c.status,
-    stats: c.stats ?? { enrolledCount: 0, lessonCount: 0, totalDurationSec: 0 },
-    sortOrder: c.sortOrder ?? 0,
-    createdBy: c.createdBy.toString(),
-    updatedAt: c.updatedAt,
-  }));
+  const coverUrlMap = await resolveCourseCovers(courses);
+  const courseIds = courses.map((c) => c._id);
+  const insightsByCourseId = new Map<
+    string,
+    {
+      activeEnrolledCount: number
+      avgProgressPct: number
+      zeroProgressCount: number
+      stale14dCount: number
+      unansweredQaCount: number
+    }
+  >();
+
+  if (courseIds.length > 0 && isModelMethodAvailable(CourseEnrollmentModel.aggregate)) {
+    const staleCutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+    const enrollmentRows = (await CourseEnrollmentModel.aggregate([
+      {
+        $match: {
+          courseId: { $in: courseIds },
+          status: "active",
+        },
+      },
+      {
+        $group: {
+          _id: "$courseId",
+          activeEnrolledCount: { $sum: 1 },
+          avgProgressPct: { $avg: { $ifNull: ["$progressPct", 0] } },
+          zeroProgressCount: {
+            $sum: { $cond: [{ $eq: [{ $ifNull: ["$progressPct", 0] }, 0] }, 1, 0] },
+          },
+          stale14dCount: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $lt: [{ $ifNull: ["$progressPct", 0] }, 100] },
+                    {
+                      $lt: [
+                        { $ifNull: ["$lastAccessedAt", "$enrolledAt"] },
+                        staleCutoff,
+                      ],
+                    },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]).catch(() => [])) as Array<{
+      _id: Types.ObjectId
+      activeEnrolledCount: number
+      avgProgressPct: number
+      zeroProgressCount: number
+      stale14dCount: number
+    }>;
+
+    for (const row of enrollmentRows) {
+      insightsByCourseId.set(row._id.toString(), {
+        activeEnrolledCount: row.activeEnrolledCount ?? 0,
+        avgProgressPct: Math.round(row.avgProgressPct ?? 0),
+        zeroProgressCount: row.zeroProgressCount ?? 0,
+        stale14dCount: row.stale14dCount ?? 0,
+        unansweredQaCount: 0,
+      });
+    }
+  }
+
+  if (
+    courseIds.length > 0 &&
+    isModelMethodAvailable(CourseLessonModel.find) &&
+    isModelMethodAvailable(DiscussionCommentModel.aggregate)
+  ) {
+    const lessons = (await CourseLessonModel.find({
+      courseId: { $in: courseIds },
+    })
+      .select("_id courseId")
+      .lean()
+      .catch(() => [])) as unknown as Array<{ _id: Types.ObjectId; courseId: Types.ObjectId }>;
+    const courseIdByLessonId = new Map<string, string>();
+    for (const l of lessons) {
+      courseIdByLessonId.set(l._id.toString(), l.courseId.toString());
+    }
+    const lessonIds = lessons.map((l) => l._id);
+    if (lessonIds.length > 0) {
+      const qaRows = (await DiscussionCommentModel.aggregate([
+        {
+          $match: {
+            courseLessonId: { $in: lessonIds },
+            rootId: null,
+            authorRole: "student",
+            status: "visible",
+          },
+        },
+        {
+          $lookup: {
+            from: DiscussionCommentModel.collection.name,
+            let: { rootId: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: { $eq: ["$rootId", "$$rootId"] },
+                  status: "visible",
+                  authorRole: { $in: ["teacher", "admin"] },
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: "staffReplies",
+          },
+        },
+        { $match: { "staffReplies.0": { $exists: false } } },
+        { $group: { _id: "$courseLessonId", count: { $sum: 1 } } },
+      ]).catch(() => [])) as Array<{ _id: Types.ObjectId; count: number }>;
+
+      for (const row of qaRows) {
+        const cid = courseIdByLessonId.get(row._id.toString());
+        if (!cid) continue;
+        const current = insightsByCourseId.get(cid) ?? {
+          activeEnrolledCount: 0,
+          avgProgressPct: 0,
+          zeroProgressCount: 0,
+          stale14dCount: 0,
+          unansweredQaCount: 0,
+        };
+        current.unansweredQaCount += row.count ?? 0;
+        insightsByCourseId.set(cid, current);
+      }
+    }
+  }
+
+  return courses.map((c) => {
+    const cid = c._id.toString();
+    return {
+      id: cid,
+      coverUrl: c.coverMediaId ? (coverUrlMap.get(c.coverMediaId.toString()) ?? null) : null,
+      slug: c.slug,
+      title: c.title,
+      subtitle: c.subtitle ?? null,
+      levelTag: c.levelTag ?? null,
+      skills: c.skills ?? [],
+      accessModel: c.accessModel,
+      priceVnd: c.priceVnd ?? null,
+      defaultDurationDays: c.defaultDurationDays ?? null,
+      unlockMode: c.unlockMode,
+      status: c.status,
+      stats: c.stats ?? { enrolledCount: 0, lessonCount: 0, totalDurationSec: 0 },
+      insights: insightsByCourseId.get(cid) ?? {
+        activeEnrolledCount: 0,
+        avgProgressPct: 0,
+        zeroProgressCount: 0,
+        stale14dCount: 0,
+        unansweredQaCount: 0,
+      },
+      sortOrder: c.sortOrder ?? 0,
+      createdBy: c.createdBy.toString(),
+      updatedAt: c.updatedAt,
+    };
+  });
 }
 
 export async function createTeacherCourse(
@@ -1353,6 +1577,26 @@ export async function getTeacherCourseDetail(
       : Promise.resolve(new Map<string, string>()),
   ]);
 
+  const typedLessons = lessons as unknown as ICourseLesson[];
+  const practiceExamIds = Array.from(
+    new Set(
+      typedLessons
+        .map((l) => l.practiceExamId?.toString())
+        .filter((id): id is string => Boolean(id && OBJECT_ID_REGEX.test(id)))
+    )
+  );
+  const practiceExamTitleMap = new Map<string, string>();
+  if (practiceExamIds.length > 0 && isModelMethodAvailable(ExamModel.find)) {
+    const exams = (await ExamModel.find({
+      _id: { $in: practiceExamIds.map((id) => new mongoose.Types.ObjectId(id)) },
+    })
+      .select("_id title")
+      .lean()) as unknown as Array<{ _id: Types.ObjectId; title: string }>;
+    for (const ex of exams) {
+      practiceExamTitleMap.set(ex._id.toString(), ex.title);
+    }
+  }
+
   return {
     id: course._id.toString(),
     slug: course.slug,
@@ -1379,7 +1623,7 @@ export async function getTeacherCourseDetail(
       title: ch.title,
       summary: ch.summary ?? null,
       order: ch.order,
-      lessons: (lessons as unknown as ICourseLesson[])
+      lessons: typedLessons
         .filter((l) => l.chapterId.toString() === ch._id.toString())
         .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
         .map((l) => ({
@@ -1397,6 +1641,9 @@ export async function getTeacherCourseDetail(
             pageCount: d.pageCount ?? null,
           })),
           practiceExamId: l.practiceExamId?.toString() ?? null,
+          practiceExamTitle: l.practiceExamId
+            ? (practiceExamTitleMap.get(l.practiceExamId.toString()) ?? null)
+            : null,
           requirePracticeSubmit: l.requirePracticeSubmit,
           summaryDoc: l.summaryDoc ?? null,
           summaryText: l.summaryText ?? null,

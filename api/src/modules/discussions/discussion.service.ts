@@ -1309,6 +1309,9 @@ export async function listUnansweredDiscussions(
   const rows = await DiscussionCommentModel.aggregate<
     IDiscussionComment & {
       examTitle?: string;
+      courseId?: Types.ObjectId | null;
+      courseTitle?: string | null;
+      courseSlug?: string | null;
       authorDoc?: LeanUserSummary | null;
     }
   >([
@@ -1357,8 +1360,17 @@ export async function listUnansweredDiscussions(
         from: CourseLessonModel.collection.name,
         localField: "courseLessonId",
         foreignField: "_id",
-        pipeline: [{ $project: { title: 1 } }],
+        pipeline: [{ $project: { title: 1, courseId: 1 } }],
         as: "lessonMeta",
+      },
+    },
+    {
+      $lookup: {
+        from: CourseModel.collection.name,
+        localField: "lessonMeta.courseId",
+        foreignField: "_id",
+        pipeline: [{ $project: { title: 1, slug: 1 } }],
+        as: "courseMeta",
       },
     },
     {
@@ -1378,10 +1390,13 @@ export async function listUnansweredDiscussions(
             { $ifNull: [{ $first: "$lessonMeta.title" }, "Thảo luận"] },
           ],
         },
+        courseId: { $ifNull: [{ $first: "$lessonMeta.courseId" }, null] },
+        courseTitle: { $ifNull: [{ $first: "$courseMeta.title" }, null] },
+        courseSlug: { $ifNull: [{ $first: "$courseMeta.slug" }, null] },
         authorDoc: { $first: "$authorMeta" },
       },
     },
-    { $project: { staffReplies: 0, examMeta: 0, lessonMeta: 0, authorMeta: 0 } },
+    { $project: { staffReplies: 0, examMeta: 0, lessonMeta: 0, courseMeta: 0, authorMeta: 0 } },
   ]);
 
   const authorMap = new Map<
@@ -1419,6 +1434,10 @@ export async function listUnansweredDiscussions(
   return {
     items: rows.map((row) => ({
       examTitle: row.examTitle ?? "Đề thi",
+      ...(row.courseId ? { courseId: row.courseId.toString() } : {}),
+      ...(row.courseSlug ? { courseSlug: row.courseSlug } : {}),
+      ...(row.courseTitle ? { courseTitle: row.courseTitle } : {}),
+      ...(row.courseLessonId ? { lessonId: row.courseLessonId.toString() } : {}),
       comment: serializeComment(row, actor, authorMap, upvotedSet),
     })),
     pagination: { page, limit },

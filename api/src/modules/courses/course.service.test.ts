@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "../../config/env.js";
 import * as billingService from "../billing/billing.service.js";
+import * as mediaService from "../media/media.service.js";
 import { ClassModel } from "../classes/class.model.js";
 import { InAppNotificationModel } from "../notifications/notification.model.js";
 import { CourseChapterModel } from "./course-chapter.model.js";
@@ -17,6 +18,7 @@ import {
   getCourseDetailBySlug,
   grantCourseEnrollments,
   listPublishedCourses,
+  listTeacherCourses,
   parseCourseVideoUrl,
   registerCourseBillingHandlers,
   reorderLessons,
@@ -30,6 +32,26 @@ afterEach(() => {
 });
 
 describe("course.service", () => {
+  it("resolves uploaded teacher covers in one batch and falls back for absent or missing media", async () => {
+    const createdBy = new mongoose.Types.ObjectId();
+    const cover = new mongoose.Types.ObjectId();
+    const missing = new mongoose.Types.ObjectId();
+    const rows = [null, cover, missing].map((coverMediaId) => ({
+      _id: new mongoose.Types.ObjectId(), createdBy, coverMediaId,
+    }));
+    vi.spyOn(CourseModel, "find").mockReturnValueOnce({
+      sort: () => ({ lean: async () => rows }),
+    } as never);
+    const url = "https://example.org/cover.jpg";
+    const resolve = vi.spyOn(mediaService, "resolveMediaUrlsByIds")
+      .mockResolvedValueOnce(new Map([[cover.toString(), url]]));
+
+    const courses = await listTeacherCourses({ id: createdBy.toString(), role: "teacher" });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith([cover.toString(), missing.toString()]);
+    expect(courses.map((course) => course.coverUrl)).toEqual([null, url, null]);
+  });
+
   const origPremium = env.ENABLE_PREMIUM_TIERS;
 
   afterEach(() => {
